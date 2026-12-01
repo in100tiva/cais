@@ -1,0 +1,251 @@
+# cais
+
+[![CI](https://github.com/in100tiva/cais/actions/workflows/ci.yml/badge.svg)](https://github.com/in100tiva/cais/actions/workflows/ci.yml)
+
+Plataforma de deploy em **um binário só**, escrita em Rust. Você aponta para um repositório
+do GitHub (ou uma imagem Docker) e o cais constrói, publica com HTTPS e troca a versão sem
+derrubar o site — na sua própria VPS.
+
+A meta é ser o caminho mais simples para sair da Vercel: sem Postgres, sem Redis, sem
+Traefik, sem dezenas de containers de controle. Um arquivo executável, um banco SQLite e o
+Docker que já está no servidor.
+
+> **Estado: alfa.** As etapas 1 a 3 do roteiro estão implementadas e testadas em uma VPS
+> real, mas ainda não há painel web e a API pode mudar. Veja [Estado e roteiro](#estado-e-roteiro)
+> e [Limites conhecidos](#limites-conhecidos) antes de usar em produção.
+
+## O que já faz
+
+- **Deploy por imagem ou por Git** — clona o commit, constrói e sobe o container.
+- **Build sem Dockerfile** — detecta Next.js, Vite e Node e gera um Dockerfile enxuto, com
+  processo sem root. Se o repositório tem Dockerfile, ele é usado.
+- **Troca sem queda** — a versão nova sobe ao lado da antiga, passa pela checagem de saúde,
+  recebe o tráfego, e só então a antiga é drenada e removida. Se a nova falhar, a antiga
+  continua no ar.
+- **Proxy próprio com HTTPS automático** — certificados Let's Encrypt (TLS-ALPN-01), HTTP/2,
+  WebSocket, redirecionamento para HTTPS.
+- **Deploy automático por push** — webhook do GitHub com assinatura HMAC-SHA256 conferida.
+- **Repositórios privados** — token de leitura do GitHub por app, nunca gravado em log,
+  linha de comando ou imagem.
+- **Variáveis de ambiente** — entregues ao container e, no build, como segredo do BuildKit
+  (não ficam no histórico da imagem).
+- **Logs de deploy ao vivo** por Server-Sent Events.
+- **Leve** — painel e proxy usaram cerca de 10 MB de RAM cada nos testes.
+
+## Como funciona
+
+```
+                      ┌────────────────────────────── VPS ──────────────────────────────┐
+ navegador ──443/80──►│ cais proxy ──127.0.0.1:20000-29999──► containers dos apps        │
+ GitHub ───webhook───►│     │  (só POST /hooks/github)                 ▲                 │
+                      │     ▼                                          │ docker build/run│
+ você ──túnel SSH────►│ cais (API em 127.0.0.1:8700) ── fila ── worker ┘                 │
+                      │            └──────── SQLite (data/cais.db) ────────┘             │
+                      └──────────────────────────────────────────────────────────────────┘
+```
+
+São **dois processos do mesmo binário**, de propósito: reiniciar ou atualizar o painel não
+derruba os sites.
+
+| Processo     | Papel                                                              |
+| ------------ | ------------------------------------------------------------------ |
+| `cais`       | API de administração, fila de deploys e motor de build/deploy.     |
+| `cais proxy` | Proxy reverso público, certificados e roteamento por domínio.      |
+
+Os dois compartilham o mesmo SQLite. O proxy relê as rotas a cada segundo; o painel nunca
+fica exposto à internet — só o caminho do webhook passa pelo proxy.
+
+## Requisitos
+
+- Linux com **Docker 28 ou mais novo** (com BuildKit/buildx) e **git**.
+- Portas 80 e 443 livres para o proxy, se for usar HTTPS automático.
+- Para compilar: Rust 1.88 ou mais novo.
+
+## Instalação
+
+```sh
+git clone https://github.com/in100tiva/cais.git
+cd cais
+cargo build --release
+# binário em target/release/cais
+```
+
+Sem Rust no servidor, dá para compilar dentro de um container:
+
+```sh
+docker run --rm -v "$PWD":/src -w /src rust:1-bullseye cargo build --release
+```
+
+## Primeiros passos
+
+1. **Suba o painel.** No primeiro start ele grava o token de admin e o segredo do webhook em
+   arquivos `0600` dentro do diretório de dados:
+
+   ```sh
+   CAIS_DATA=/var/lib/cais ./cais
+   ```
+
+   Guarde o conteúdo de `/var/lib/cais/admin-token` no seu cofre de senhas e apague o arquivo.
+
+2. **Suba o proxy** (mesmo `CAIS_DATA`). Emitir certificado significa aceitar os
+   [termos do Let's Encrypt](https://letsencrypt.org/repository/), então isso é uma escolha
+   explícita:
+
+   ```sh
+   CAIS_DATA=/var/lib/cais CAIS_ACME_AGREE_TOS=1 ./cais proxy
+   ```
+
+   Só HTTP, para testar: `CAIS_PROXY_HTTPS=off CAIS_PROXY_HTTP=127.0.0.1:8080 ./cais proxy`.
+
+3. **Cadastre um app e faça o deploy.** A API só escuta em `127.0.0.1`; da sua máquina, use
+   um túnel SSH (`ssh -L 8700:127.0.0.1:8700 servidor`).
+
+   ```sh
+   TOKEN=...   # o token de admin
+   curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -X POST http://127.0.0.1:8700/api/apps \
+     -d '{"name":"site","git_url":"https://github.com/voce/seu-site.git","domain":"site.exemplo.com","auto_deploy":true}'
+
+   curl -s -H "Authorization: Bearer $TOKEN" -X POST http://127.0.0.1:8700/api/apps/1/deploy
+   curl -N -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/api/deployments/1/logs
+   ```
+
+   Aponte o DNS de `site.exemplo.com` para o servidor; o certificado é emitido sozinho.
+
+## Configuração
+
+Tudo por variável de ambiente.
+
+| Variável              | Padrão           | Para quê                                                                 |
+| --------------------- | ---------------- | ------------------------------------------------------------------------ |
+| `CAIS_DATA`           | `./data`         | Diretório de dados (banco, segredos, certificados). **Igual nos dois processos.** |
+| `CAIS_LISTEN`         | `127.0.0.1:8700` | Endereço da API de administração.                                        |
+| `CAIS_DOCKER`         | `docker`         | Executável do Docker.                                                    |
+| `CAIS_PROXY_HTTP`     | `0.0.0.0:80`     | Escuta HTTP do proxy (`off` desliga).                                    |
+| `CAIS_PROXY_HTTPS`    | `0.0.0.0:443`    | Escuta HTTPS do proxy (`off` desliga).                                   |
+| `CAIS_ACME_AGREE_TOS` | —                | `1` para aceitar os termos do Let's Encrypt. Obrigatório com HTTPS.      |
+| `CAIS_ACME_URL`       | `production`     | `production`, `staging` ou a URL de outro diretório ACME.                |
+| `CAIS_ACME_CA`        | —                | Arquivo PEM de CA extra para falar com o servidor ACME (testes).         |
+
+## API
+
+Todas as rotas em `/api` exigem `Authorization: Bearer <token de admin>`.
+
+| Método e caminho                 | O que faz                                              |
+| -------------------------------- | ------------------------------------------------------ |
+| `GET /api/apps`                  | Lista os apps.                                         |
+| `POST /api/apps`                 | Cria ou atualiza um app (pelo `name`).                 |
+| `DELETE /api/apps/{id}`          | Remove o app, seus containers e imagens.               |
+| `POST /api/apps/{id}/deploy`     | Enfileira um deploy.                                   |
+| `GET /api/deployments/{id}`      | Estado de um deploy (inclui o commit publicado).       |
+| `GET /api/deployments/{id}/logs` | Log do deploy ao vivo (SSE).                           |
+| `GET` / `PUT /api/settings`      | Lê ou define o domínio do webhook (`hook_domain`).     |
+| `GET /healthz`                   | Saúde do painel (sem token).                           |
+| `POST /hooks/github`             | Entrega do webhook do GitHub (autenticada por HMAC).   |
+
+Campos de um app:
+
+| Campo         | Descrição                                                                    |
+| ------------- | ---------------------------------------------------------------------------- |
+| `name`        | Identificador do app (minúsculas, números e hífen).                          |
+| `image`       | Imagem Docker pronta. Use isto **ou** `git_url`.                             |
+| `git_url`     | Repositório HTTPS a construir.                                               |
+| `git_ref`     | Branch, ou tag como `refs/tags/v1.2.0`. Vazio: branch padrão.                |
+| `port`        | Porta em que o app escuta dentro do container. Inferida nos builds gerados.  |
+| `domain`      | Domínio público do app.                                                      |
+| `env`         | Variáveis de ambiente (objeto). A API devolve só os nomes, nunca os valores. |
+| `git_token`   | Token de leitura do GitHub para repositório privado. Nunca é devolvido.      |
+| `auto_deploy` | `true` para publicar a cada push no branch acompanhado.                      |
+
+## Deploy automático pelo GitHub
+
+1. Escolha um domínio só para o webhook e aponte o DNS para o servidor:
+
+   ```sh
+   curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -X PUT http://127.0.0.1:8700/api/settings -d '{"hook_domain":"hook.exemplo.com"}'
+   ```
+
+2. No GitHub, em *Settings → Webhooks → Add webhook*:
+   - **Payload URL:** `https://hook.exemplo.com/hooks/github`
+   - **Content type:** `application/json`
+   - **Secret:** o conteúdo de `CAIS_DATA/hook-secret`
+   - **Events:** *Just the push event*
+
+3. Marque o app com `"auto_deploy": true`.
+
+Um push no branch acompanhado publica o **topo atual do branch**. Pushes de tag e eventos de
+pull request são ignorados.
+
+## Build automático
+
+Quando o repositório não tem `Dockerfile`, o cais gera um:
+
+| Projeto                     | Como é servido                                                        |
+| --------------------------- | --------------------------------------------------------------------- |
+| Next.js com `standalone`    | Servidor Node mínimo, sem `node_modules` de desenvolvimento.          |
+| Next.js sem `standalone`    | `next start` com o projeto inteiro (funciona, mas a imagem é maior).  |
+| Vite (site estático)        | `dist/` pelo nginx sem root, com fallback de SPA.                     |
+| Node com script `start`     | `npm start`, lendo a porta da variável `PORT`.                        |
+
+npm, pnpm, yarn e bun são detectados pelo arquivo de lock.
+
+**Atenção:** variáveis `NEXT_PUBLIC_*` e `VITE_*` são gravadas no JavaScript público durante
+o build. Nunca ponha segredo nelas.
+
+## Segurança
+
+- A API de administração escuta só em loopback e exige token; no banco fica apenas o hash.
+- **Quem tem o token de admin controla o Docker, ou seja, é root no servidor.** Trate-o como
+  uma chave SSH.
+- Os containers dos apps publicam portas só em `127.0.0.1`; o único caminho público é o proxy.
+- O domínio do webhook encaminha apenas `POST /hooks/github`; o restante da API é inalcançável
+  por ele.
+- Comandos externos (`docker`, `git`) são chamados por vetor de argumentos, sem shell.
+- Certificados e chaves ficam em arquivos `0600` dentro de um diretório `0700`.
+
+Para relatar uma vulnerabilidade, veja [SECURITY.md](SECURITY.md).
+
+## Limites conhecidos
+
+- **Sem painel web ainda** — tudo é feito pela API.
+- **Variáveis de ambiente e tokens ficam em texto claro no SQLite**, protegidos apenas pelas
+  permissões do diretório de dados. Criptografia em repouso está no roteiro.
+- Um servidor só; um deploy por vez.
+- Webhook e repositórios privados: apenas GitHub.
+- Sem prévias de pull request, sem volumes persistentes, sem Docker Compose.
+- Emissão real pelo Let's Encrypt e entrega real de webhook pelo GitHub foram testadas contra
+  simuladores ([Pebble](https://github.com/letsencrypt/pebble) e entregas assinadas
+  localmente), ainda não contra os serviços de produção.
+
+## Estado e roteiro
+
+- [x] **1. Núcleo** — API, fila em SQLite, deploy de imagem, recuperação após queda.
+- [x] **2. Proxy** — roteamento por domínio, HTTPS automático, troca sem queda.
+- [x] **3a. Git** — build por repositório, Dockerfile gerado, webhook, repositórios privados.
+- [ ] **3b. Prévias de pull request**, com isolamento dos segredos do app.
+- [ ] **4. Painel web**, variáveis criptografadas, workers, Docker Compose, volumes.
+- [ ] **5. Instalador** e aplicativo desktop (Tauri).
+
+## Desenvolvimento
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Os testes unitários não precisam de Docker nem de rede externa. O fluxo completo de deploy
+(build, troca de versão, webhook) é validado à parte, em um servidor real.
+
+| Módulo         | Responsabilidade                                              |
+| -------------- | ------------------------------------------------------------- |
+| `main.rs`      | Subcomandos, configuração, geração dos segredos iniciais.     |
+| `api.rs`       | API HTTP, autenticação, entrada do webhook.                   |
+| `db.rs`        | SQLite: migrações, apps, fila de deploys, logs.               |
+| `deploy.rs`    | Worker: busca do código, build, troca de versão, remoção.     |
+| `gitfetch.rs`  | Plano de `git fetch` e proteção do token.                     |
+| `buildplan.rs` | Detecção do projeto e geração do Dockerfile.                  |
+| `hook.rs`      | Assinatura e leitura dos eventos do GitHub.                   |
+| `proxy.rs`     | Proxy reverso HTTP/1.1, HTTP/2 e WebSocket.                   |
+| `tls.rs`       | Certificados, SNI e cliente ACME.                             |

@@ -1,0 +1,8 @@
+/target
+# Diretório de dados do cais: banco, token de admin, segredo do webhook, certificados.
+/data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*

@@ -1,0 +1,748 @@
+//! HTTPS listener with automatic certificates (ACME TLS-ALPN-01, port 443 only).
+//!
+//! One certificate per domain. The allow-list (`Certs::set_domains`) is the only thing that
+//! can cause an order: the handshake path (`resolve`) only reads maps, it never issues.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hyper::body::{Body, Incoming};
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use instant_acme::{
+    Account, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+};
+use rustls::crypto::ring;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const ACME_ALPN: &[u8] = b"acme-tls/1";
+
+/// Name of the certificate served on a connection; inserted in the request extensions so the
+/// handler can refuse a Host that differs from it.
+#[derive(Clone)]
+pub struct Sni(pub String);
+
+#[derive(Debug, Default)]
+struct Entry {
+    key: Option<Arc<CertifiedKey>>,
+    renew_at: u64, // unix secs; 0 = no certificate yet
+    retry_at: u64,
+    fails: u32,
+}
+
+#[derive(Debug)]
+pub struct Certs {
+    dir: PathBuf,
+    directory_url: String,
+    root_ca: Option<PathBuf>,
+    domains: RwLock<HashMap<String, Entry>>,
+    challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    changed: Notify,
+}
+
+impl Certs {
+    /// `root_ca`: PEM file with the CA of the ACME directory itself (Pebble); None = system roots.
+    pub fn new(dir: &Path, directory_url: &str, root_ca: Option<PathBuf>) -> std::io::Result<Arc<Self>> {
+        let _ = ring::default_provider().install_default();
+        // Account and certificates are per ACME directory, so staging/Pebble files are never
+        // served or reused after switching to production.
+        let sub: String = directory_url
+            .trim_start_matches("https://")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
+        let dir = dir.join(sub);
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&dir)?;
+        Ok(Arc::new(Self {
+            dir,
+            directory_url: directory_url.to_string(),
+            root_ca,
+            domains: Default::default(),
+            challenges: Default::default(),
+            changed: Notify::new(),
+        }))
+    }
+
+    /// Replaces the allow-list. New names get their cached certificate from disk right away
+    /// (or are queued for issuance); removed names stop resolving but keep their file, so
+    /// re-adding does not spend CA rate limit. Invalid names are ignored.
+    pub fn set_domains<S: AsRef<str>>(&self, names: &[S]) {
+        let names: std::collections::HashSet<String> =
+            names.iter().map(|n| n.as_ref().to_ascii_lowercase()).filter(|n| valid_name(n)).collect();
+        // Disk reads happen outside the write lock: every TLS handshake takes the read lock.
+        let have: Vec<String> = self.domains.read().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        let loaded: Vec<(String, Entry)> = names
+            .iter()
+            .filter(|n| !have.contains(n))
+            .map(|name| {
+                let mut e = Entry::default();
+                if let Ok((key, renew_at)) =
+                    std::fs::read(self.cert_path(name)).map_err(Error::from).and_then(|pem| load(&pem))
+                {
+                    e.key = Some(key);
+                    e.renew_at = renew_at;
+                }
+                // Backoff survives restarts and remove/re-add, otherwise a domain with broken
+                // DNS would be retried on every restart and burn the CA's failure rate limit.
+                e.retry_at = std::fs::read_to_string(self.retry_path(name))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                (name.clone(), e)
+            })
+            .collect();
+        let mut map = self.domains.write().unwrap_or_else(|e| e.into_inner());
+        map.retain(|d, _| names.contains(d));
+        for (name, e) in loaded {
+            map.entry(name).or_insert(e);
+        }
+        drop(map);
+        self.changed.notify_one();
+    }
+
+    /// True when an HTTPS handshake for `domain` (lowercase) can succeed right now.
+    pub fn has_cert(&self, domain: &str) -> bool {
+        self.domains.read().unwrap_or_else(|e| e.into_inner()).get(domain).is_some_and(|e| e.key.is_some())
+    }
+
+    fn retry_path(&self, domain: &str) -> PathBuf {
+        self.dir.join(format!("{domain}.retry"))
+    }
+
+    fn cert_path(&self, domain: &str) -> PathBuf {
+        self.dir.join(format!("{domain}.pem"))
+    }
+}
+
+impl ResolvesServerCert for Certs {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let name = hello.server_name()?.to_ascii_lowercase();
+        // RFC 8737: a validation handshake offers exactly one protocol, "acme-tls/1".
+        if hello.alpn().is_some_and(|a| a.eq([ACME_ALPN])) {
+            return self.challenges.read().unwrap_or_else(|e| e.into_inner()).get(&name).cloned();
+        }
+        self.domains.read().unwrap_or_else(|e| e.into_inner()).get(&name)?.key.clone()
+    }
+}
+
+/// Accept loop. Handshake failures (unknown SNI, timeouts) just drop the socket.
+/// The peer address is available to the handler as `req.extensions().get::<SocketAddr>()`.
+pub async fn serve<F, Fut, B>(listener: TcpListener, certs: Arc<Certs>, handler: F) -> Result<(), Error>
+where
+    F: Fn(Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Error>,
+{
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certs);
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_ALPN.to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    loop {
+        // Same process-wide cap as the plain HTTP listener.
+        let Ok(permit) = crate::proxy::CONNS.acquire().await else { return Ok(()) };
+        let Ok((tcp, peer)) = listener.accept().await else {
+            // EMFILE and friends: do not spin.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let (acceptor, handler) = (acceptor.clone(), handler.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(mut tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else {
+                return;
+            };
+            let (alpn, sni) = {
+                let conn = tls.get_ref().1;
+                (conn.alpn_protocol().map(<[u8]>::to_vec), conn.server_name().unwrap_or_default().to_ascii_lowercase())
+            };
+            if alpn.as_deref() == Some(ACME_ALPN) {
+                // The CA only wanted to see the challenge certificate.
+                let _ = tls.shutdown().await;
+                return;
+            }
+            let h2 = alpn.as_deref() == Some(b"h2");
+            let sni = Sni(sni);
+            let started = Arc::new(AtomicBool::new(false));
+            let seen = started.clone();
+            let svc = service_fn(move |mut req: Request<Incoming>| {
+                seen.store(true, Ordering::Relaxed);
+                req.extensions_mut().insert(peer);
+                req.extensions_mut().insert(sni.clone());
+                let fut = handler(req);
+                async move { Ok::<_, Infallible>(fut.await) }
+            });
+            // Without a timer hyper's header read timeout is silently off (slowloris), and h2
+            // has no keep-alive ping to reap dead peers.
+            let mut b = auto::Builder::new(TokioExecutor::new());
+            b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
+            b.http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(Duration::from_secs(20))
+                .keep_alive_timeout(Duration::from_secs(20))
+                // Each stream becomes one upstream socket; hyper's default of 200 per
+                // connection would let a handful of connections exhaust file descriptors.
+                .max_concurrent_streams(32);
+            // ALPN already says which protocol it is: skip hyper-util's untimed preface sniffing.
+            let b = if h2 { b.http2_only() } else { b.http1_only() };
+            let conn = b.serve_connection_with_upgrades(TokioIo::new(tls), svc);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = &mut conn => {}
+                // hyper has no timer for the h2 client preface (the pings only start after it):
+                // a peer that finishes TLS and stays silent would hold its permit forever.
+                // HTTP/1 is already covered by header_read_timeout.
+                _ = tokio::time::sleep(Duration::from_secs(15)), if h2 => {
+                    if started.load(Ordering::Relaxed) {
+                        let _ = conn.await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Issues and renews certificates for the allow-list. Run it as one background task.
+// shortcut: domains are processed one at a time (a CA validation takes seconds, a failing
+// one up to ~30s); make it concurrent if many apps get added at once.
+pub async fn run_acme(certs: Arc<Certs>) {
+    let mut account: Option<Account> = None;
+    loop {
+        let t = now();
+        let due: Vec<String> =
+            certs.domains.read().unwrap().iter().filter(|(_, e)| is_due(e, t)).map(|(d, _)| d.clone()).collect();
+        for domain in due {
+            // The snapshot can be minutes old by now (attempts are sequential): only the
+            // current allow-list may cause an order.
+            if !certs.domains.read().unwrap_or_else(|e| e.into_inner()).get(&domain).is_some_and(|e| is_due(e, now())) {
+                continue;
+            }
+            // instant-acme sets no request timeout: one stalled connection to the CA would
+            // otherwise stop issuance and renewal for every domain until a restart.
+            let attempt = tokio::time::timeout(Duration::from_secs(120), async {
+                if account.is_none() {
+                    account = Some(load_account(&certs).await?);
+                }
+                issue(&certs, account.as_ref().unwrap(), &domain).await
+            })
+            .await;
+            let result = attempt.unwrap_or_else(|_| Err("ACME attempt timed out after 120s".into()));
+            certs.challenges.write().unwrap_or_else(|e| e.into_inner()).remove(&domain);
+            // The guard is released before any file I/O or logging: every TLS handshake takes
+            // this lock.
+            let (line, retry_file) = {
+                let mut map = certs.domains.write().unwrap_or_else(|e| e.into_inner());
+                let Some(e) = map.get_mut(&domain) else { continue }; // removed meanwhile
+                match result {
+                    Ok((key, renew_at)) => {
+                        *e = Entry { key: Some(key), renew_at, retry_at: 0, fails: 0 };
+                        (format!("tls: certificate issued for {domain}"), Some(None))
+                    }
+                    Err(err) => {
+                        let unreachable = ca_unreachable(&err);
+                        if unreachable {
+                            // Not the domain's fault and nothing was validated: short fixed
+                            // retry, not persisted, no escalation.
+                            e.retry_at = now() + 300;
+                        } else {
+                            // 15min, 30min, ... capped at 1 day: stays under Let's Encrypt's
+                            // 5 failed validations per hostname per hour (the time is on disk).
+                            e.retry_at = now() + (900u64 << e.fails.min(7)).min(86400);
+                            e.fails += 1;
+                        }
+                        // hyper's errors only say "client error (Connect)"; the cause is in the chain
+                        let mut msg = err.to_string();
+                        let mut source = err.source();
+                        while let Some(s) = source {
+                            msg = format!("{msg}: {s}");
+                            source = s.source();
+                        }
+                        let line = format!("tls: issuing {domain} failed (attempt {}): {msg}", e.fails);
+                        (line, (!unreachable).then_some(Some(e.retry_at)))
+                    }
+                }
+            };
+            // Some(Some(t)) = persist the backoff; Some(None) = clear it; None = leave as is.
+            let _ = match retry_file {
+                Some(Some(at)) => std::fs::write(certs.retry_path(&domain), at.to_string()),
+                Some(None) => std::fs::remove_file(certs.retry_path(&domain)),
+                None => Ok(()),
+            };
+            log!("{line}");
+        }
+        tokio::select! {
+            _ = certs.changed.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+    }
+}
+
+/// A retry time further away than the largest backoff (1 day) can only come from a clock that
+/// was ahead when it was written: treat it as due instead of waiting for that date.
+fn is_due(e: &Entry, t: u64) -> bool {
+    e.renew_at <= t && (e.retry_at <= t || e.retry_at > t + 86400)
+}
+
+/// The request never got an answer from the CA (DNS, connect, TLS): nothing was validated, so
+/// it does not count against the CA's failed-validation limit.
+fn ca_unreachable(err: &Error) -> bool {
+    matches!(
+        err.downcast_ref::<instant_acme::Error>(),
+        Some(instant_acme::Error::Other(e)) if e.is::<hyper_util::client::legacy::Error>()
+    )
+}
+
+async fn load_account(certs: &Certs) -> Result<Account, Error> {
+    let builder = || match &certs.root_ca {
+        Some(pem) => Account::builder_with_root(pem),
+        None => Account::builder(),
+    };
+    let path = certs.dir.join("account.json");
+    // A truncated account.json (power loss) falls through to creating a new account instead
+    // of failing every attempt forever.
+    if let Some(creds) = std::fs::read(&path).ok().and_then(|j| serde_json::from_slice(&j).ok()) {
+        return Ok(builder()?.from_credentials(creds).await?);
+    }
+    let new = NewAccount { contact: &[], terms_of_service_agreed: true, only_return_existing: false };
+    let (account, credentials) = builder()?.create(&new, certs.directory_url.clone(), None).await?;
+    // Keep using the account in memory: failing here would register a new one on every attempt.
+    if let Err(e) = write_private(&path, &serde_json::to_vec(&credentials)?) {
+        log!("tls: ACME account created but NOT saved ({e}); a new one will be registered after a restart");
+    }
+    Ok(account)
+}
+
+async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<CertifiedKey>, u64), Error> {
+    let ids = [Identifier::Dns(domain.to_string())];
+    let mut order = account.new_order(&NewOrder::new(&ids)).await?;
+    let mut authorizations = order.authorizations();
+    while let Some(authz) = authorizations.next().await {
+        let mut authz = authz?;
+        match authz.status {
+            AuthorizationStatus::Pending => {}
+            AuthorizationStatus::Valid => continue,
+            s => return Err(format!("authorization is {s:?}").into()),
+        }
+        let mut challenge = authz.challenge(ChallengeType::TlsAlpn01).ok_or("CA offered no tls-alpn-01 challenge")?;
+        let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
+        certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+        challenge.set_ready().await?;
+    }
+    let status = order.poll_ready(&RetryPolicy::default()).await?;
+    if status != OrderStatus::Ready {
+        return Err(format!("order is {status:?}").into());
+    }
+    let key_pem = order.finalize().await?;
+    let chain_pem = order.poll_certificate(&RetryPolicy::default()).await?;
+    let pem = format!("{key_pem}\n{chain_pem}");
+    let loaded = load(pem.as_bytes())?;
+    // The certificate is valid even if it cannot be cached: serve it from memory instead of
+    // discarding it and ordering another one (5 duplicate certificates per week at the CA).
+    if let Err(e) = write_private(&certs.cert_path(domain), pem.as_bytes()) {
+        log!("tls: certificate for {domain} issued but NOT saved ({e}); it will be re-issued after a restart");
+    }
+    Ok(loaded)
+}
+
+/// Self-signed certificate carrying the acmeIdentifier extension (RFC 8737 section 3).
+fn challenge_cert(domain: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, Error> {
+    let mut params = rcgen::CertificateParams::new(vec![domain.to_string()])?;
+    params.custom_extensions = vec![rcgen::CustomExtension::new_acme_identifier(digest)];
+    let key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key)?;
+    let key = PrivateKeyDer::try_from(key.serialize_der())?;
+    // Not CertifiedKey::from_der: it parses the certificate with webpki, which rejects the
+    // (mandatory) critical acmeIdentifier extension.
+    let key = ring::default_provider().key_provider.load_private_key(key)?;
+    Ok(Arc::new(CertifiedKey::new(vec![cert.der().clone()], key)))
+}
+
+/// Parses "private key + chain" PEM; returns the key and when to renew (2/3 of the lifetime,
+/// which works for 90-day, 45-day and 6-day certificates alike).
+fn load(pem: &[u8]) -> Result<(Arc<CertifiedKey>, u64), Error> {
+    let chain = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(pem)?;
+    let (not_before, not_after) =
+        validity(chain.first().ok_or("no certificate in PEM")?).ok_or("unreadable validity")?;
+    let key = CertifiedKey::from_der(chain, key, &ring::default_provider())?;
+    Ok((Arc::new(key), not_before + not_after.saturating_sub(not_before) / 3 * 2))
+}
+
+// The name becomes a file name and an ACME identifier: letters, digits, '-' and '.' only.
+// No wildcards (TLS-ALPN-01 cannot validate them).
+// A public CA never issues for single labels or IP literals: require a dot and a
+// non-numeric last label, otherwise we would send a doomed order every backoff period.
+pub fn valid_name(d: &str) -> bool {
+    !d.is_empty()
+        && d.len() <= 253
+        && d.contains('.')
+        && d.rsplit('.').next().is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
+        && d.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp); // mode() below only applies when the file is created
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    std::io::Write::write_all(&mut f, data)?;
+    f.sync_all()?; // a zero-length cert after power loss would cost a re-issue
+    std::fs::rename(tmp, path)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// (notBefore, notAfter) in unix seconds from a DER certificate.
+/// Certificate ::= SEQ { tbs SEQ { [0] version?, serial, sigAlg, issuer, validity SEQ { t, t } ..
+fn validity(cert: &[u8]) -> Option<(u64, u64)> {
+    // -> (tag, value, rest)
+    fn tlv(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (tag, l0) = (*d.first()?, *d.get(1)? as usize);
+        let (len, hdr) = if l0 < 0x80 {
+            (l0, 2)
+        } else {
+            let n = l0 & 0x7f;
+            if n > 4 {
+                return None;
+            }
+            (d.get(2..2 + n)?.iter().fold(0, |a, &b| a << 8 | b as usize), 2 + n)
+        };
+        Some((tag, d.get(hdr..hdr.checked_add(len)?)?, &d[hdr + len..]))
+    }
+    let mut tbs = tlv(tlv(cert)?.1)?.1;
+    let (tag, _, rest) = tlv(tbs)?;
+    if tag == 0xa0 {
+        tbs = rest;
+    }
+    for _ in 0..3 {
+        tbs = tlv(tbs)?.2;
+    }
+    let (t1, not_before, rest) = tlv(tlv(tbs)?.1)?;
+    let (t2, not_after, _) = tlv(rest)?;
+    Some((asn1_time(t1, not_before)?, asn1_time(t2, not_after)?))
+}
+
+/// UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ) to unix seconds.
+fn asn1_time(tag: u8, v: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(v).ok()?;
+    let (year, s) = match tag {
+        0x17 => {
+            let y: i64 = s.get(..2)?.parse().ok()?;
+            (if y < 50 { 2000 + y } else { 1900 + y }, s.get(2..)?)
+        }
+        0x18 => (s.get(..4)?.parse().ok()?, s.get(4..)?),
+        _ => return None,
+    };
+    let n = |i: usize| s.get(i..i + 2)?.parse::<i64>().ok();
+    let (mo, d, h, mi, sec) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
+    // days from civil
+    let y = if mo <= 2 { year - 1 } else { year };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Test helper for other modules: a store in a temp dir with a self-signed certificate
+/// already loaded for each of `with_cert`, and `without_cert` allowed but not issued.
+#[cfg(test)]
+pub fn test_store(tag: &str, with_cert: &[&str], without_cert: &[&str]) -> Arc<Certs> {
+    let dir = std::env::temp_dir().join(format!("cais-tls-{tag}-{}-{}", std::process::id(), now()));
+    let certs = Certs::new(&dir, "https://pebble.invalid/dir", None).unwrap();
+    for domain in with_cert {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap().self_signed(&key).unwrap();
+        write_private(&certs.cert_path(domain), format!("{}\n{}", key.serialize_pem(), cert.pem()).as_bytes()).unwrap();
+    }
+    certs.set_domains(&[with_cert, without_cert].concat());
+    certs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::client::TlsStream;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cais-tls-{tag}-{}-{}", std::process::id(), now()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Writes a self-signed cert for `domain` into the cache, the way `issue` would.
+    fn plant(certs: &Certs, domain: &str) -> CertificateDer<'static> {
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 11, 1);
+        params.not_after = rcgen::date_time_ymd(2027, 1, 30);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = format!("{}\n{}", key.serialize_pem(), cert.pem());
+        write_private(&certs.cert_path(domain), pem.as_bytes()).unwrap();
+        cert.der().clone()
+    }
+
+    async fn start(certs: Arc<Certs>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, certs, |req: Request<Incoming>| async move {
+            let peer = req.extensions().get::<SocketAddr>().is_some();
+            Response::new(Full::new(Bytes::from(format!("hello {:?} peer={peer}", req.version()))))
+        }));
+        addr
+    }
+
+    fn client(roots: &[CertificateDer<'static>], alpn: &[&[u8]]) -> TlsConnector {
+        let mut store = RootCertStore::empty();
+        for r in roots {
+            store.add(r.clone()).unwrap();
+        }
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(store)
+            .with_no_client_auth();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        TlsConnector::from(Arc::new(cfg))
+    }
+
+    async fn connect(c: &TlsConnector, addr: SocketAddr, sni: &str) -> std::io::Result<TlsStream<TcpStream>> {
+        let tcp = TcpStream::connect(addr).await?;
+        c.connect(ServerName::try_from(sni.to_string()).unwrap(), tcp).await
+    }
+
+    async fn get(tls: TlsStream<TcpStream>, host: &str) -> String {
+        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+        let req = Request::get(format!("https://{host}/")).header("host", host).body(Full::<Bytes>::default()).unwrap();
+        let res = if h2 {
+            let (mut tx, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await.unwrap();
+            tokio::spawn(conn);
+            tx.send_request(req).await.unwrap()
+        } else {
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+            tokio::spawn(conn);
+            tx.send_request(req).await.unwrap()
+        };
+        assert_eq!(res.status(), 200);
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sni_allow_list_and_runtime_changes() {
+        let certs = Certs::new(&temp_dir("sni"), "https://pebble.invalid/dir", None).unwrap();
+        let app = plant(&certs, "app.test");
+        let late = plant(&certs, "late.test");
+        certs.set_domains(&["app.test"]);
+        let addr = start(certs.clone()).await;
+
+        // known SNI: handshake + HTTP response, over h1 and h2
+        let h1 = client(&[app.clone(), late.clone()], &[b"http/1.1"]);
+        let h2 = client(&[app.clone(), late.clone()], &[b"h2", b"http/1.1"]);
+        let none = client(&[app.clone(), late.clone()], &[]);
+        assert_eq!(get(connect(&h1, addr, "app.test").await.unwrap(), "app.test").await, "hello HTTP/1.1 peer=true");
+        assert_eq!(get(connect(&h2, addr, "app.test").await.unwrap(), "app.test").await, "hello HTTP/2.0 peer=true");
+        assert_eq!(get(connect(&none, addr, "app.test").await.unwrap(), "app.test").await, "hello HTTP/1.1 peer=true");
+        assert!(connect(&h1, addr, "APP.test").await.is_ok());
+
+        // unknown SNI fails the handshake and queues nothing
+        let err = connect(&h1, addr, "evil.test").await.unwrap_err();
+        println!("evil.test -> {err}");
+        assert!(!certs.domains.read().unwrap_or_else(|e| e.into_inner()).contains_key("evil.test"));
+        assert!(certs.challenges.read().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // on disk but not allowed: still refused
+        assert!(connect(&h1, addr, "late.test").await.is_err());
+
+        // added at runtime, same listener
+        certs.set_domains(&["app.test", "late.test"]);
+        assert_eq!(get(connect(&h1, addr, "late.test").await.unwrap(), "late.test").await, "hello HTTP/1.1 peer=true");
+
+        // removed at runtime; a connection opened before the removal keeps working
+        let open = connect(&h1, addr, "app.test").await.unwrap();
+        certs.set_domains(&["late.test"]);
+        assert!(connect(&h1, addr, "app.test").await.is_err());
+        assert_eq!(get(open, "app.test").await, "hello HTTP/1.1 peer=true");
+        assert!(certs.cert_path("app.test").exists());
+
+        // allowed but no certificate yet: refused, and it is due for issuance
+        certs.set_domains(&["late.test", "new.test", "../evil", "*.wild.test", ""]);
+        assert!(connect(&h1, addr, "new.test").await.is_err());
+        let map = certs.domains.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["new.test"].renew_at, 0);
+        // 2/3 of 2026-11-01 .. 2027-01-30 (90 days) = 2026-12-31
+        assert_eq!(map["late.test"].renew_at, 1_793_491_200 + 60 * 86400);
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[derive(Debug)]
+    struct Capture(Mutex<Vec<u8>>);
+    impl ServerCertVerifier for Capture {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            *self.0.lock().unwrap() = end_entity.to_vec();
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            ring::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// What the CA does for TLS-ALPN-01: SNI = domain, ALPN = acme-tls/1 only, then it reads
+    /// the acmeIdentifier extension from the certificate.
+    #[tokio::test]
+    async fn tls_alpn_01_responder() {
+        let certs = Certs::new(&temp_dir("alpn"), "https://pebble.invalid/dir", None).unwrap();
+        let app = plant(&certs, "app.test");
+        certs.set_domains(&["app.test"]);
+        let addr = start(certs.clone()).await;
+
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(capture.clone())
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![ACME_ALPN.to_vec()];
+        let ca = TlsConnector::from(Arc::new(cfg));
+
+        // no challenge pending: refused even for an allowed domain (never the real cert)
+        assert!(connect(&ca, addr, "app.test").await.is_err());
+
+        let digest = [0xabu8; 32];
+        certs
+            .challenges
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("app.test".into(), challenge_cert("app.test", &digest).unwrap());
+        let tls = connect(&ca, addr, "app.test").await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ACME_ALPN));
+        let der = capture.0.lock().unwrap().clone();
+        // id-pe-acmeIdentifier 1.3.6.1.5.5.7.1.31, critical, OCTET STRING { OCTET STRING digest }
+        let mut ext =
+            vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f, 0x01, 0x01, 0xff, 0x04, 0x22, 0x04, 0x20];
+        ext.extend_from_slice(&digest);
+        assert!(der.windows(ext.len()).any(|w| w == ext), "acmeIdentifier extension missing");
+        assert!(connect(&ca, addr, "evil.test").await.is_err());
+
+        // normal clients still get the real certificate while a challenge is pending
+        let h1 = client(&[app], &[b"http/1.1"]);
+        assert_eq!(get(connect(&h1, addr, "app.test").await.unwrap(), "app.test").await, "hello HTTP/1.1 peer=true");
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[test]
+    fn der_validity() {
+        let mut params = rcgen::CertificateParams::new(vec!["a.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 11, 30); // UTCTime
+        params.not_after = rcgen::date_time_ymd(2051, 3, 1); // GeneralizedTime
+        let cert = params.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
+        assert_eq!(validity(cert.der()), Some((1_795_996_800, 2_561_241_600)));
+        assert_eq!(validity(&cert.der()[..40]), None);
+        assert_eq!(validity(b""), None);
+        assert_eq!(asn1_time(0x17, b"700101000000Z"), Some(0));
+        assert_eq!(asn1_time(0x17, b"240229235959Z"), Some(1_709_251_199));
+    }
+
+    #[test]
+    fn names() {
+        for ok in ["app.test", "a-b.example.com", "xn--caf-dma.example"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "a..b",
+            "../x",
+            "a/b",
+            "a\\b",
+            "*.a.test",
+            "-a.test",
+            "a-.test",
+            "A.test",
+            "a.test.",
+            "a b",
+            "localhost",
+            "127.0.0.1",
+            "10.0.0.5",
+        ] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let certs = Certs::new(&temp_dir("perm"), "https://pebble.invalid/dir", None).unwrap();
+        plant(&certs, "app.test");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&certs.cert_path("app.test")), 0o600);
+        assert_eq!(mode(&certs.dir), 0o700);
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+}
