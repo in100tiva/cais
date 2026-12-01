@@ -1,6 +1,7 @@
 # cais
 
 [![CI](https://github.com/in100tiva/cais/actions/workflows/ci.yml/badge.svg)](https://github.com/in100tiva/cais/actions/workflows/ci.yml)
+[![Licença: Apache-2.0](https://img.shields.io/badge/licen%C3%A7a-Apache--2.0-blue.svg)](LICENSE)
 
 Plataforma de deploy em **um binário só**, escrita em Rust. Você aponta para um repositório
 do GitHub (ou uma imagem Docker) e o cais constrói, publica com HTTPS e troca a versão sem
@@ -249,3 +250,7 @@ Os testes unitários não precisam de Docker nem de rede externa. O fluxo comple
 | `hook.rs`      | Assinatura e leitura dos eventos do GitHub.                   |
 | `proxy.rs`     | Proxy reverso HTTP/1.1, HTTP/2 e WebSocket.                   |
 | `tls.rs`       | Certificados, SNI e cliente ACME.                             |
+
+## Licença
+
+[Apache-2.0](LICENSE).

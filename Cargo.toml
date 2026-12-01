@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Plataforma de deploy em um binário só: painel, fila, build e proxy com HTTPS automático sobre Docker."
 repository = "https://github.com/in100tiva/cais"
+license = "Apache-2.0"
 readme = "README.md"
 publish = false
 
