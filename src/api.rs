@@ -1432,10 +1432,8 @@ fn normalize_origin_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
     } else {
-        return None;
+        ("http", trimmed.strip_prefix("http://")?)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
     if authority.is_empty() || authority.contains('@') || authority.bytes().any(|b| b.is_ascii_whitespace()) {
@@ -4673,15 +4671,15 @@ fn status_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'sta
     }
 }
 
-/// Faixa da página de status quando não há o que mostrar: (sem monitor, falha ao ler).
+/// Faixa da página de status quando não há o que mostrar: (nenhum monitor ativo, falha ao ler).
 fn status_empty_labels(lang: &str) -> (&'static str, &'static str) {
     match lang {
-        "en" => ("No monitors configured", "Could not read monitors"),
-        "zh-CN" => ("尚未配置监控项", "无法读取监控项"),
-        "hi" => ("कोई मॉनिटर कॉन्फ़िगर नहीं है", "मॉनिटर पढ़े नहीं जा सके"),
-        "es" => ("Ningún monitor configurado", "No se pudieron leer los monitores"),
-        "fr" => ("Aucun moniteur configuré", "Impossible de lire les moniteurs"),
-        _ => ("Nenhum monitor configurado", "Não foi possível ler os monitores"),
+        "en" => ("No active monitors", "Could not read monitors"),
+        "zh-CN" => ("没有启用的监控项", "无法读取监控项"),
+        "hi" => ("कोई सक्रिय मॉनिटर नहीं है", "मॉनिटर पढ़े नहीं जा सके"),
+        "es" => ("Ningún monitor activo", "No se pudieron leer los monitores"),
+        "fr" => ("Aucun moniteur actif", "Impossible de lire les moniteurs"),
+        _ => ("Nenhum monitor ativo", "Não foi possível ler os monitores"),
     }
 }
 
@@ -4695,13 +4693,13 @@ async fn status_page(State(ctx): State<Ctx>, Query(q): Query<StatusQuery>) -> Ht
     let lang = q.lang.as_deref().filter(|l| is_valid_language(l)).unwrap_or(db_lang.as_str());
     let (title, ok_banner, down_banner, col_name, col_lat, footer) = status_labels(lang);
     let (empty_banner, error_banner) = status_empty_labels(lang);
-    // Sem monitor ou com falha de leitura a página não pode afirmar "tudo operacional".
+    // Sem monitor ativo ou com falha de leitura a página não pode afirmar "tudo operacional".
     let (checks, banner, banner_cls) = match ctx.db.uptime_checks() {
         Err(e) => {
             log!("cais: status page não leu os monitores: {e}");
             (Vec::new(), error_banner, "bad")
         }
-        Ok(c) if c.is_empty() => (c, empty_banner, "empty"),
+        Ok(c) if !c.iter().any(|c| c.enabled) => (c, empty_banner, "empty"),
         Ok(c) if c.iter().any(|c| c.enabled && c.last_status == "down") => (c, down_banner, "bad"),
         Ok(c) => (c, ok_banner, "ok"),
     };
@@ -5670,7 +5668,7 @@ mod tests {
         // Sem monitor a página não afirma que está tudo operacional.
         let (st, html) = req_raw(addr, "GET", "/status", &[], &[]).await;
         assert_eq!(st, StatusCode::OK);
-        assert!(html.contains("Nenhum monitor configurado"), "{html}");
+        assert!(html.contains("Nenhum monitor ativo"), "{html}");
         assert!(!html.contains("Todos os sistemas operacionais"), "{html}");
         let (s, v) = req_json(
             addr,
