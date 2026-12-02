@@ -1,0 +1,37 @@
+name: ✨ Ideia
+description: Sugerir um recurso ou uma melhoria
+title: '[Ideia]: '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Antes de sugerir, lembre da regra do projeto: o cais continua sendo **um binário só**, sem serviço obrigatório ao lado dele.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Qual problema isso resolve?
+      placeholder: Hoje, para fazer X, eu preciso ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Solução proposta
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternativas consideradas
+      description: Como você resolve isso hoje, ou como outras ferramentas (Coolify, Vercel, Dokku) resolvem.
+
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribuição
+      options:
+        - label: Posso abrir o PR com essa mudança

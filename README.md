@@ -251,6 +251,14 @@ Os testes unitários não precisam de Docker nem de rede externa. O fluxo comple
 | `proxy.rs`     | Proxy reverso HTTP/1.1, HTTP/2 e WebSocket.                   |
 | `tls.rs`       | Certificados, SNI e cliente ACME.                             |
 
+## Contribuindo
+
+O cais é aberto à comunidade. Comece pelo [CONTRIBUTING.md](CONTRIBUTING.md): ambiente,
+padrões e como abrir um PR. As issues com a label
+[`good first issue`](https://github.com/in100tiva/cais/labels/good%20first%20issue) são um bom
+ponto de partida, e dúvidas vão para as [Discussões](https://github.com/in100tiva/cais/discussions).
+Ao participar, você concorda com o [código de conduta](CODE_OF_CONDUCT.md).
+
 ## Licença
 
 [Apache-2.0](LICENSE).
