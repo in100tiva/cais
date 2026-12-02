@@ -6,3 +6,5 @@
 *.db-wal
 .env
 .env.*
+web/node_modules/
+web/.vite/

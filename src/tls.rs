@@ -26,11 +26,29 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const ACME_ALPN: &[u8] = b"acme-tls/1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeChallengeMode {
+    Auto,
+    TlsAlpn01,
+    Http01,
+}
+
+impl AcmeChallengeMode {
+    fn from_env() -> Self {
+        match std::env::var("CAIS_ACME_CHALLENGE").ok().as_deref().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("tls-alpn-01") => Self::TlsAlpn01,
+            Some(s) if s.eq_ignore_ascii_case("http-01") => Self::Http01,
+            _ => Self::Auto,
+        }
+    }
+}
 
 /// Name of the certificate served on a connection; inserted in the request extensions so the
 /// handler can refuse a Host that differs from it.
@@ -41,6 +59,7 @@ pub struct Sni(pub String);
 struct Entry {
     key: Option<Arc<CertifiedKey>>,
     renew_at: u64, // unix secs; 0 = no certificate yet
+    not_after: u64,
     retry_at: u64,
     fails: u32,
 }
@@ -51,7 +70,11 @@ pub struct Certs {
     directory_url: String,
     root_ca: Option<PathBuf>,
     domains: RwLock<HashMap<String, Entry>>,
+    custom_domains: RwLock<HashMap<String, (Arc<CertifiedKey>, u64)>>,
     challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    http_challenges: RwLock<HashMap<(String, String), String>>,
+    https_active: AtomicBool,
+    challenge_mode: AcmeChallengeMode,
     changed: Notify,
 }
 
@@ -77,9 +100,53 @@ impl Certs {
             directory_url: directory_url.to_string(),
             root_ca,
             domains: Default::default(),
+            custom_domains: Default::default(),
             challenges: Default::default(),
+            http_challenges: Default::default(),
+            https_active: AtomicBool::new(true),
+            challenge_mode: AcmeChallengeMode::from_env(),
             changed: Notify::new(),
         }))
+    }
+
+    pub fn set_https_active(&self, active: bool) {
+        self.https_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Carrega certificados customizados `(domain, pem, not_after)` com precedência sobre ACME.
+    pub fn set_custom_certs(&self, list: &[(String, String, u64)]) {
+        let t = now();
+        let mut loaded = HashMap::new();
+        for (domain, pem, not_after) in list {
+            let domain = domain.trim().to_ascii_lowercase();
+            if domain.is_empty() {
+                continue;
+            }
+            match load(pem.as_bytes()) {
+                Ok((key, _renew_at, parsed_not_after)) => {
+                    let eff_not_after =
+                        if *not_after > 0 { (*not_after).min(parsed_not_after) } else { parsed_not_after };
+                    if eff_not_after > t {
+                        loaded.insert(domain, (key, eff_not_after));
+                    }
+                }
+                Err(e) => log!("tls: certificado customizado invalido para {domain}: {e}"),
+            }
+        }
+        *self.custom_domains.write().unwrap_or_else(|e| e.into_inner()) = loaded;
+    }
+
+    fn has_valid_custom_cert(&self, domain: &str, t: u64) -> bool {
+        self.custom_domains.read().unwrap_or_else(|e| e.into_inner()).get(domain).is_some_and(|(_, exp)| *exp > t)
+    }
+
+    /// Retorna o valor `key_authorization` pendente para um desafio HTTP-01 (`/.well-known/acme-challenge/{token}`).
+    pub fn http_challenge(&self, domain: &str, token: &str) -> Option<String> {
+        self.http_challenges
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(domain.to_ascii_lowercase(), token.to_string()))
+            .cloned()
     }
 
     /// Replaces the allow-list. New names get their cached certificate from disk right away
@@ -95,11 +162,13 @@ impl Certs {
             .filter(|n| !have.contains(n))
             .map(|name| {
                 let mut e = Entry::default();
-                if let Ok((key, renew_at)) =
+                if let Ok((key, renew_at, not_after)) =
                     std::fs::read(self.cert_path(name)).map_err(Error::from).and_then(|pem| load(&pem))
+                    && not_after > now()
                 {
                     e.key = Some(key);
                     e.renew_at = renew_at;
+                    e.not_after = not_after;
                 }
                 // Backoff survives restarts and remove/re-add, otherwise a domain with broken
                 // DNS would be retried on every restart and burn the CA's failure rate limit.
@@ -121,7 +190,14 @@ impl Certs {
 
     /// True when an HTTPS handshake for `domain` (lowercase) can succeed right now.
     pub fn has_cert(&self, domain: &str) -> bool {
-        self.domains.read().unwrap_or_else(|e| e.into_inner()).get(domain).is_some_and(|e| e.key.is_some())
+        let t = now();
+        self.has_valid_custom_cert(domain, t)
+            || self
+                .domains
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(domain)
+                .is_some_and(|e| e.key.is_some() && e.not_after > t)
     }
 
     fn retry_path(&self, domain: &str) -> PathBuf {
@@ -140,13 +216,27 @@ impl ResolvesServerCert for Certs {
         if hello.alpn().is_some_and(|a| a.eq([ACME_ALPN])) {
             return self.challenges.read().unwrap_or_else(|e| e.into_inner()).get(&name).cloned();
         }
-        self.domains.read().unwrap_or_else(|e| e.into_inner()).get(&name)?.key.clone()
+        let t = now();
+        if let Some((key, exp)) = self.custom_domains.read().unwrap_or_else(|e| e.into_inner()).get(&name)
+            && *exp > t
+        {
+            return Some(Arc::clone(key));
+        }
+        let map = self.domains.read().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(&name)?;
+        (entry.not_after > t).then(|| entry.key.clone()).flatten()
     }
 }
 
-/// Accept loop. Handshake failures (unknown SNI, timeouts) just drop the socket.
-/// The peer address is available to the handler as `req.extensions().get::<SocketAddr>()`.
-pub async fn serve<F, Fut, B>(listener: TcpListener, certs: Arc<Certs>, handler: F) -> Result<(), Error>
+/// Loop de aceite HTTPS. Falhas de handshake (SNI desconhecido, timeout) apenas fecham o socket.
+/// O endereço do cliente fica disponível ao handler via `req.extensions().get::<SocketAddr>()`.
+pub async fn serve<F, Fut, B>(
+    listener: TcpListener,
+    certs: Arc<Certs>,
+    ip_limiter: crate::proxy::IpConnLimiter,
+    mut shutdown: watch::Receiver<bool>,
+    handler: F,
+) -> Result<(), Error>
 where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
@@ -160,18 +250,51 @@ where
         .with_cert_resolver(certs);
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_ALPN.to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let mut conns = JoinSet::new();
     loop {
-        // Same process-wide cap as the plain HTTP listener.
-        let Ok(permit) = crate::proxy::CONNS.acquire().await else { return Ok(()) };
-        let Ok((tcp, peer)) = listener.accept().await else {
-            // EMFILE and friends: do not spin.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if *shutdown.borrow() {
+            break;
+        }
+        // Mesmo teto global do listener HTTP simples.
+        let permit = tokio::select! {
+            p = crate::proxy::CONNS.acquire() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            _ = conns.join_next(), if !conns.is_empty() => continue,
+            _ = crate::proxy::wait_shutdown(&mut shutdown) => break,
+        };
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            _ = conns.join_next(), if !conns.is_empty() => {
+                drop(permit);
+                continue;
+            }
+            _ = crate::proxy::wait_shutdown(&mut shutdown) => {
+                drop(permit);
+                break;
+            }
+        };
+        let Ok((tcp, peer)) = accepted else {
+            // EMFILE e congêneres: evita giro em falso.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                _ = crate::proxy::wait_shutdown(&mut shutdown) => break,
+            }
             continue;
         };
-        let (acceptor, handler) = (acceptor.clone(), handler.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            let Ok(Ok(mut tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else {
+        let Some(ip_guard) = ip_limiter.try_acquire(peer.ip()) else {
+            continue;
+        };
+        crate::proxy::configure_tcp(&tcp);
+        let (acceptor, handler, mut conn_shutdown) = (acceptor.clone(), handler.clone(), shutdown.clone());
+        conns.spawn(async move {
+            let (_permit, _ip_guard) = (permit, ip_guard);
+            let accepted_tls = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)) => res,
+                _ = crate::proxy::wait_shutdown(&mut conn_shutdown) => return,
+            };
+            let Ok(Ok(mut tls)) = accepted_tls else {
                 return;
             };
             let (alpn, sni) = {
@@ -179,7 +302,7 @@ where
                 (conn.alpn_protocol().map(<[u8]>::to_vec), conn.server_name().unwrap_or_default().to_ascii_lowercase())
             };
             if alpn.as_deref() == Some(ACME_ALPN) {
-                // The CA only wanted to see the challenge certificate.
+                // A CA só queria validar o certificado de desafio.
                 let _ = tls.shutdown().await;
                 return;
             }
@@ -194,70 +317,118 @@ where
                 let fut = handler(req);
                 async move { Ok::<_, Infallible>(fut.await) }
             });
-            // Without a timer hyper's header read timeout is silently off (slowloris), and h2
-            // has no keep-alive ping to reap dead peers.
+            // Sem timer o timeout de leitura de cabeçalhos do hyper fica desligado (slowloris), e
+            // o h2 não envia keep-alive ping para colher clientes mortos.
             let mut b = auto::Builder::new(TokioExecutor::new());
             b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
             b.http2()
                 .timer(TokioTimer::new())
                 .keep_alive_interval(Duration::from_secs(20))
                 .keep_alive_timeout(Duration::from_secs(20))
-                // Each stream becomes one upstream socket; hyper's default of 200 per
-                // connection would let a handful of connections exhaust file descriptors.
+                // Cada stream vira um socket de upstream; o padrão de 200 do hyper permitiria que
+                // poucas conexões esgotassem os descritores de arquivo.
                 .max_concurrent_streams(32);
-            // ALPN already says which protocol it is: skip hyper-util's untimed preface sniffing.
+            // ALPN já define o protocolo: evita a detecção sem timeout do hyper-util.
             let b = if h2 { b.http2_only() } else { b.http1_only() };
             let conn = b.serve_connection_with_upgrades(TokioIo::new(tls), svc);
             tokio::pin!(conn);
-            tokio::select! {
-                _ = &mut conn => {}
-                // hyper has no timer for the h2 client preface (the pings only start after it):
-                // a peer that finishes TLS and stays silent would hold its permit forever.
-                // HTTP/1 is already covered by header_read_timeout.
-                _ = tokio::time::sleep(Duration::from_secs(15)), if h2 => {
-                    if started.load(Ordering::Relaxed) {
-                        let _ = conn.await;
+            let preface = tokio::time::sleep(Duration::from_secs(15));
+            tokio::pin!(preface);
+            let mut preface_armed = h2;
+            let mut shutting_down = false;
+            if *conn_shutdown.borrow() {
+                if !started.load(Ordering::Relaxed) {
+                    return;
+                }
+                shutting_down = true;
+                conn.as_mut().graceful_shutdown();
+            }
+            loop {
+                tokio::select! {
+                    _ = &mut conn => break,
+                    // O hyper não tem timer para o prefácio h2 do cliente (os pings só começam
+                    // depois dele): um cliente silencioso após o TLS seguraria a licença para sempre.
+                    _ = &mut preface, if preface_armed => {
+                        if !started.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        preface_armed = false;
+                    }
+                    _ = crate::proxy::wait_shutdown(&mut conn_shutdown), if !shutting_down => {
+                        shutting_down = true;
+                        if !started.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        conn.as_mut().graceful_shutdown();
                     }
                 }
             }
         });
     }
+    drop(listener);
+    while conns.join_next().await.is_some() {}
+    Ok(())
 }
 
-/// Issues and renews certificates for the allow-list. Run it as one background task.
-// shortcut: domains are processed one at a time (a CA validation takes seconds, a failing
-// one up to ~30s); make it concurrent if many apps get added at once.
-pub async fn run_acme(certs: Arc<Certs>) {
+/// Emite e renova certificados da lista permitida. Roda como uma tarefa em segundo plano.
+// shortcut: domínios são processados um por vez (validação na CA leva segundos, uma falha
+// até ~30s); tornar concorrente se muitos apps forem adicionados ao mesmo tempo.
+pub async fn run_acme(certs: Arc<Certs>, mut shutdown: watch::Receiver<bool>) {
     let mut account: Option<Account> = None;
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
         let t = now();
-        let due: Vec<String> =
-            certs.domains.read().unwrap().iter().filter(|(_, e)| is_due(e, t)).map(|(d, _)| d.clone()).collect();
+        let due: Vec<String> = certs
+            .domains
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(d, e)| is_due(e, t) && !certs.has_valid_custom_cert(d, t))
+            .map(|(d, _)| d.clone())
+            .collect();
         for domain in due {
-            // The snapshot can be minutes old by now (attempts are sequential): only the
-            // current allow-list may cause an order.
-            if !certs.domains.read().unwrap_or_else(|e| e.into_inner()).get(&domain).is_some_and(|e| is_due(e, now())) {
+            if *shutdown.borrow() {
+                return;
+            }
+            // O snapshot pode estar minutos atrasado (tentativas são sequenciais): só a lista
+            // permitida atual pode gerar uma ordem, e certificados customizados têm precedência.
+            if certs.has_valid_custom_cert(&domain, now())
+                || !certs
+                    .domains
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&domain)
+                    .is_some_and(|e| is_due(e, now()))
+            {
                 continue;
             }
-            // instant-acme sets no request timeout: one stalled connection to the CA would
-            // otherwise stop issuance and renewal for every domain until a restart.
-            let attempt = tokio::time::timeout(Duration::from_secs(120), async {
-                if account.is_none() {
-                    account = Some(load_account(&certs).await?);
+            // instant-acme não define timeout de requisição: uma conexão travada na CA pararia
+            // emissão e renovação de todos os domínios até o reinício.
+            let attempt = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(120), async {
+                    let acc = match account {
+                        Some(ref a) => a,
+                        None => account.insert(load_account(&certs).await?),
+                    };
+                    issue(&certs, acc, &domain).await
+                }) => res,
+                _ = crate::proxy::wait_shutdown(&mut shutdown) => {
+                    clear_challenges(&certs, &domain);
+                    return;
                 }
-                issue(&certs, account.as_ref().unwrap(), &domain).await
-            })
-            .await;
+            };
             let result = attempt.unwrap_or_else(|_| Err("ACME attempt timed out after 120s".into()));
-            certs.challenges.write().unwrap_or_else(|e| e.into_inner()).remove(&domain);
+            clear_challenges(&certs, &domain);
             // The guard is released before any file I/O or logging: every TLS handshake takes
             // this lock.
             let (line, retry_file) = {
                 let mut map = certs.domains.write().unwrap_or_else(|e| e.into_inner());
                 let Some(e) = map.get_mut(&domain) else { continue }; // removed meanwhile
                 match result {
-                    Ok((key, renew_at)) => {
-                        *e = Entry { key: Some(key), renew_at, retry_at: 0, fails: 0 };
+                    Ok((key, renew_at, not_after)) => {
+                        *e = Entry { key: Some(key), renew_at, not_after, retry_at: 0, fails: 0 };
                         (format!("tls: certificate issued for {domain}"), Some(None))
                     }
                     Err(err) => {
@@ -295,6 +466,7 @@ pub async fn run_acme(certs: Arc<Certs>) {
         tokio::select! {
             _ = certs.changed.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = crate::proxy::wait_shutdown(&mut shutdown) => return,
         }
     }
 }
@@ -334,7 +506,38 @@ async fn load_account(certs: &Certs) -> Result<Account, Error> {
     Ok(account)
 }
 
-async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<CertifiedKey>, u64), Error> {
+fn clear_challenges(certs: &Certs, domain: &str) {
+    certs.challenges.write().unwrap_or_else(|e| e.into_inner()).remove(domain);
+    certs.http_challenges.write().unwrap_or_else(|e| e.into_inner()).retain(|(d, _), _| d != domain);
+}
+
+async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
+    match certs.challenge_mode {
+        AcmeChallengeMode::TlsAlpn01 => issue_with(certs, account, domain, ChallengeType::TlsAlpn01).await,
+        AcmeChallengeMode::Http01 => issue_with(certs, account, domain, ChallengeType::Http01).await,
+        AcmeChallengeMode::Auto => {
+            if !certs.https_active.load(Ordering::Relaxed) {
+                return issue_with(certs, account, domain, ChallengeType::Http01).await;
+            }
+            match issue_with(certs, account, domain, ChallengeType::TlsAlpn01).await {
+                Ok(res) => Ok(res),
+                Err(err) if ca_unreachable(&err) => Err(err),
+                Err(err) => {
+                    clear_challenges(certs, domain);
+                    log!("tls: tls-alpn-01 falhou para {domain} ({err}); tentando fallback http-01");
+                    issue_with(certs, account, domain, ChallengeType::Http01).await
+                }
+            }
+        }
+    }
+}
+
+async fn issue_with(
+    certs: &Certs,
+    account: &Account,
+    domain: &str,
+    challenge_type: ChallengeType,
+) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
     let ids = [Identifier::Dns(domain.to_string())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await?;
     let mut authorizations = order.authorizations();
@@ -345,9 +548,25 @@ async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<Ce
             AuthorizationStatus::Valid => continue,
             s => return Err(format!("authorization is {s:?}").into()),
         }
-        let mut challenge = authz.challenge(ChallengeType::TlsAlpn01).ok_or("CA offered no tls-alpn-01 challenge")?;
-        let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
-        certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+        let mut challenge = authz
+            .challenge(challenge_type.clone())
+            .ok_or_else(|| format!("CA offered no {challenge_type:?} challenge"))?;
+        match challenge_type {
+            ChallengeType::TlsAlpn01 => {
+                let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
+                certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+            }
+            ChallengeType::Http01 => {
+                let token = challenge.token.clone();
+                let key_auth = challenge.key_authorization().as_str().to_string();
+                certs
+                    .http_challenges
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((domain.to_string(), token), key_auth);
+            }
+            _ => return Err("unsupported ACME challenge type".into()),
+        }
         challenge.set_ready().await?;
     }
     let status = order.poll_ready(&RetryPolicy::default()).await?;
@@ -357,13 +576,13 @@ async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<Ce
     let key_pem = order.finalize().await?;
     let chain_pem = order.poll_certificate(&RetryPolicy::default()).await?;
     let pem = format!("{key_pem}\n{chain_pem}");
-    let loaded = load(pem.as_bytes())?;
+    let (key, renew_at, not_after) = load(pem.as_bytes())?;
     // The certificate is valid even if it cannot be cached: serve it from memory instead of
     // discarding it and ordering another one (5 duplicate certificates per week at the CA).
     if let Err(e) = write_private(&certs.cert_path(domain), pem.as_bytes()) {
         log!("tls: certificate for {domain} issued but NOT saved ({e}); it will be re-issued after a restart");
     }
-    Ok(loaded)
+    Ok((key, renew_at, not_after))
 }
 
 /// Self-signed certificate carrying the acmeIdentifier extension (RFC 8737 section 3).
@@ -379,15 +598,15 @@ fn challenge_cert(domain: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, Erro
     Ok(Arc::new(CertifiedKey::new(vec![cert.der().clone()], key)))
 }
 
-/// Parses "private key + chain" PEM; returns the key and when to renew (2/3 of the lifetime,
-/// which works for 90-day, 45-day and 6-day certificates alike).
-fn load(pem: &[u8]) -> Result<(Arc<CertifiedKey>, u64), Error> {
+/// Interpreta PEM "chave privada + cadeia"; retorna a chave, o instante de renovação
+/// (2/3 da validade, servindo para 90, 45 ou 6 dias) e o `notAfter` em segundos unix.
+fn load(pem: &[u8]) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
     let chain = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(pem)?;
     let (not_before, not_after) =
         validity(chain.first().ok_or("no certificate in PEM")?).ok_or("unreadable validity")?;
     let key = CertifiedKey::from_der(chain, key, &ring::default_provider())?;
-    Ok((Arc::new(key), not_before + not_after.saturating_sub(not_before) / 3 * 2))
+    Ok((Arc::new(key), not_before + not_after.saturating_sub(not_before) / 3 * 2, not_after))
 }
 
 // The name becomes a file name and an ACME identifier: letters, digits, '-' and '.' only.
@@ -492,6 +711,15 @@ pub fn test_store(tag: &str, with_cert: &[&str], without_cert: &[&str]) -> Arc<C
 }
 
 #[cfg(test)]
+pub fn insert_test_http_challenge(certs: &Certs, domain: &str, token: &str, key_auth: &str) {
+    certs
+        .http_challenges
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((domain.to_ascii_lowercase(), token.to_string()), key_auth.to_string());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
@@ -526,7 +754,9 @@ mod tests {
     async fn start(certs: Arc<Certs>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, certs, |req: Request<Incoming>| async move {
+        let (_tx, shutdown) = watch::channel(false);
+        let limiter = crate::proxy::IpConnLimiter::new(256);
+        tokio::spawn(serve(listener, certs, limiter, shutdown, |req: Request<Incoming>| async move {
             let peer = req.extensions().get::<SocketAddr>().is_some();
             Response::new(Full::new(Bytes::from(format!("hello {:?} peer={peer}", req.version()))))
         }));
@@ -743,6 +973,166 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&certs.cert_path("app.test")), 0o600);
         assert_eq!(mode(&certs.dir), 0o700);
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn expired_cert_on_disk_is_not_served_and_triggers_renewal() {
+        let certs = Certs::new(&temp_dir("expired"), "https://pebble.invalid/dir", None).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["expired.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2020, 4, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = format!("{}\n{}", key.serialize_pem(), cert.pem());
+        write_private(&certs.cert_path("expired.test"), pem.as_bytes()).unwrap();
+
+        let valid = plant(&certs, "valid.test");
+        certs.set_domains(&["expired.test", "valid.test"]);
+
+        assert!(!certs.has_cert("expired.test"));
+        assert!(certs.has_cert("valid.test"));
+        {
+            let map = certs.domains.read().unwrap_or_else(|e| e.into_inner());
+            let entry = &map["expired.test"];
+            assert!(entry.key.is_none());
+            assert_eq!(entry.renew_at, 0);
+            assert!(is_due(entry, now()));
+        }
+
+        let addr = start(certs.clone()).await;
+        let c = client(&[cert.der().clone(), valid], &[b"http/1.1"]);
+        assert!(connect(&c, addr, "expired.test").await.is_err());
+        assert!(connect(&c, addr, "valid.test").await.is_ok());
+
+        // Simula certificado que venceu em memória após >30 dias: has_cert() e resolve() param de servi-lo.
+        {
+            let mut map = certs.domains.write().unwrap_or_else(|e| e.into_inner());
+            map.get_mut("valid.test").unwrap().not_after = now().saturating_sub(1);
+        }
+        assert!(!certs.has_cert("valid.test"));
+        assert!(connect(&c, addr, "valid.test").await.is_err());
+
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tls_per_ip_rate_limit_blocks_above_max_and_releases() {
+        let certs = Certs::new(&temp_dir("ratelimit"), "https://pebble.invalid/dir", None).unwrap();
+        let app = plant(&certs, "app.test");
+        certs.set_domains(&["app.test"]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, shutdown) = watch::channel(false);
+        tokio::spawn(serve(listener, certs.clone(), crate::proxy::IpConnLimiter::new(2), shutdown, |_| async {
+            Response::new(Full::new(Bytes::from_static(b"ok")))
+        }));
+
+        let h1 = client(&[app], &[b"http/1.1"]);
+        let c1 = connect(&h1, addr, "app.test").await.unwrap();
+        let c2 = connect(&h1, addr, "app.test").await.unwrap();
+        assert!(connect(&h1, addr, "app.test").await.is_err());
+
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let c3 = connect(&h1, addr, "app.test").await.unwrap();
+        drop((c2, c3));
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tls_graceful_shutdown_stops_accepting_and_drains_active() {
+        let certs = Certs::new(&temp_dir("shutdown"), "https://pebble.invalid/dir", None).unwrap();
+        let app = plant(&certs, "app.test");
+        certs.set_domains(&["app.test"]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, shutdown) = watch::channel(false);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let srv =
+            tokio::spawn(serve(listener, certs.clone(), crate::proxy::IpConnLimiter::new(16), shutdown, move |_| {
+                let entered_tx = entered_tx.clone();
+                let release_rx = release_rx.clone();
+                async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Response::new(Full::new(Bytes::from_static(b"drained")))
+                }
+            }));
+
+        let h1 = client(&[app], &[b"http/1.1"]);
+        let tls = connect(&h1, addr, "app.test").await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+        tokio::spawn(conn);
+        let req = Request::get("https://app.test/").header("host", "app.test").body(Full::<Bytes>::default()).unwrap();
+        let resp_fut = tokio::spawn(async move { sender.send_request(req).await });
+
+        entered_rx.await.unwrap();
+        tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!srv.is_finished(), "listener fechou antes da requisicao ativa drenar");
+        assert!(TcpStream::connect(addr).await.is_err(), "nova conexao aceita apos shutdown");
+
+        release_tx.send(()).unwrap();
+        let res = resp_fut.await.unwrap().unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes().as_ref(), b"drained");
+        srv.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn custom_certs_override_acme_and_resolve_tls_handshake() {
+        let certs = Certs::new(&temp_dir("custom"), "https://pebble.invalid/dir", None).unwrap();
+        let _acme_cert = plant(&certs, "app.test");
+        certs.set_domains(&["app.test"]);
+
+        // Gera certificado customizado distinto para o mesmo domínio: precisa ter precedência.
+        let mut params = rcgen::CertificateParams::new(vec!["app.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 11, 1);
+        params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+        let custom_key = rcgen::KeyPair::generate().unwrap();
+        let custom_cert = params.self_signed(&custom_key).unwrap();
+        let custom_pem = format!("{}\n{}", custom_key.serialize_pem(), custom_cert.pem());
+
+        let mut exp_params = rcgen::CertificateParams::new(vec!["expired-custom.test".to_string()]).unwrap();
+        exp_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        exp_params.not_after = rcgen::date_time_ymd(2020, 2, 1);
+        let exp_key = rcgen::KeyPair::generate().unwrap();
+        let exp_cert = exp_params.self_signed(&exp_key).unwrap();
+        let exp_pem = format!("{}\n{}", exp_key.serialize_pem(), exp_cert.pem());
+
+        certs.set_custom_certs(&[
+            ("APP.TEST".to_string(), custom_pem, 0),
+            ("expired-custom.test".to_string(), exp_pem, 0),
+        ]);
+
+        assert!(certs.has_cert("app.test"));
+        assert!(certs.has_valid_custom_cert("app.test", now()));
+        assert!(!certs.has_cert("expired-custom.test"));
+
+        // Cliente confiando APENAS no certificado customizado consegue concluir o handshake TLS.
+        let addr = start(certs.clone()).await;
+        let h1 = client(&[custom_cert.der().clone()], &[b"http/1.1"]);
+        assert_eq!(get(connect(&h1, addr, "app.test").await.unwrap(), "app.test").await, "hello HTTP/1.1 peer=true");
+
+        // HTTP-01 challenge lookup case-insensitive.
+        certs
+            .http_challenges
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(("app.test".into(), "tok123".into()), "tok123.thumb".into());
+        assert_eq!(certs.http_challenge("APP.Test", "tok123").as_deref(), Some("tok123.thumb"));
+        assert_eq!(certs.http_challenge("app.test", "other"), None);
+
         let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
     }
 }

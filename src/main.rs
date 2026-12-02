@@ -16,17 +16,31 @@ macro_rules! log {
 }
 
 mod api;
+mod backups;
 mod buildplan;
+mod cli;
+mod compose;
+mod cron;
+mod databases;
 mod db;
 mod deploy;
 mod gitfetch;
 mod hook;
+mod notify;
 mod proxy;
+mod s3;
+mod scheduler;
+mod templates;
 mod tls;
+mod totp;
+mod vault;
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::watch;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,8 +53,62 @@ fn listen_env(key: &str, default: &str) -> Option<String> {
     Some(env_or(key, default)).filter(|v| v != "off")
 }
 
+fn acquire_data_lock(data_dir: &Path) -> Result<std::fs::File, Error> {
+    let lock_path = data_dir.join(".cais.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    file.try_lock().map_err(|e| {
+        format!(
+            "outra instância do cais já está rodando em {} (trava {} ocupada: {e})",
+            data_dir.display(),
+            lock_path.display()
+        )
+    })?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log!("cais: falha ao registrar SIGTERM ({e}); seguindo apenas com SIGINT");
+            None
+        }
+    };
+    let term = async {
+        match sigterm.as_mut() {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+    let _ = shutdown_tx.send(true);
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+    let _ = tokio::signal::ctrl_c().await;
+    let _ = shutdown_tx.send(true);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(res) = cli::dispatch(&args).await {
+        return res;
+    }
     let data_dir = PathBuf::from(env_or("CAIS_DATA", "./data"));
     std::fs::create_dir_all(&data_dir)?;
     // O banco guarda segredos dos apps: só o dono do processo pode entrar no diretório.
@@ -49,10 +117,12 @@ async fn main() -> Result<(), Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    match std::env::args().nth(1).as_deref() {
+    match args.first().map(String::as_str) {
         None | Some("serve") => serve(data_dir).await,
         Some("proxy") => run_proxy(data_dir).await,
-        Some(other) => Err(format!("comando desconhecido: {other} (use `cais` ou `cais proxy`)").into()),
+        Some(other) => {
+            Err(format!("comando desconhecido: {other} (use `cais` ou `cais proxy`, ou `cais help`)").into())
+        }
     }
 }
 
@@ -80,8 +150,6 @@ async fn run_proxy(data_dir: PathBuf) -> Result<(), Error> {
             .parse()
             .map_err(|e| format!("CAIS_LISTEN precisa ser IP:porta para o proxy achar o painel: {e}"))?,
     };
-    // O caminho absoluto no log denuncia o erro clássico: proxy e painel com CAIS_DATA
-    // diferentes (o proxy criaria um banco vazio e responderia 404 para tudo).
     let db_path = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone()).join("cais.db");
     log!("proxy: banco em {} (CAIS_DATA precisa ser o mesmo do painel)", db_path.display());
     let db = db::Db::open(&data_dir.join("cais.db").to_string_lossy())?;
@@ -106,31 +174,35 @@ fn warn_port_range() {
 
 async fn serve(data_dir: PathBuf) -> Result<(), Error> {
     let listen = env_or("CAIS_LISTEN", "127.0.0.1:8700");
-    // O bind vem ANTES de tocar no banco: uma segunda instância na mesma porta morre aqui,
-    // sem marcar como falho o deploy em andamento da instância viva.
-    // shortcut: não protege contra outra instância com CAIS_LISTEN diferente no mesmo
-    // CAIS_DATA. Evoluir para um arquivo de trava no diretório de dados.
+    // Trava exclusiva em arquivo + bind ANTES de abrir o banco: impede duas instâncias no mesmo CAIS_DATA.
+    let _lock_file = acquire_data_lock(&data_dir)?;
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     let addr = listener.local_addr()?;
 
-    let db = db::Db::open(&data_dir.join("cais.db").to_string_lossy())?;
+    let vault = vault::NativeVault::open(&data_dir)?;
+    let db = db::Db::open_with_vault(&data_dir.join("cais.db").to_string_lossy(), vault)?;
     let interrupted = db.fail_interrupted()?;
     if !interrupted.is_empty() {
-        log!(
-            "cais: {} deploy(s) interrompido(s) pelo último desligamento foram marcados como falha",
-            interrupted.len()
-        );
+        if !interrupted.failed.is_empty() {
+            log!(
+                "cais: {} deploy(s) interrompido(s) pelo último desligamento foram marcados como falha",
+                interrupted.failed.len()
+            );
+        }
+        if !interrupted.needs_cleanup.is_empty() {
+            log!(
+                "cais: {} deploy(s) já trocado(s) antes do desligamento concluído(s); limpando sobras",
+                interrupted.needs_cleanup.len()
+            );
+        }
     }
     #[cfg(target_os = "linux")]
     warn_port_range();
 
-    // Segredos gerados no primeiro start vão para arquivos 0600, nunca para stdout (que
-    // acabaria no journal do systemd). O banco só é gravado depois que o arquivo existe,
-    // para não perder o valor.
-    let new_secret = |file_name: &str| -> Result<(String, PathBuf), Error> {
+    let new_secret = |file_name: &str| -> Result<(vault::SecretString, PathBuf), Error> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| format!("sem fonte de aleatoriedade: {e}"))?;
-        let secret = api::hex(&raw);
+        let secret = vault::SecretString::new(api::hex(&raw));
         let path = data_dir.join(file_name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -140,34 +212,45 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
             opts.mode(0o600);
         }
         let mut file = opts.open(&path)?;
-        writeln!(file, "{secret}")?;
+        writeln!(file, "{}", secret.expose())?;
         file.sync_all()?;
         Ok((secret, path))
     };
     if db.setting(api::TOKEN_HASH_KEY)?.is_none() {
         let (token, path) = new_secret("admin-token")?;
-        db.set_setting(api::TOKEN_HASH_KEY, &api::token_hash(&token))?;
+        db.set_setting(api::TOKEN_HASH_KEY, &api::token_hash(token.expose()))?;
         log!("cais: token de admin gravado em {}. Guarde no cofre e apague o arquivo.", path.display());
     }
-    // O segredo do webhook fica em claro no banco (é preciso dele para conferir o HMAC de
-    // cada entrega), protegido pelo diretório de dados 0700.
     if db.setting(api::HOOK_SECRET_KEY)?.is_none() {
         let (secret, path) = new_secret("hook-secret")?;
-        db.set_setting(api::HOOK_SECRET_KEY, &secret)?;
+        db.set_setting(api::HOOK_SECRET_KEY, &secret.into_string())?;
         log!("cais: segredo do webhook gravado em {}. Cole no campo Secret do webhook no GitHub.", path.display());
     }
+
+    let admin_token_hash = Arc::new(RwLock::new(db.setting(api::TOKEN_HASH_KEY)?));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_count: usize = env_or("CAIS_WORKERS", "3").parse().unwrap_or(3).clamp(1, 16);
+    let notify_throttle = notify::NotifyThrottle::new(std::time::Duration::from_secs(120));
 
     let ctx = deploy::Ctx {
         db,
         wake: Arc::new(tokio::sync::Notify::new()),
         data_dir,
         docker: env_or("CAIS_DOCKER", "docker"),
+        cancellations: Arc::new(Mutex::new(HashMap::new())),
+        shutdown: shutdown_rx,
+        admin_token_hash,
+        notify_throttle: notify_throttle.clone(),
     };
-    // A recuperação termina antes de o worker pegar o próximo deploy da fila.
+    // A recuperação termina antes de os workers pegarem o próximo deploy da fila.
     let worker_ctx = ctx.clone();
-    tokio::spawn(async move {
+    let workers_handle = tokio::spawn(async move {
         deploy::recover_interrupted(&worker_ctx, &interrupted).await;
-        deploy::worker(worker_ctx).await;
+        deploy::workers(worker_ctx, worker_count).await;
+    });
+    let sched_ctx = ctx.clone();
+    let scheduler_handle = tokio::spawn(async move {
+        scheduler::run(sched_ctx, notify_throttle).await;
     });
 
     if !addr.ip().is_loopback() {
@@ -175,7 +258,30 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
             "cais: AVISO: escutando em {addr} sem TLS. Quem tem o token controla o Docker (root). Prefira 127.0.0.1 + túnel SSH."
         );
     }
-    println!("cais ouvindo em http://{addr}");
-    axum::serve(listener, api::router(ctx)).await?;
+    println!("cais ouvindo em http://{addr} ({worker_count} workers)");
+    axum::serve(listener, api::router(ctx).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+        .await?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let _ = tokio::join!(workers_handle, scheduler_handle);
+    })
+    .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_data_lock_blocks_second_instance_until_released() {
+        let dir = std::env::temp_dir().join(format!("cais-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock1 = acquire_data_lock(&dir).unwrap();
+        assert!(acquire_data_lock(&dir).is_err());
+        drop(lock1);
+        assert!(acquire_data_lock(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

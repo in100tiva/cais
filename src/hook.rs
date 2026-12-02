@@ -61,13 +61,7 @@ fn repo_name(full: &str) -> Option<String> {
 // `Event::Ignored`, não erro: 4xx apareceria como entrega falha no GitHub para branches que
 // nenhum app acompanha. Evoluir o charset junto com o `validate_git_ref` se um app precisar.
 fn valid_branch(s: &str) -> bool {
-    (1..=200).contains(&s.len())
-        && s != "HEAD"
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-        && !s.contains("..")
-        && !s.ends_with('.')
-        && s.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+    crate::gitfetch::validate_ref_name(s).is_ok()
 }
 
 /// SHA-1 completo em hex. Devolve em minúsculas.

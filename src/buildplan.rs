@@ -51,6 +51,8 @@ pub const PROBE_FILES: &[&str] = &[
     "bun.lockb",
     "package-lock.json",
     "npm-shrinkwrap.json",
+    ".npmrc",
+    ".yarnrc.yml",
     "next.config.js",
     "next.config.mjs",
     "next.config.ts",
@@ -58,9 +60,49 @@ pub const PROBE_FILES: &[&str] = &[
     "next.config.mts",
 ];
 
+#[derive(Debug, Default, Clone)]
+pub struct DetectOpts<'a> {
+    pub build_pack: &'a str,
+    pub publish_directory: Option<&'a str>,
+}
+
+/// Decide se o build deve usar o `railpack` CLI + `docker buildx` conforme `build_pack` e disponibilidade.
+pub fn should_use_railpack(build_pack: &str, auto_err: Option<&str>, railpack_available: bool) -> Result<bool, String> {
+    match build_pack {
+        "railpack" => {
+            if railpack_available {
+                Ok(true)
+            } else {
+                Err("build_pack 'railpack' selecionado, mas o binário 'railpack' não está instalado no servidor".into())
+            }
+        }
+        "auto" if auto_err.is_some() && railpack_available => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// Normaliza e valida um subdiretório relativo seguro (`base_directory` / `publish_directory`).
+/// String vazia ou `"."` retorna `Ok("")` (raiz do repositório).
+pub fn safe_subpath(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 128 || trimmed.starts_with('/') || trimmed.contains("..") {
+        return Err("caminho relativo inválido (não pode começar com '/' nem conter '..')".into());
+    }
+    let ok = trimmed.split('/').all(|seg| {
+        !seg.is_empty() && seg != "." && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    if !ok {
+        return Err("caminho relativo inválido (use apenas letras, números, '-', '_', '.' e '/')".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug)]
 pub struct Plan {
-    /// "next" | "vite" | "node"
+    /// "next" | "next-export" | "vite" | "node" | "static"
     pub kind: &'static str,
     pub dockerfile: String,
     /// (caminho relativo à raiz do clone, conteúdo)
@@ -77,7 +119,16 @@ pub struct Plan {
 /// `cache_scope` identifica o app e entra no id de todo cache mount do BuildKit. Os ids são
 /// globais no host e o install roda os scripts do repositório como root com o cache montado
 /// para escrita: com um id só, quem faz push no app A envenenaria as dependências do app B.
+#[cfg(test)]
 pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Result<Plan, String> {
+    detect_with_opts(read, cache_scope, &DetectOpts::default())
+}
+
+pub fn detect_with_opts(
+    read: &dyn Fn(&str) -> Option<String>,
+    cache_scope: &str,
+    opts: &DetectOpts<'_>,
+) -> Result<Plan, String> {
     // O escopo vira texto de uma linha RUN: só o alfabeto que não significa nada para o
     // Dockerfile nem para o shell, mesmo que quem chama já tenha validado o nome do app.
     let scope_ok = (1..=64).contains(&cache_scope.len())
@@ -87,7 +138,7 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     }
     let unsupported = |why: &str| {
         format!(
-            "{why}. O cais só gera Dockerfile para Next.js, Vite (site estático) e API Node com script \"start\"; \
+            "{why}. O cais só gera Dockerfile para Next.js, Vite (site estático), sites estáticos e API Node com script \"start\"; \
              para qualquer outra stack, adicione um Dockerfile na raiz do repositório."
         )
     };
@@ -96,7 +147,28 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     if read("Dockerfile.dockerignore").is_some() {
         return Err(unsupported("o repositório tem Dockerfile.dockerignore mas não tem Dockerfile"));
     }
-    let raw = read("package.json").ok_or_else(|| unsupported("o repositório não tem Dockerfile nem package.json"))?;
+
+    let pub_dir = match opts.publish_directory {
+        Some(p) => safe_subpath(p)?,
+        None => String::new(),
+    };
+    let pub_copy_src = if pub_dir.is_empty() { ".".to_string() } else { pub_dir.clone() };
+
+    let raw_pkg = read("package.json");
+    if opts.build_pack == "static" && raw_pkg.is_none() {
+        let d = format!(
+            "# syntax=docker/dockerfile:1\n# Gerado pelo cais: site estatico puro.\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --chown=101:101 {pub_copy_src} /usr/share/nginx/html\nEXPOSE 8080\n"
+        );
+        return Ok(Plan {
+            kind: "static",
+            dockerfile: d,
+            extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+            port: 8080,
+            notes: vec![format!("Site estático puro: servindo '{pub_copy_src}' via nginx sem root.")],
+        });
+    }
+
+    let raw = raw_pkg.ok_or_else(|| unsupported("o repositório não tem Dockerfile nem package.json"))?;
     let pkg: Value = serde_json::from_str(&raw).map_err(|e| format!("package.json inválido: {e}"))?;
     let has = |dep: &str| ["dependencies", "devDependencies"].iter().any(|k| pkg[*k].get(dep).is_some());
     let script = |name: &str| pkg["scripts"][name].as_str().filter(|s| !s.trim().is_empty());
@@ -105,6 +177,19 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     };
 
     let mut notes = Vec::new();
+    if opts.build_pack == "static" && script("build").is_none() {
+        let d = format!(
+            "# syntax=docker/dockerfile:1\n# Gerado pelo cais: site estatico puro.\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --chown=101:101 {pub_copy_src} /usr/share/nginx/html\nEXPOSE 8080\n"
+        );
+        return Ok(Plan {
+            kind: "static",
+            dockerfile: d,
+            extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+            port: 8080,
+            notes: vec![format!("Site estático puro: servindo '{pub_copy_src}' via nginx sem root.")],
+        });
+    }
+
     let node = node_major(&pkg, read, &mut notes);
     let pm = package_manager(&pkg, read, cache_scope, &mut notes)?;
 
@@ -113,16 +198,44 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     );
     let build = format!("ENV NODE_ENV=production\n{BUILD_ENV}    {} build\n", pm.run);
 
+    if opts.build_pack == "static" {
+        let out_dir = if pub_dir.is_empty() { "dist" } else { pub_dir.as_str() };
+        d += &pm.install;
+        d += &build;
+        d += &format!(
+            "RUN test -d {out_dir} || {{ echo 'cais: o build estatico nao gerou o diretorio esperado'; exit 1; }}\n\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --from=build --chown=101:101 /app/{out_dir} /usr/share/nginx/html\nEXPOSE 8080\n"
+        );
+        return Ok(Plan {
+            kind: "static",
+            dockerfile: d,
+            extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+            port: 8080,
+            notes: vec![format!("Build estático: servindo '/app/{out_dir}' via nginx sem root.")],
+        });
+    }
+
     if has("next") {
         need_build("Next.js")?;
         let config = NEXT_CONFIGS.iter().find_map(|f| read(f));
         let output = next_output(config.as_deref().unwrap_or(""));
-        if output == Some("export") {
-            return Err(unsupported("Next.js com output: 'export' (site estático)"));
-        }
         d += "ENV NEXT_TELEMETRY_DISABLED=1\n";
         d += &pm.install;
         d += &build;
+        if output == Some("export") {
+            let out_dir = if pub_dir.is_empty() { "out" } else { pub_dir.as_str() };
+            d += &format!(
+                "RUN test -f {out_dir}/index.html || {{ echo 'cais: next export nao gerou {out_dir}/index.html (verifique output: export ou adicione um Dockerfile)'; exit 1; }}\n\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --from=build --chown=101:101 /app/{out_dir} /usr/share/nginx/html\nEXPOSE 8080\n"
+            );
+            notes.push("Next.js com output: \"export\": servido como site estático pelo nginx sem root.".into());
+            notes.push("variáveis NEXT_PUBLIC_* são lidas no build e ficam gravadas no JavaScript público: mudou o valor, refaça o deploy; nunca ponha segredo nelas.".into());
+            return Ok(Plan {
+                kind: "next-export",
+                dockerfile: d,
+                extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+                port: 8080,
+                notes,
+            });
+        }
         if output == Some("standalone") {
             // O `cp` é o da documentação do Next: o server.js mínimo não leva public/ nem .next/static.
             d += "RUN test -f .next/standalone/server.js || { echo 'cais: .next/standalone/server.js nao foi gerado (monorepo ou outputFileTracingRoot?): adicione um Dockerfile'; exit 1; }; \\\n    cp -r .next/static .next/standalone/.next/ && if [ -d public ]; then cp -r public .next/standalone/; fi\n";
@@ -261,7 +374,11 @@ fn package_manager(
         }
         Ok((manager == name).then(|| version.to_string()))
     };
-    let assemble = |setup: &str, mount: &str, install: &str| format!("{setup}COPY . .\nRUN {mount}{install}\n");
+    let npmrc = read(".npmrc").is_some();
+    let assemble = |setup: &str, mount: &str, install: &str, manifests: &[&str]| {
+        let copy = manifests.join(" ");
+        format!("{setup}COPY {copy} ./\nRUN {mount}{install}\nCOPY . .\n")
+    };
 
     if let Some(lock) = read("pnpm-lock.yaml") {
         let version = match pinned("pnpm")? {
@@ -278,11 +395,16 @@ fn package_manager(
                 major.into()
             }
         };
+        let mut manifests = vec!["package.json", "pnpm-lock.yaml"];
+        if npmrc {
+            manifests.push(".npmrc");
+        }
         return Ok(Pm {
             install: assemble(
                 &format!("RUN npm install -g pnpm@{version}\n"),
                 &cache("pnpm", "/var/cache/pnpm"),
                 "pnpm install --frozen-lockfile --store-dir /var/cache/pnpm",
+                &manifests,
             ),
             run: "pnpm run",
         });
@@ -298,41 +420,83 @@ fn package_manager(
             return Err("yarn.lock do Yarn 2+ sem \"packageManager\" no package.json: declare a versão (ex.: \"packageManager\": \"yarn@4.x.y\") ou adicione um Dockerfile".into());
         }
         pinned("yarn")?;
+        let mut manifests = vec!["package.json", "yarn.lock"];
+        if berry && read(".yarnrc.yml").is_some() {
+            manifests.push(".yarnrc.yml");
+        }
+        if npmrc {
+            manifests.push(".npmrc");
+        }
         let install = match berry {
             // O linker padrão do Yarn 2+ (pnp) não cria node_modules, e o CMD é um `node` puro,
             // sem o loader do PnP: o build passaria e o container morreria ao subir. A variável
             // não mexe no yarn.lock, então o --immutable continua valendo.
-            true => assemble(&format!("{setup}ENV YARN_NODE_LINKER=node-modules\n"), "", "yarn install --immutable"),
+            true => assemble(
+                &format!("{setup}ENV YARN_NODE_LINKER=node-modules\n"),
+                "",
+                "yarn install --immutable",
+                &manifests,
+            ),
             false => assemble(
                 setup,
                 &cache("yarn", "/usr/local/share/.cache/yarn"),
                 "yarn install --frozen-lockfile --production=false",
+                &manifests,
             ),
         };
         return Ok(Pm { install, run: "yarn run" });
     }
-    if read("bun.lock").or_else(|| read("bun.lockb")).is_some() {
+    let has_bun_lock = read("bun.lock").is_some();
+    let has_bun_lockb = read("bun.lockb").is_some();
+    if has_bun_lock || has_bun_lockb {
         let version = pinned("bun")?.unwrap_or_else(|| "1".into());
         notes.push("bun.lock: o bun instala as dependências, mas o app roda com node. Se o código usa APIs do Bun, adicione um Dockerfile.".into());
+        let mut manifests = vec!["package.json"];
+        if has_bun_lock {
+            manifests.push("bun.lock");
+        }
+        if has_bun_lockb {
+            manifests.push("bun.lockb");
+        }
+        if npmrc {
+            manifests.push(".npmrc");
+        }
         return Ok(Pm {
             install: assemble(
                 &format!("RUN npm install -g bun@{version}\n"),
                 &cache("bun", "/root/.bun/install/cache"),
                 "bun install --frozen-lockfile",
+                &manifests,
             ),
             run: "bun run",
         });
     }
     pinned("npm")?;
     let mount = cache("npm", "/root/.npm");
-    if read("package-lock.json").or_else(|| read("npm-shrinkwrap.json")).is_some() {
-        return Ok(Pm { install: assemble("", &mount, "npm ci --no-audit --no-fund"), run: "npm run" });
+    let has_pkg_lock = read("package-lock.json").is_some();
+    let has_shrinkwrap = read("npm-shrinkwrap.json").is_some();
+    if has_pkg_lock || has_shrinkwrap {
+        let mut manifests = vec!["package.json"];
+        if has_pkg_lock {
+            manifests.push("package-lock.json");
+        }
+        if has_shrinkwrap {
+            manifests.push("npm-shrinkwrap.json");
+        }
+        if npmrc {
+            manifests.push(".npmrc");
+        }
+        return Ok(Pm { install: assemble("", &mount, "npm ci --no-audit --no-fund", &manifests), run: "npm run" });
     }
     notes.push(
         "nenhum lockfile no repositório: usando \"npm install\", que não é reproduzível. Faça commit do lockfile."
             .into(),
     );
-    Ok(Pm { install: assemble("", &mount, "npm install --no-audit --no-fund"), run: "npm run" })
+    let mut manifests = vec!["package.json"];
+    if npmrc {
+        manifests.push(".npmrc");
+    }
+    Ok(Pm { install: assemble("", &mount, "npm install --no-audit --no-fund", &manifests), run: "npm run" })
 }
 
 /// Só o major, e como inteiro: é o que entra em `FROM node:<major>-slim`.
@@ -459,7 +623,8 @@ mod tests {
             assert!(line.is_ascii() && !line.contains("curl") && !line.contains("evil"), "{line:?}");
         }
         assert!(p.dockerfile.starts_with("# syntax=docker/dockerfile:1\n"));
-        assert_eq!(p.dockerfile.matches("\nFROM ").count(), 2);
+        let stages = p.dockerfile.matches("\nFROM ").count();
+        assert!(stages == 2 || (p.kind == "static" && stages == 1), "estágios inesperados: {stages}");
     }
 
     #[test]
@@ -470,8 +635,11 @@ mod tests {
         assert_eq!((p.kind, p.port), ("vite", 8080));
         let d = &p.dockerfile;
         assert!(d.contains("FROM node:24-slim AS build\n"));
-        assert!(d.contains("RUN npm install -g pnpm@9.15.4\nCOPY . .\n") && !d.contains("sha512"));
-        assert!(d.contains("RUN --mount=type=cache,id=cais-app-pnpm,target=/var/cache/pnpm pnpm install --frozen-lockfile --store-dir /var/cache/pnpm\n"));
+        assert!(
+            d.contains("RUN npm install -g pnpm@9.15.4\nCOPY package.json pnpm-lock.yaml ./\n")
+                && !d.contains("sha512")
+        );
+        assert!(d.contains("RUN --mount=type=cache,id=cais-app-pnpm,target=/var/cache/pnpm pnpm install --frozen-lockfile --store-dir /var/cache/pnpm\nCOPY . .\n"));
         assert!(d.contains("ENV NODE_ENV=production\nARG CAIS_DEPLOY\nRUN --mount=type=secret,id=env \\\n"));
         // Logo depois do build, e antes do estágio final: falha com mensagem clara se não há dist/index.html.
         let check = d.split_once("    pnpm run build\n").unwrap().1.split_once("\n\nFROM nginx/").unwrap().0;
@@ -551,7 +719,11 @@ mod tests {
         assert_eq!(next_output("/*\n * output: 'standalone'\n */\nexport default {}"), None);
         assert_eq!(next_output("export default { output: process.env.X }"), None);
         let export = [("package.json", NEXT), ("next.config.js", "module.exports = { output: 'export' }")];
-        assert!(plan(&export).unwrap_err().contains("adicione um Dockerfile"));
+        let p = plan(&export).unwrap();
+        assert_clean(&p);
+        assert_eq!((p.kind, p.port), ("next-export", 8080));
+        assert!(p.dockerfile.contains("COPY --from=build --chown=101:101 /app/out /usr/share/nginx/html\n"));
+        assert!(p.dockerfile.contains("FROM nginx/nginx-unprivileged:stable-alpine\n"));
     }
 
     #[test]
@@ -562,7 +734,7 @@ mod tests {
         let d = &p.dockerfile;
         assert!(!d.contains("type=secret"), "sem script build não há passo de build");
         // O /app do estágio final é do usuário node antes do USER: o app pode gravar no próprio diretório.
-        assert!(d.contains("npm ci --no-audit --no-fund\n\nFROM node:24-slim\nWORKDIR /app\nRUN chown node:node /app\nENV NODE_ENV=production PORT=3000\nCOPY --from=build --chown=node:node /app ./\n"));
+        assert!(d.contains("npm ci --no-audit --no-fund\nCOPY . .\n\nFROM node:24-slim\nWORKDIR /app\nRUN chown node:node /app\nENV NODE_ENV=production PORT=3000\nCOPY --from=build --chown=node:node /app ./\n"));
         assert!(d.ends_with("USER node\nEXPOSE 3000\nCMD [\"node\", \"server.js\"]\n"));
         assert_eq!(d.matches("RUN chown node:node /app\n").count(), 1, "só no estágio final");
         assert!(!p.notes.iter().any(|n| n.contains("SIGTERM")));
@@ -591,9 +763,9 @@ mod tests {
         };
         let p = install(&[("package.json", API), ("yarn.lock", "# yarn lockfile v1\n")]);
         assert!(p.dockerfile.contains(
-            "command -v corepack >/dev/null || npm install -g --force corepack && corepack enable yarn\nCOPY . .\n"
+            "command -v corepack >/dev/null || npm install -g --force corepack && corepack enable yarn\nCOPY package.json yarn.lock ./\n"
         ));
-        assert!(p.dockerfile.contains("yarn install --frozen-lockfile --production=false\n"));
+        assert!(p.dockerfile.contains("yarn install --frozen-lockfile --production=false\nCOPY . .\n"));
 
         let berry = API.replacen('{', r#"{"packageManager":"yarn@4.5.3","#, 1);
         let p = install(&[("package.json", &berry), ("yarn.lock", "__metadata:\n  version: 8\n")]);
@@ -601,7 +773,7 @@ mod tests {
         // node_modules o CMD com `node` puro não sobe). O Yarn 1 não recebe a variável.
         assert!(
             p.dockerfile.contains(
-                "corepack enable yarn\nENV YARN_NODE_LINKER=node-modules\nCOPY . .\nRUN yarn install --immutable\n"
+                "corepack enable yarn\nENV YARN_NODE_LINKER=node-modules\nCOPY package.json yarn.lock ./\nRUN yarn install --immutable\nCOPY . .\n"
             ) && !p.dockerfile.contains("4.5.3")
         );
         assert!(p.dockerfile.split("\nFROM ").nth(1).unwrap().contains("YARN_NODE_LINKER"));
@@ -611,8 +783,8 @@ mod tests {
 
         let p = install(&[("package.json", VITE), ("bun.lock", "{}")]);
         assert!(
-            p.dockerfile.contains("RUN npm install -g bun@1\nCOPY . .\n")
-                && p.dockerfile.contains("bun install --frozen-lockfile\n")
+            p.dockerfile.contains("RUN npm install -g bun@1\nCOPY package.json bun.lock ./\n")
+                && p.dockerfile.contains("bun install --frozen-lockfile\nCOPY . .\n")
         );
         assert!(p.dockerfile.contains("    bun run build\n") && p.notes.iter().any(|n| n.contains("bun")));
         assert!(install(&[("package.json", VITE), ("bun.lockb", "")]).dockerfile.contains("bun install"));
@@ -754,12 +926,14 @@ mod tests {
     fn detect_only_asks_for_probe_files() {
         let asked = std::cell::RefCell::new(Vec::<String>::new());
         // Cada cenário responde None ao que não é dele, o que leva o detect por todos os ramos.
-        let scenarios: [&[(&str, &str)]; 6] = [
+        let yarn_berry_pkg = r#"{"packageManager":"yarn@4.5.3","scripts":{"start":"node server.js"}}"#;
+        let scenarios: [&[(&str, &str)]; 7] = [
             &[],
             &[("package.json", NEXT)],
             &[("package.json", NEXT), ("next.config.mts", "export default {}")],
             &[("package.json", VITE)],
             &[("package.json", API), ("bun.lockb", "")],
+            &[("package.json", yarn_berry_pkg), ("yarn.lock", "__metadata:\n")],
             &[("package.json", API), (".nvmrc", "lts/*")],
         ];
         for files in scenarios {
@@ -911,5 +1085,82 @@ mod tests {
                 && !ignore.contains("Dockerfile")
                 && !ignore.lines().any(|l| l == ".env" || l == ".npmrc")
         );
+    }
+
+    #[test]
+    fn copy_manifests_runs_before_install_and_copy_all_after_install_before_build() {
+        let yarn_berry = VITE.replacen('{', r#"{"packageManager":"yarn@4.5.3","#, 1);
+        for (files, copy_line, install_needle, build_needle) in [
+            (
+                vec![("package.json", VITE), ("package-lock.json", "{}"), (".npmrc", "registry=https://r.test\n")],
+                "COPY package.json package-lock.json .npmrc ./",
+                "npm ci --no-audit --no-fund",
+                "npm run build",
+            ),
+            (
+                vec![("package.json", VITE), ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")],
+                "COPY package.json pnpm-lock.yaml ./",
+                "pnpm install --frozen-lockfile",
+                "pnpm run build",
+            ),
+            (
+                vec![
+                    ("package.json", &yarn_berry),
+                    ("yarn.lock", "__metadata:\n"),
+                    (".yarnrc.yml", "nodeLinker: node-modules\n"),
+                ],
+                "COPY package.json yarn.lock .yarnrc.yml ./",
+                "yarn install --immutable",
+                "yarn run build",
+            ),
+            (
+                vec![("package.json", VITE), ("bun.lock", "{}")],
+                "COPY package.json bun.lock ./",
+                "bun install --frozen-lockfile",
+                "bun run build",
+            ),
+        ] {
+            let p = plan(&files).unwrap();
+            assert_clean(&p);
+            let i_copy_m = p.dockerfile.find(copy_line).expect(copy_line);
+            let i_inst = p.dockerfile.find(install_needle).expect(install_needle);
+            let i_copy_all = p.dockerfile.find("COPY . .\n").expect("COPY . .");
+            let i_build = p.dockerfile.find(build_needle).expect(build_needle);
+            assert!(i_copy_m < i_inst && i_inst < i_copy_all && i_copy_all < i_build, "{}", p.dockerfile);
+        }
+    }
+
+    #[test]
+    fn static_pure_and_static_with_build_and_railpack_and_subpath() {
+        let pure = detect_with_opts(
+            &|_| None,
+            "site",
+            &DetectOpts { build_pack: "static", publish_directory: Some("public/") },
+        )
+        .unwrap();
+        assert_clean(&pure);
+        assert_eq!((pure.kind, pure.port), ("static", 8080));
+        assert!(pure.dockerfile.contains("COPY --chown=101:101 public /usr/share/nginx/html\n"));
+
+        let built = detect_with_opts(
+            &|p| (p == "package.json").then(|| VITE.to_string()),
+            "site",
+            &DetectOpts { build_pack: "static", publish_directory: Some("build") },
+        )
+        .unwrap();
+        assert_clean(&built);
+        assert_eq!((built.kind, built.port), ("static", 8080));
+        assert!(built.dockerfile.contains("COPY --from=build --chown=101:101 /app/build /usr/share/nginx/html\n"));
+
+        assert_eq!(safe_subpath("./apps/web/").unwrap(), "apps/web");
+        assert_eq!(safe_subpath(".").unwrap(), "");
+        assert!(safe_subpath("../etc").is_err());
+        assert!(safe_subpath("/etc/passwd").is_err());
+        assert!(safe_subpath("apps;rm -rf").is_err());
+
+        assert!(should_use_railpack("railpack", None, true).unwrap());
+        assert!(should_use_railpack("railpack", None, false).is_err());
+        assert!(should_use_railpack("auto", Some("err"), true).unwrap());
+        assert!(!should_use_railpack("auto", None, true).unwrap());
     }
 }

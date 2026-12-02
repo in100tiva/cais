@@ -1,25 +1,25 @@
 //! Motor de deploy: validação das entradas, chamadas ao Docker e o worker da fila.
 
-use crate::db::{App, Db};
-use std::collections::BTreeMap;
+use crate::buildplan::{DetectOpts, PROBE_FILES, dockerignore, safe_subpath, should_use_railpack};
+use crate::db::{App, Db, InterruptedRecovery};
+use crate::notify::NotifyThrottle;
+use crate::vault::SecretScrubber;
+use base64::Engine as _;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 /// Limite para passos que baixam ou compilam (clone, pull, build).
-// shortcut: limites fixos. Evoluir para limite por app + rota de cancelamento.
 const LONG: Duration = Duration::from_secs(30 * 60);
 /// Limite para comandos que deveriam ser instantâneos (run, stop, start, rm, logs).
 const SHORT: Duration = Duration::from_secs(120);
-/// Quanto esperar o app responder HTTP depois de subir (Next.js frio leva alguns segundos).
-// shortcut: fixo e sempre em "/". Evoluir para caminho e prazo configuráveis por app.
-const HEALTH_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
-/// Tempo para o proxy reler a rota (1 s) e os pedidos em andamento no container antigo terminarem.
-const DRAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 /// Tempo para o proxy (outro processo) reler a tabela de rotas depois de uma gravação.
 const ROUTE_PICKUP: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1500 });
 /// Pausa entre tentativas de remoção de app (cobre um restart do daemon do Docker).
@@ -28,6 +28,9 @@ const DESTROY_RETRY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3
 const MAX_LINE: u64 = 8 * 1024;
 /// Teto de linhas gravadas por fluxo (stdout ou stderr) de cada comando.
 const MAX_LINES: usize = 20_000;
+/// Tamanho do lote e intervalo máximo de flush para `deployment_logs`.
+const LOG_BATCH_MAX: usize = 64;
+const LOG_FLUSH_MS: u64 = 100;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -37,6 +40,26 @@ pub struct Ctx {
     /// Binário do Docker (configurável para testes). Podman não é suportado para apps com
     /// `port`: a checagem de versão do deploy só vale para o Docker Engine.
     pub docker: String,
+    pub cancellations: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    pub shutdown: watch::Receiver<bool>,
+    pub admin_token_hash: Arc<RwLock<Option<String>>>,
+    pub notify_throttle: NotifyThrottle,
+}
+
+#[cfg(test)]
+pub fn test_ctx(db: Db, data_dir: PathBuf) -> (Ctx, watch::Sender<bool>) {
+    let (tx, rx) = watch::channel(false);
+    let ctx = Ctx {
+        db,
+        wake: Arc::new(Notify::new()),
+        data_dir,
+        docker: "docker".into(),
+        cancellations: Arc::new(Mutex::new(HashMap::new())),
+        shutdown: rx,
+        admin_token_hash: Arc::new(RwLock::new(None)),
+        notify_throttle: NotifyThrottle::new(Duration::from_secs(60)),
+    };
+    (ctx, tx)
 }
 
 // ---------- validação (fronteira de confiança: tudo aqui vira argumento de processo) ----------
@@ -70,14 +93,12 @@ pub fn validate_git_url(s: &str) -> Result<(), String> {
 }
 
 pub fn validate_git_ref(s: &str) -> Result<(), String> {
-    let ok = !s.is_empty()
-        && s.len() <= 200
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && !s.contains("..")
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
-    ok.then_some(()).ok_or_else(|| "git_ref inválido (branch ou tag)".into())
+    let name = s.strip_prefix(TAG_PREFIX).unwrap_or(s);
+    crate::gitfetch::validate_ref_name(name)
 }
 
+/// Valida variável de runtime: permite `\n` e `\r` (montados via `/run/secrets/`),
+/// mas continua rejeitando byte nulo e nomes inválidos.
 pub fn validate_env(key: &str, value: &str) -> Result<(), String> {
     let key_ok = !key.is_empty()
         && key.len() <= 200
@@ -86,10 +107,55 @@ pub fn validate_env(key: &str, value: &str) -> Result<(), String> {
     if !key_ok {
         return Err(format!("variável de ambiente inválida: {key:?}"));
     }
-    // shortcut: o --env-file do Docker é uma variável por linha, então valor com quebra de
-    // linha (ex.: chave PEM) é recusado. Evoluir para codificar em base64 ou montar arquivo.
-    if value.contains(['\n', '\r', '\0']) {
-        return Err(format!("o valor de {key} contém quebra de linha ou byte nulo (não suportado)"));
+    if value.contains('\0') {
+        return Err(format!("o valor de {key} contém byte nulo (não suportado)"));
+    }
+    Ok(())
+}
+
+/// Variáveis de build entram via `--secret id=env` lido linha a linha no Dockerfile: não aceitam quebras de linha.
+pub fn validate_build_var(key: &str, value: &str) -> Result<(), String> {
+    validate_env(key, value)?;
+    if value.contains(['\n', '\r']) {
+        return Err(format!("o valor de {key} em build contém quebra de linha (não suportado)"));
+    }
+    Ok(())
+}
+
+pub fn validate_health_path(path: &str) -> Result<(), String> {
+    let ok = path.starts_with('/') && path.len() <= 256 && !path.chars().any(|c| c.is_control() || c.is_whitespace());
+    ok.then_some(()).ok_or_else(|| "health_path deve começar com '/' e não conter controle ou espaços".into())
+}
+
+pub fn validate_resource_limits(
+    health_timeout_secs: u64,
+    health_status_max: u16,
+    drain_secs: u64,
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+    pids_limit: u32,
+) -> Result<(), String> {
+    if !(1..=3600).contains(&health_timeout_secs) {
+        return Err("health_timeout_secs deve estar entre 1 e 3600".into());
+    }
+    if !(200..=599).contains(&health_status_max) {
+        return Err("health_status_max deve estar entre 200 e 599".into());
+    }
+    if drain_secs > 300 {
+        return Err("drain_secs deve ser no máximo 300".into());
+    }
+    if let Some(mb) = memory_mb
+        && mb < 16
+    {
+        return Err("memory_mb deve ser no mínimo 16".into());
+    }
+    if let Some(c) = cpus
+        && (!c.is_finite() || c <= 0.0)
+    {
+        return Err("cpus deve ser um número finito maior que 0".into());
+    }
+    if pids_limit < 16 {
+        return Err("pids_limit deve ser no mínimo 16".into());
     }
     Ok(())
 }
@@ -100,6 +166,44 @@ pub fn validate_domain(s: &str) -> Result<(), String> {
     })
 }
 
+pub fn validate_build_pack(bp: &str) -> Result<(), String> {
+    matches!(bp, "auto" | "dockerfile" | "compose" | "railpack" | "static" | "image")
+        .then_some(())
+        .ok_or_else(|| format!("build_pack inválido: {bp:?}"))
+}
+
+pub fn validate_cmd_hook(cmd: &str) -> Result<(), String> {
+    let t = cmd.trim();
+    if t.is_empty() || cmd.len() > 1024 || cmd.contains('\0') {
+        return Err("comando de hook deve ter entre 1 e 1024 caracteres sem bytes nulos".into());
+    }
+    Ok(())
+}
+
+pub fn validate_volume_name(s: &str) -> Result<(), String> {
+    let ok = !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    ok.then_some(()).ok_or_else(|| "nome de volume inválido".into())
+}
+
+pub fn validate_container_path(s: &str) -> Result<(), String> {
+    let ok = s.starts_with('/')
+        && s.len() <= 255
+        && !s.contains("..")
+        && !s.contains(':')
+        && !s.contains('\0')
+        && !s.chars().any(char::is_control);
+    ok.then_some(()).ok_or_else(|| "caminho no container inválido (use caminho absoluto sem '..' nem ':')".into())
+}
+
+pub fn validate_watch_path(s: &str) -> Result<(), String> {
+    let t = s.trim();
+    let ok = !t.is_empty() && t.len() <= 200 && !t.contains("..") && !t.contains('\0');
+    ok.then_some(()).ok_or_else(|| "watch_path inválido".into())
+}
+
 // ---------- portas locais ----------
 
 /// Faixa de portas de loopback que o cais reserva para os containers. Fica abaixo da faixa
@@ -107,33 +211,18 @@ pub fn validate_domain(s: &str) -> Result<(), String> {
 const PORT_FIRST: u16 = 20000;
 const PORT_LAST: u16 = 29999;
 
-/// Porta fixada pelo cais, não efêmera do Docker: a efêmera muda a cada restart do container
-/// e, depois de um reboot, dois apps podem trocar de porta (o proxy serviria um no domínio
-/// do outro). A fixada faz parte da configuração do container e sobrevive a reboot.
-/// Rodízio: uma porta liberada só volta a ser usada depois de dar a volta na faixa, então uma
-/// rota desatualizada cai em porta fechada (502), nunca no container de outro app.
-/// Pula as portas que a rota ou a porta fixa de qualquer app ainda aponta: o Docker só
-/// protege a porta de container RODANDO, e a de um app parado ou em crash-loop não pode ir
-/// para outro app (o domínio do primeiro passaria a servir o segundo).
-fn next_port(db: &Db) -> Result<u16, String> {
-    let stored = db.setting("next_port").map_err(|e| e.to_string())?;
-    let mut port =
-        stored.and_then(|s| s.parse().ok()).filter(|p| (PORT_FIRST..=PORT_LAST).contains(p)).unwrap_or(PORT_FIRST);
-    for _ in PORT_FIRST..=PORT_LAST {
-        let next = if port == PORT_LAST { PORT_FIRST } else { port + 1 };
-        if !db.port_claimed(port).map_err(|e| e.to_string())? {
-            db.set_setting("next_port", &next.to_string()).map_err(|e| e.to_string())?;
-            return Ok(port);
-        }
-        port = next;
-    }
-    Err(format!("nenhuma porta local livre na faixa {PORT_FIRST}-{PORT_LAST}"))
-}
-
 /// O Docker é quem arbitra: ele faz o bind antes de programar a rede. Estes são os dois
 /// textos de erro (porta de outro container / porta de outro processo).
 fn is_port_conflict(error: &str) -> bool {
     error.contains("port is already allocated") || error.contains("address already in use")
+}
+
+pub const INTERNAL_NETWORK: &str = "cais-internal";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkMode {
+    Loopback,
+    Bridge,
 }
 
 /// Antes do Docker 28, `-p 127.0.0.1:...` podia ser alcançado por vizinhos na mesma rede
@@ -142,30 +231,81 @@ fn loopback_publish_is_private(server_version: &str) -> bool {
     server_version.trim().split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major >= 28)
 }
 
-/// Espera o app responder HTTP de verdade. Só "container rodando" não basta: o docker-proxy
-/// aceita a conexão TCP antes de o app estar escutando.
-async fn http_ready(ctx: &Ctx, container: &str, port: u16, host: &str) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    let deadline = tokio::time::Instant::now() + HEALTH_WAIT;
+/// Resolve o modo de rede conforme `CAIS_NETWORK_MODE=auto|loopback|bridge` e a versão do Docker.
+pub fn resolve_network_mode(env_val: Option<&str>, server_version: &str) -> Result<NetworkMode, String> {
+    let mode = env_val.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
+    match mode.to_ascii_lowercase().as_str() {
+        "auto" => {
+            if loopback_publish_is_private(server_version) {
+                Ok(NetworkMode::Loopback)
+            } else {
+                Ok(NetworkMode::Bridge)
+            }
+        }
+        "loopback" => {
+            if loopback_publish_is_private(server_version) {
+                Ok(NetworkMode::Loopback)
+            } else {
+                Err(format!(
+                    "CAIS_NETWORK_MODE=loopback exige Docker Engine 28+ (servidor respondeu {:?}; use auto ou bridge)",
+                    server_version.trim()
+                ))
+            }
+        }
+        "bridge" => Ok(NetworkMode::Bridge),
+        other => Err(format!("CAIS_NETWORK_MODE inválido: {other:?} (use auto, loopback ou bridge)")),
+    }
+}
+
+async fn http_ready_addr(
+    ctx: &Ctx,
+    container: &str,
+    addr: SocketAddr,
+    host: &str,
+    app: &App,
+    cancel: &mut watch::Receiver<bool>,
+    check_docker: bool,
+) -> Result<(), String> {
+    let wait_secs = if cfg!(test) { app.health_timeout_secs.min(3) } else { app.health_timeout_secs };
+    let wait = Duration::from_secs(wait_secs.max(1));
+    let deadline = tokio::time::Instant::now() + wait;
+    let path = if app.health_path.is_empty() { "/" } else { app.health_path.as_str() };
     loop {
+        if *cancel.borrow() {
+            return Err("deploy cancelado pelo usuário".into());
+        }
+        if *ctx.shutdown.borrow() {
+            return Err("interrompido pelo desligamento do cais".into());
+        }
         let attempt = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-            s.write_all(format!("GET / HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes()).await.ok()?;
-            let mut head = Vec::new();
-            (&mut s).take(64).read_to_end(&mut head).await.ok()?;
-            // "HTTP/1.1 200 OK": qualquer resposta abaixo de 500 prova que o app está servindo.
-            String::from_utf8_lossy(&head).split(' ').nth(1)?.parse::<u16>().ok()
+            let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .ok()?;
+            let mut reader = BufReader::new(s);
+            let mut line = String::new();
+            (&mut reader).take(1024).read_line(&mut line).await.ok()?;
+            line.split(' ').nth(1)?.trim().parse::<u16>().ok()
         })
         .await;
         match attempt {
-            Ok(Some(status)) if status < 500 => return Ok(()),
-            _ if !is_healthy(ctx, container).await => {
+            Ok(Some(status)) if (200..=app.health_status_max).contains(&status) => return Ok(()),
+            _ if check_docker && !is_healthy(ctx, container).await => {
                 return Err("o container parou ou reiniciou durante a inicialização".into());
             }
             _ if tokio::time::Instant::now() >= deadline => {
-                return Err(format!("o app não respondeu HTTP na porta {port} em {} s", HEALTH_WAIT.as_secs()));
+                return Err(format!(
+                    "o app não respondeu HTTP ({path}) na porta {} em {} s",
+                    addr.port(),
+                    wait.as_secs()
+                ));
             }
-            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            _ => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = wait_true(cancel) => return Err("deploy cancelado pelo usuário".into()),
+                }
+            }
         }
     }
 }
@@ -177,11 +317,15 @@ pub fn container_name(app: &str, deployment_id: i64) -> String {
 }
 
 /// Um container pertence ao app só se o nome for exatamente `cais-<app>-<número>`.
-fn is_container_of(app: &str, name: &str) -> bool {
+fn container_dep_id<'a>(app: &str, name: &'a str) -> Option<&'a str> {
     name.strip_prefix("cais-")
         .and_then(|r| r.strip_prefix(app))
         .and_then(|r| r.strip_prefix('-'))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_container_of(app: &str, name: &str) -> bool {
+    container_dep_id(app, name).is_some()
 }
 
 /// Conteúdo do --env-file. As variáveis vão por arquivo (0600) e nunca pelo ambiente do
@@ -191,21 +335,62 @@ pub fn env_file_content(env: &BTreeMap<String, String>) -> String {
     env.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
-/// `host_port`: a porta fixa do app ou a que o cais reservou para este deploy.
+/// `host_port`: porta loopback (quando em modo loopback); `bridge_network`: rede isolada
+/// (ex.: `cais-internal` em Docker < 28, sem publicar `-p` no host).
+#[cfg(test)]
 pub fn run_args(
     app: &App,
     image: &str,
     container: &str,
     env_file: Option<&str>,
+    secret_mounts: &[(String, String)],
     host_port: Option<u16>,
+    bridge_network: Option<&str>,
+) -> Vec<String> {
+    run_args_with_mounts(app, image, container, env_file, secret_mounts, &[], host_port, bridge_network)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_args_with_mounts(
+    app: &App,
+    image: &str,
+    container: &str,
+    env_file: Option<&str>,
+    secret_mounts: &[(String, String)],
+    extra_mounts: &[(String, String, bool)],
+    host_port: Option<u16>,
+    bridge_network: Option<&str>,
 ) -> Vec<String> {
     // --init: o processo do app deixa de ser o PID 1. Como PID 1, o Node ignora SIGTERM se o
     // app não tratar o sinal, e cada troca de container esperaria 10 s até o SIGKILL.
-    let mut a: Vec<String> =
-        ["run", "-d", "--init", "--name", container, "--restart", "unless-stopped"].map(String::from).to_vec();
+    let mut a: Vec<String> = [
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        container,
+        "--restart",
+        "unless-stopped",
+        "--security-opt=no-new-privileges",
+        "--ulimit",
+        "core=0:0",
+    ]
+    .map(String::from)
+    .to_vec();
+    a.extend(["--pids-limit".into(), app.pids_limit.to_string()]);
+    a.extend(["--log-opt".into(), "max-size=20m".into(), "--log-opt".into(), "max-file=3".into()]);
+    if let Some(mb) = app.memory_mb {
+        a.extend(["--memory".into(), format!("{mb}m")]);
+    }
+    if let Some(cpus) = app.cpus {
+        a.extend(["--cpus".into(), format!("{cpus}")]);
+    }
     a.push("--label".into());
     a.push(format!("cais.app={}", app.name));
-    if let (Some(host), Some(port)) = (host_port, app.port) {
+    if let Some(net) = bridge_network {
+        a.push("--network".into());
+        a.push(net.into());
+    } else if let (Some(host), Some(port)) = (host_port, app.port) {
         // Só loopback: `-p` em 0.0.0.0 fura o firewall (ufw). A exposição pública é do proxy.
         a.push("-p".into());
         a.push(format!("127.0.0.1:{host}:{port}"));
@@ -214,15 +399,34 @@ pub fn run_args(
         a.push("--env-file".into());
         a.push(path.into());
     }
+    for (host_path, key) in secret_mounts {
+        a.push("-v".into());
+        a.push(format!("{host_path}:/run/secrets/{key}:ro"));
+    }
+    for (src, dst, ro) in extra_mounts {
+        a.push("-v".into());
+        if *ro {
+            a.push(format!("{src}:{dst}:ro"));
+        } else {
+            a.push(format!("{src}:{dst}"));
+        }
+    }
     a.push(image.into());
     a
 }
 
-/// Argumentos de `docker build`. As variáveis do app entram como SEGREDO do BuildKit
-/// (`--secret id=env`): ficam disponíveis no build (NEXT_PUBLIC_*, VITE_*) sem ir para argv
-/// nem para as camadas da imagem.
+/// Argumentos de `docker build`. As variáveis de build entram como SEGREDO do BuildKit
+/// (`--secret id=env`): ficam disponíveis no build sem ir para argv nem para as camadas.
+#[cfg(test)]
 pub fn build_args(tag: &str, dir: &str, dep: i64, env_file: Option<&str>) -> Vec<String> {
+    build_args_opts(tag, dir, dep, env_file, false)
+}
+
+pub fn build_args_opts(tag: &str, dir: &str, dep: i64, env_file: Option<&str>, no_cache: bool) -> Vec<String> {
     let mut a: Vec<String> = ["build", "-t", tag].map(String::from).to_vec();
+    if no_cache {
+        a.push("--no-cache".into());
+    }
     // Sempre: o conteúdo do segredo não entra na chave de cache do BuildKit. O Dockerfile
     // gerado (e o do repositório, se quiser as variáveis no build) declara `ARG CAIS_DEPLOY`
     // antes do RUN que monta o segredo; mudar o valor refaz o passo quando só as variáveis
@@ -267,67 +471,230 @@ fn write_repo_file(dir: &Path, name: &str, content: &str) -> Result<(), String> 
     file.write_all(content.as_bytes()).map_err(|e| format!("não consegui gravar {name}: {e}"))
 }
 
-/// Prepara o checkout para o build. Devolve a porta sugerida quando o Dockerfile foi gerado.
-fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option<u16>, String> {
+/// Extrai a 1ª porta numérica declarada em `EXPOSE <porta>[/proto]` de um Dockerfile.
+pub(crate) fn extract_dockerfile_expose(dockerfile: &str) -> Option<u16> {
+    for raw in dockerfile.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let Some(kw) = tokens.next() else { continue };
+        if !kw.eq_ignore_ascii_case("EXPOSE") {
+            continue;
+        }
+        for tok in tokens {
+            if tok.starts_with('#') {
+                break;
+            }
+            let num = tok.split('/').next().unwrap_or(tok);
+            if let Ok(port) = num.parse::<u16>()
+                && port > 0
+            {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+enum CheckoutOutcome {
+    DockerBuild { ctx_dir: PathBuf, port: Option<u16> },
+    Railpack { ctx_dir: PathBuf },
+}
+
+fn railpack_available() -> bool {
+    std::process::Command::new("railpack")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn matches_watch_paths(changed: &[&str], watch_paths: &[String]) -> bool {
+    if watch_paths.is_empty() {
+        return true;
+    }
+    changed.iter().any(|file| {
+        let f = file.trim().trim_start_matches("./").trim_start_matches('/');
+        watch_paths.iter().any(|rule| {
+            let r = rule.trim().trim_start_matches("./").trim_start_matches('/').trim_end_matches("/**");
+            if let Some((prefix, suffix)) = r.split_once('*') {
+                let p = prefix.trim_end_matches('*');
+                let s = suffix.trim_start_matches('*');
+                f.starts_with(p) && f.ends_with(s)
+            } else {
+                let r = r.trim_end_matches('/');
+                f == r || f.starts_with(&format!("{r}/"))
+            }
+        })
+    })
+}
+
+fn prepare_checkout_ctx(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<CheckoutOutcome, String> {
     // `.git` sai sempre: guarda o histórico e a URL de origem, e um Dockerfile com `COPY . .`
-    // o levaria para a imagem. O `.dockerignore` não é garantia (o repositório pode trazer o seu).
+    // o levaria para a imagem.
     let git_dir = dir.join(".git");
     if std::fs::symlink_metadata(&git_dir).is_ok() {
         std::fs::remove_dir_all(&git_dir).map_err(|e| format!("não consegui remover .git: {e}"))?;
     }
-    match std::fs::symlink_metadata(dir.join("Dockerfile")) {
-        Ok(meta) if meta.is_file() => return Ok(None),
-        Ok(_) => return Err("o Dockerfile do repositório não é um arquivo comum (link ou pasta)".into()),
-        Err(_) => {}
+
+    let build_ctx = match app.base_directory.as_deref() {
+        Some(sub) => {
+            let clean = safe_subpath(sub)?;
+            if clean.is_empty() { dir.to_path_buf() } else { dir.join(clean) }
+        }
+        None => dir.to_path_buf(),
+    };
+    if !build_ctx.is_dir() {
+        return Err(format!(
+            "base_directory {:?} não existe no repositório",
+            app.base_directory.as_deref().unwrap_or("")
+        ));
     }
-    // Sem Dockerfile: o cais gera um para as stacks que conhece.
-    // Um `Dockerfile.dockerignore` (de qualquer tipo, inclusive link) teria precedência sobre
-    // o `.dockerignore` gerado.
-    if std::fs::symlink_metadata(dir.join("Dockerfile.dockerignore")).is_ok() {
-        return Err(
-            "o repositório tem Dockerfile.dockerignore mas não tem Dockerfile: adicione um Dockerfile na raiz".into()
-        );
+
+    if app.build_pack == "railpack" {
+        should_use_railpack("railpack", None, railpack_available())?;
+        return Ok(CheckoutOutcome::Railpack { ctx_dir: build_ctx });
     }
-    // Só os nomes fixos que o gerador declara: nenhum caminho vem do conteúdo do repositório.
-    let read = |name: &str| crate::buildplan::PROBE_FILES.contains(&name).then(|| read_repo_file(dir, name)).flatten();
-    let plan = crate::buildplan::detect(&read, &app.name)?;
+
+    if app.build_pack != "static" {
+        match std::fs::symlink_metadata(build_ctx.join("Dockerfile")) {
+            Ok(meta) if meta.is_file() => {
+                let exposed = if app.domain.is_some() && app.port.is_none() {
+                    read_repo_file(&build_ctx, "Dockerfile").and_then(|df| extract_dockerfile_expose(&df))
+                } else {
+                    None
+                };
+                if let Some(p) = exposed {
+                    ctx.db.log(dep, &format!("[cais] porta {p} detectada via EXPOSE no Dockerfile"));
+                }
+                return Ok(CheckoutOutcome::DockerBuild { ctx_dir: build_ctx, port: exposed });
+            }
+            Ok(_) => return Err("o Dockerfile do repositório não é um arquivo comum (link ou pasta)".into()),
+            Err(_) => {
+                if app.build_pack == "dockerfile" {
+                    return Err("build_pack 'dockerfile' selecionado, mas nenhum Dockerfile foi encontrado".into());
+                }
+            }
+        }
+    }
+
+    if std::fs::symlink_metadata(build_ctx.join("Dockerfile.dockerignore")).is_ok() {
+        return Err("o repositório tem Dockerfile.dockerignore mas não tem Dockerfile: adicione um Dockerfile".into());
+    }
+
+    let read = |name: &str| PROBE_FILES.contains(&name).then(|| read_repo_file(&build_ctx, name)).flatten();
+    let opts = DetectOpts { build_pack: &app.build_pack, publish_directory: app.publish_directory.as_deref() };
+    let plan = match crate::buildplan::detect_with_opts(&read, &app.name, &opts) {
+        Ok(p) => p,
+        Err(err) => {
+            if should_use_railpack(&app.build_pack, Some(&err), railpack_available())? {
+                ctx.db.log(dep, "[cais] usando fallback Railpack para gerar plano de build");
+                return Ok(CheckoutOutcome::Railpack { ctx_dir: build_ctx });
+            }
+            return Err(err);
+        }
+    };
+
     ctx.db.log(dep, &format!("[cais] repositório sem Dockerfile: gerando um para {}", plan.kind));
     for note in &plan.notes {
         ctx.db.log(dep, &format!("[cais] {note}"));
     }
-    write_repo_file(dir, "Dockerfile", &plan.dockerfile)?;
+    write_repo_file(&build_ctx, "Dockerfile", &plan.dockerfile)?;
     for (name, content) in &plan.extra_files {
-        write_repo_file(dir, name, content)?;
+        write_repo_file(&build_ctx, name, content)?;
     }
-    if std::fs::symlink_metadata(dir.join(".dockerignore")).is_err() {
-        write_repo_file(dir, ".dockerignore", &crate::buildplan::dockerignore())?;
+    if std::fs::symlink_metadata(build_ctx.join(".dockerignore")).is_err() {
+        write_repo_file(&build_ctx, ".dockerignore", &dockerignore())?;
     }
-    Ok(Some(plan.port))
+    Ok(CheckoutOutcome::DockerBuild { ctx_dir: build_ctx, port: Some(plan.port) })
 }
 
-// ---------- execução de processos ----------
+/// Prepara o checkout para o build. Devolve a porta sugerida quando o Dockerfile foi gerado ou extraída de `EXPOSE`.
+#[cfg(test)]
+fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option<u16>, String> {
+    match prepare_checkout_ctx(ctx, dep, app, dir)? {
+        CheckoutOutcome::DockerBuild { port, .. } => Ok(port),
+        CheckoutOutcome::Railpack { .. } => Ok(None),
+    }
+}
 
-/// Lê bytes, não String: saída não-UTF-8 não pode encerrar a leitura, senão o pipe fecha e o
-/// processo filho morre com SIGPIPE. Continua drenando mesmo depois do teto de linhas.
-/// Devolve as últimas linhas não vazias lidas (no stderr, é a mensagem de erro do comando).
-/// Várias e não só a última: o `docker run` encerra o erro com uma linha de ajuda
-/// ("Run 'docker run --help' for more information") DEPOIS da mensagem do daemon.
-/// `secret`: token que nunca pode ir para o log nem para a mensagem de erro; é apagado de
-/// cada linha ANTES de gravar (o log é transmitido ao vivo pela API). Vazio = nada a apagar.
-async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, secret: &str) -> String {
+// ---------- execução de processos e redação de segredos ----------
+
+pub(crate) fn build_scrubber_with(
+    app: &App,
+    extra_env: &BTreeMap<String, String>,
+    extra_secrets: &[&str],
+) -> SecretScrubber {
+    let mut secrets: Vec<&str> = Vec::new();
+    if let Some(tok) = app.git_token.as_deref() {
+        secrets.push(tok);
+    }
+    for s in extra_secrets {
+        secrets.push(s);
+    }
+    for map in [extra_env, &app.env, &app.build_env, &app.build_secrets] {
+        for v in map.values() {
+            secrets.push(v.as_str());
+            if v.contains(['\n', '\r']) {
+                for line in v.lines() {
+                    secrets.push(line);
+                }
+            }
+        }
+    }
+    SecretScrubber::new(secrets)
+}
+
+pub(crate) fn build_scrubber(app: &App) -> SecretScrubber {
+    build_scrubber_with(app, &BTreeMap::new(), &[])
+}
+
+/// Lê bytes, redige segredos em cada linha (inclusive no `tail` retornado) e grava em lote
+/// no banco a cada 100 ms ou 64 linhas, mais flush final no EOF.
+pub(crate) async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, scrubber: &SecretScrubber) -> String {
     const TAIL: usize = 4;
     let mut reader = BufReader::new(reader);
-    let (mut buf, mut count) = (Vec::new(), 0usize);
+    let mut buf = Vec::new();
+    let mut count = 0usize;
     let mut tail = std::collections::VecDeque::with_capacity(TAIL);
+    let mut batch = Vec::with_capacity(LOG_BATCH_MAX);
+    let mut tick = tokio::time::interval(Duration::from_millis(LOG_FLUSH_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    let mut eof = false;
+
     loop {
-        buf.clear();
-        match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let remaining = MAX_LINE.saturating_sub(buf.len() as u64);
+        if remaining > 0 {
+            let mut limited = (&mut reader).take(remaining);
+            tokio::select! {
+                res = limited.read_until(b'\n', &mut buf) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            if buf.is_empty() {
+                                break;
+                            }
+                            eof = true;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                _ = tick.tick() => {
+                    if !batch.is_empty() {
+                        db.log_batch(dep, &batch);
+                        batch.clear();
+                    }
+                    continue;
+                }
+            }
         }
         count += 1;
         let text = String::from_utf8_lossy(&buf);
-        let text = crate::gitfetch::redact(&text, secret);
+        let text = scrubber.scrub(&text);
         let line = text.trim_end_matches(['\n', '\r']);
         if !line.trim().is_empty() {
             if tail.len() == TAIL {
@@ -336,25 +703,54 @@ async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, secret: &str) 
             tail.push_back(line.trim().to_string());
         }
         if count <= MAX_LINES {
-            db.log(dep, line);
+            batch.push(line.to_string());
+            if batch.len() >= LOG_BATCH_MAX {
+                db.log_batch(dep, &batch);
+                batch.clear();
+            }
         } else if count == MAX_LINES + 1 {
-            db.log(dep, &format!("[cais] saída truncada: mais de {MAX_LINES} linhas neste comando"));
+            batch.push(format!("[cais] saída truncada: mais de {MAX_LINES} linhas neste comando"));
+            db.log_batch(dep, &batch);
+            batch.clear();
         }
+        buf.clear();
+        if eof {
+            break;
+        }
+    }
+    if !batch.is_empty() {
+        db.log_batch(dep, &batch);
     }
     Vec::from(tail).join(" | ")
 }
 
-/// Roda um comando já montado, gravando stdout/stderr no log do deploy, com limite de tempo.
-/// `what` identifica o passo nas mensagens de erro (ex.: "docker run", "git fetch").
-/// Devolve as últimas linhas do stdout.
+pub(crate) async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
 async fn exec(
     ctx: &Ctx,
     dep: i64,
     mut cmd: Command,
     what: &str,
-    secret: &str,
+    scrubber: &SecretScrubber,
     limit: Duration,
+    mut cancel: Option<watch::Receiver<bool>>,
 ) -> Result<String, String> {
+    if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+        return Err("deploy cancelado pelo usuário".into());
+    }
+    if *ctx.shutdown.borrow() {
+        return Err("interrompido pelo desligamento do cais".into());
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -363,40 +759,69 @@ async fn exec(
         .spawn()
         .map_err(|e| format!("não consegui executar {what}: {e}"))?;
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let waited = tokio::time::timeout(limit, async {
-        tokio::join!(pump(out, &ctx.db, dep, secret), pump(err, &ctx.db, dep, secret), child.wait())
-    })
-    .await;
-    match waited {
-        Ok((stdout_last, _, Ok(s))) if s.success() => Ok(stdout_last),
-        Ok((_, why, Ok(s))) => Err(format!("{what} terminou com {s}: {why}")),
-        Ok((_, _, Err(e))) => Err(format!("{what}: {e}")),
-        Err(_) => {
+    let mut shutdown = ctx.shutdown.clone();
+    let cancel_fut = async {
+        match cancel.as_mut() {
+            Some(rx) => wait_true(rx).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let shutdown_fut = wait_true(&mut shutdown);
+
+    tokio::select! {
+        waited = tokio::time::timeout(limit, async {
+            tokio::join!(pump(out, &ctx.db, dep, scrubber), pump(err, &ctx.db, dep, scrubber), child.wait())
+        }) => {
+            match waited {
+                Ok((stdout_last, _, Ok(s))) if s.success() => Ok(stdout_last),
+                Ok((_, why, Ok(s))) => Err(format!("{what} terminou com {s}: {why}")),
+                Ok((_, _, Err(e))) => Err(format!("{what}: {e}")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    Err(format!("{what} passou do limite de {} s e foi encerrado", limit.as_secs()))
+                }
+            }
+        }
+        _ = cancel_fut => {
             let _ = child.kill().await;
-            Err(format!("{what} passou do limite de {} s e foi encerrado", limit.as_secs()))
+            Err("deploy cancelado pelo usuário".into())
+        }
+        _ = shutdown_fut => {
+            let _ = child.kill().await;
+            Err("interrompido pelo desligamento do cais".into())
         }
     }
 }
 
-async fn run(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run(
     ctx: &Ctx,
     dep: i64,
     bin: &str,
     args: &[String],
     envs: &[(&str, &str)],
+    scrubber: &SecretScrubber,
     limit: Duration,
+    cancel: Option<watch::Receiver<bool>>,
 ) -> Result<(), String> {
-    ctx.db.log(dep, &format!("$ {bin} {}", args.join(" ")));
+    ctx.db.log(dep, &scrubber.scrub(&format!("$ {bin} {}", args.join(" "))));
     let mut cmd = Command::new(bin);
     cmd.args(args).envs(envs.iter().copied());
-    exec(ctx, dep, cmd, &format!("{bin} {}", args[0]), "", limit).await.map(drop)
+    exec(ctx, dep, cmd, &format!("{bin} {}", args[0]), scrubber, limit, cancel).await.map(drop)
 }
 
 /// Roda um passo do plano de git. O ambiente é zerado e só passa o que está na lista
 /// permitida: variáveis como GIT_SSL_NO_VERIFY ou GIT_CURL_VERBOSE herdadas do serviço
 /// entregariam o token a um intermediário ou ao log.
-async fn run_git(ctx: &Ctx, dep: i64, step: &crate::gitfetch::GitStep, token: &str) -> Result<String, String> {
-    ctx.db.log(dep, &format!("$ {}", step.log_line));
+async fn run_git(
+    ctx: &Ctx,
+    dep: i64,
+    step: &crate::gitfetch::GitStep,
+    token: &str,
+    scrubber: &SecretScrubber,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<String, String> {
+    ctx.db.log(dep, &scrubber.scrub(&format!("$ {}", crate::gitfetch::redact(&step.log_line, token))));
     let mut cmd = Command::new("git");
     cmd.env_clear();
     for key in crate::gitfetch::ENV_ALLOW {
@@ -407,7 +832,7 @@ async fn run_git(ctx: &Ctx, dep: i64, step: &crate::gitfetch::GitStep, token: &s
     // Mensagens em inglês: o cais reconhece alguns erros pelo texto ("couldn't find remote ref").
     cmd.env("LC_ALL", "C");
     cmd.args(&step.args).envs(step.env.iter().map(|(k, v)| (k, v)));
-    exec(ctx, dep, cmd, &format!("git {}", step.name), token, LONG).await
+    exec(ctx, dep, cmd, &format!("git {}", step.name), scrubber, LONG, cancel).await
 }
 
 /// `git_ref` de tag é sempre explícito: `refs/tags/<nome>`. Um nome simples é só branch.
@@ -415,7 +840,14 @@ pub const TAG_PREFIX: &str = "refs/tags/";
 
 /// Busca o código do app em `dir`. Sem recuo de branch para tag: um branch criado com o
 /// nome de uma tag não pode tomar o lugar dela.
-async fn fetch_source(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<(), String> {
+pub(crate) async fn fetch_source(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    dir: &Path,
+    scrubber: &SecretScrubber,
+    cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
     use crate::gitfetch::{Target, fetch_plan};
     let token = app.git_token.as_deref();
     let target = match app.git_ref.as_deref() {
@@ -427,9 +859,7 @@ async fn fetch_source(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<(), 
     };
     let _ = tokio::fs::remove_dir_all(dir).await;
     for step in &fetch_plan(&app.source, target, token, &dir.to_string_lossy())? {
-        match run_git(ctx, dep, step, token.unwrap_or("")).await {
-            // O commit gravado no deploy é o que o checkout resolveu (a ponta do branch), não
-            // o que o aviso do webhook citou.
+        match run_git(ctx, dep, step, token.unwrap_or(""), scrubber, Some(cancel.clone())).await {
             Ok(out) if step.name == "rev-parse" && out.len() == 40 && out.bytes().all(|b| b.is_ascii_hexdigit()) => {
                 let _ = ctx.db.set_commit(dep, &out);
             }
@@ -454,13 +884,20 @@ async fn fetch_source(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<(), 
     Ok(())
 }
 
-async fn docker(ctx: &Ctx, dep: i64, args: &[&str], limit: Duration) -> Result<(), String> {
+pub(crate) async fn docker(
+    ctx: &Ctx,
+    dep: i64,
+    args: &[&str],
+    scrubber: &SecretScrubber,
+    limit: Duration,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<(), String> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    run(ctx, dep, &ctx.docker, &args, &[], limit).await
+    run(ctx, dep, &ctx.docker, &args, &[], scrubber, limit, cancel).await
 }
 
 /// Roda o docker sem gravar no log e devolve o stdout, ou o motivo da falha.
-async fn docker_output(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn docker_output(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
     let fut = Command::new(&ctx.docker).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(SHORT, fut).await {
         Ok(Ok(o)) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
@@ -494,58 +931,413 @@ async fn app_containers(ctx: &Ctx, app: &str, include_stopped: bool) -> Result<V
 
 // ---------- o deploy ----------
 
-/// Devolve a imagem e, quando o Dockerfile foi gerado pelo cais, a porta que ele usa.
-async fn build_image(ctx: &Ctx, dep: i64, app: &App, env_file: Option<&str>) -> Result<(String, Option<u16>), String> {
+struct TempDockerConfig(PathBuf);
+
+impl Drop for TempDockerConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempDockerConfig {
+    async fn prepare(data_dir: &Path, dep: i64, registry: &crate::db::Registry) -> Result<Self, String> {
+        let dir = data_dir.join("tmp").join(format!("docker-cfg-{dep}"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("falha ao criar DOCKER_CONFIG temporário: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+        }
+        let creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", registry.username, registry.password).as_bytes());
+        let json = serde_json::json!({
+            "auths": {
+                &registry.url: { "auth": creds }
+            }
+        })
+        .to_string();
+        write_mode_file(&dir.join("config.json"), json.as_bytes(), 0o600).await?;
+        Ok(Self(dir))
+    }
+
+    fn path_str(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+async fn check_watch_paths_skip(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> bool {
+    if app.watch_paths.is_empty() || app.container.is_none() {
+        return false;
+    }
+    let prev_sha = ctx
+        .db
+        .app_deployments(app.id, 15)
+        .ok()
+        .and_then(|deps| deps.into_iter().find(|d| d.id != dep && d.status == "succeeded" && d.kind == "deploy"))
+        .and_then(|d| d.commit_sha);
+    let Some(prev) = prev_sha else {
+        return false;
+    };
+    let out = Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "diff", "--name-only", &format!("{prev}..HEAD")])
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let Ok(out) = out else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let files: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    !files.is_empty() && !matches_watch_paths(&files, &app.watch_paths)
+}
+
+enum BuildOutcome {
+    Ready { image: String, port: Option<u16> },
+    SkippedWatchPaths,
+}
+
+async fn build_with_railpack(
+    ctx: &Ctx,
+    dep: i64,
+    ctx_dir: &Path,
+    tag: &str,
+    docker_envs: &[(&str, &str)],
+    scrubber: &SecretScrubber,
+    cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let plan_dir = ctx.data_dir.join("tmp").join(format!("railpack-{dep}"));
+    let _ = tokio::fs::remove_dir_all(&plan_dir).await;
+    tokio::fs::create_dir_all(&plan_dir).await.map_err(|e| e.to_string())?;
+    let plan_path = plan_dir.join("railpack-plan.json");
+    let info_path = plan_dir.join("railpack-info.json");
+    let prep_args = vec![
+        "prepare".to_string(),
+        ctx_dir.to_string_lossy().into_owned(),
+        "--plan-out".into(),
+        plan_path.to_string_lossy().into_owned(),
+        "--info-out".into(),
+        info_path.to_string_lossy().into_owned(),
+    ];
+    let res = run(ctx, dep, "railpack", &prep_args, &[], scrubber, LONG, Some(cancel.clone())).await;
+    if res.is_ok() && plan_path.exists() {
+        let bx_args = vec![
+            "buildx".to_string(),
+            "build".into(),
+            "-t".into(),
+            tag.to_string(),
+            "--load".into(),
+            "-f".into(),
+            plan_path.to_string_lossy().into_owned(),
+            ctx_dir.to_string_lossy().into_owned(),
+        ];
+        let mut envs = vec![("DOCKER_BUILDKIT", "1")];
+        envs.extend_from_slice(docker_envs);
+        let built = run(ctx, dep, &ctx.docker, &bx_args, &envs, scrubber, LONG, Some(cancel)).await;
+        let _ = tokio::fs::remove_dir_all(&plan_dir).await;
+        return built;
+    }
+    let _ = tokio::fs::remove_dir_all(&plan_dir).await;
+    run(
+        ctx,
+        dep,
+        "railpack",
+        &["build".into(), ctx_dir.to_string_lossy().into_owned(), "--name".into(), tag.to_string()],
+        docker_envs,
+        scrubber,
+        LONG,
+        Some(cancel),
+    )
+    .await
+}
+
+/// Devolve a imagem construída/baixada ou indicação de skip por `watch_paths`.
+async fn build_image(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    build_env_file: Option<&str>,
+    registry: Option<&crate::db::Registry>,
+    scrubber: &SecretScrubber,
+    cancel: watch::Receiver<bool>,
+) -> Result<BuildOutcome, String> {
+    let _reg_cfg = match registry {
+        Some(reg) => Some(TempDockerConfig::prepare(&ctx.data_dir, dep, reg).await?),
+        None => None,
+    };
+    let docker_cfg_env: Vec<(&str, String)> = _reg_cfg.iter().map(|c| ("DOCKER_CONFIG", c.path_str())).collect();
+    let docker_envs: Vec<(&str, &str)> = docker_cfg_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
     if app.source_kind == "image" {
-        docker(ctx, dep, &["pull", &app.source], LONG).await?;
-        return Ok((app.source.clone(), None));
+        let pull_args = vec!["pull".to_string(), app.source.clone()];
+        run(ctx, dep, &ctx.docker, &pull_args, &docker_envs, scrubber, LONG, Some(cancel)).await?;
+        let _ = ctx.db.set_image_tag(dep, &app.source);
+        return Ok(BuildOutcome::Ready { image: app.source.clone(), port: None });
     }
     let dir = ctx.data_dir.join("builds").join(dep.to_string());
     tokio::fs::create_dir_all(dir.parent().unwrap()).await.map_err(|e| e.to_string())?;
     let tag = format!("cais/{}:{dep}", app.name);
     let result = async {
-        fetch_source(ctx, dep, app, &dir).await?;
-        let port = prepare_checkout(ctx, dep, app, &dir)?;
-        let args = build_args(&tag, &dir.to_string_lossy(), dep, env_file);
-        // DOCKER_BUILDKIT=1: sem BuildKit o `--secret` e o `RUN --mount` não existem; melhor
-        // falhar de forma clara do que construir sem as variáveis.
-        run(ctx, dep, &ctx.docker, &args, &[("DOCKER_BUILDKIT", "1")], LONG).await?;
-        Ok(port)
+        fetch_source(ctx, dep, app, &dir, scrubber, cancel.clone()).await?;
+        if check_watch_paths_skip(ctx, dep, app, &dir).await {
+            return Ok(BuildOutcome::SkippedWatchPaths);
+        }
+        let outcome = prepare_checkout_ctx(ctx, dep, app, &dir)?;
+        let _ = ctx.db.set_image_tag(dep, &tag);
+        match outcome {
+            CheckoutOutcome::DockerBuild { ctx_dir, port } => {
+                if (app.domain.is_some() || !ctx.db.app_domains(app.id).unwrap_or_default().is_empty())
+                    && app.port.is_none()
+                    && port.is_none()
+                {
+                    return Err("app com domínio precisa de port (a porta interna do container)".into());
+                }
+                let args =
+                    build_args_opts(&tag, &ctx_dir.to_string_lossy(), dep, build_env_file, app.disable_build_cache);
+                // DOCKER_BUILDKIT=1: sem BuildKit o `--secret` e o `RUN --mount` não existem.
+                let mut envs = vec![("DOCKER_BUILDKIT", "1")];
+                envs.extend_from_slice(&docker_envs);
+                run(ctx, dep, &ctx.docker, &args, &envs, scrubber, LONG, Some(cancel)).await?;
+                Ok(BuildOutcome::Ready { image: tag.clone(), port })
+            }
+            CheckoutOutcome::Railpack { ctx_dir } => {
+                build_with_railpack(ctx, dep, &ctx_dir, &tag, &docker_envs, scrubber, cancel).await?;
+                Ok(BuildOutcome::Ready { image: tag.clone(), port: None })
+            }
+        }
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    result.map(|port| (tag, port))
+    result
 }
 
-async fn write_env_file(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) async fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     let _ = tokio::fs::remove_file(path).await;
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(path).await.map_err(|e| format!("não consegui criar o env-file: {e}"))?;
-    tokio::io::AsyncWriteExt::write_all(&mut file, content.as_bytes())
+    opts.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(path).await.map_err(|e| format!("não consegui criar arquivo {}: {e}", path.display()))?;
+    file.write_all(content).await.map_err(|e| format!("não consegui gravar arquivo {}: {e}", path.display()))?;
+    file.sync_all().await.map_err(|e| format!("não consegui sincronizar arquivo {}: {e}", path.display()))
+}
+
+pub(crate) async fn write_env_file(path: &Path, content: &str) -> Result<(), String> {
+    write_mode_file(path, content.as_bytes(), 0o600).await
+}
+
+pub(crate) async fn prepare_runtime_env(
+    data_dir: &Path,
+    dep: i64,
+    env: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, String>, Vec<(String, String)>), String> {
+    let mut single_env = BTreeMap::new();
+    let mut multiline = Vec::new();
+    for (k, v) in env {
+        if v.contains(['\n', '\r']) {
+            multiline.push((k.clone(), v.clone()));
+        } else {
+            single_env.insert(k.clone(), v.clone());
+        }
+    }
+    let mut mounts = Vec::new();
+    if multiline.is_empty() {
+        return Ok((single_env, mounts));
+    }
+
+    let secrets_root = data_dir.join("secrets");
+    let secrets_dir = secrets_root.join(dep.to_string());
+    let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+    tokio::fs::create_dir_all(&secrets_dir)
         .await
-        .map_err(|e| format!("não consegui gravar o env-file: {e}"))
+        .map_err(|e| format!("não consegui criar diretório de segredos: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&secrets_root, std::fs::Permissions::from_mode(0o700)).await;
+        let _ = tokio::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+
+    for (key, value) in multiline {
+        let host_path = secrets_dir.join(&key);
+        // 0444 permite leitura por usuários não-root no container (ex.: UID 1000/101),
+        // enquanto CAIS_DATA (0700) e secrets/{dep} (0700) isolam o acesso no host.
+        write_mode_file(&host_path, value.as_bytes(), 0o444).await?;
+        let abs = std::fs::canonicalize(&host_path)
+            .map_err(|e| format!("não consegui resolver caminho absoluto do segredo {key}: {e}"))?;
+        mounts.push((abs.to_string_lossy().into_owned(), key.clone()));
+        let file_var = format!("{key}_FILE");
+        if !env.contains_key(&file_var) && !single_env.contains_key(&file_var) {
+            single_env.insert(file_var, format!("/run/secrets/{key}"));
+        }
+    }
+    Ok((single_env, mounts))
+}
+
+async fn prepare_extra_mounts(
+    ctx: &Ctx,
+    app: &App,
+    extra_secrets: &mut Vec<String>,
+) -> Result<Vec<(String, String, bool)>, String> {
+    let mut mounts = Vec::new();
+    for vol in ctx.db.app_volumes(app.id).map_err(|e| e.to_string())? {
+        validate_volume_name(&vol.name)?;
+        validate_container_path(&vol.container_path)?;
+        docker_output(ctx, &["volume", "create", &vol.name]).await?;
+        mounts.push((vol.name, vol.container_path, vol.read_only));
+    }
+
+    let files = ctx.db.app_inline_files(app.id).map_err(|e| e.to_string())?;
+    if !files.is_empty() {
+        let files_dir = ctx.data_dir.join("files").join(&app.name);
+        let _ = tokio::fs::remove_dir_all(&files_dir).await;
+        tokio::fs::create_dir_all(&files_dir).await.map_err(|e| format!("falha ao criar pasta files: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&files_dir, std::fs::Permissions::from_mode(0o700)).await;
+        }
+        for f in files {
+            validate_container_path(&f.container_path)?;
+            extra_secrets.push(f.content.clone());
+            let host_file = files_dir.join(format!("file-{}", f.id));
+            write_mode_file(&host_file, f.content.as_bytes(), f.mode).await?;
+            let abs = std::fs::canonicalize(&host_file).map_err(|e| e.to_string())?;
+            mounts.push((abs.to_string_lossy().into_owned(), f.container_path, true));
+        }
+    }
+    Ok(mounts)
+}
+
+async fn connect_project_network(ctx: &Ctx, app: &App, container: &str) {
+    if let Ok(slug) = ctx.db.environment_project_slug(app.environment_id) {
+        let proj_net = crate::compose::project_network_name(&slug);
+        if ensure_network(ctx, &proj_net).await.is_ok() {
+            let _ = docker_output(ctx, &["network", "connect", &proj_net, container]).await;
+        }
+    }
+}
+
+async fn resolve_network_for_app(ctx: &Ctx, app: &App, has_domains: bool) -> Result<NetworkMode, String> {
+    if app.port.is_some() || has_domains || app.source_kind == "git" {
+        let version = docker_output(ctx, &["version", "--format", "{{.Server.Version}}"])
+            .await
+            .map_err(|e| format!("não consegui falar com o Docker: {e}"))?;
+        let mode = resolve_network_mode(std::env::var("CAIS_NETWORK_MODE").ok().as_deref(), &version)?;
+        if app.host_port.is_some() && mode == NetworkMode::Bridge {
+            return Err("host_port não é suportado no modo bridge (Docker < 28)".into());
+        }
+        Ok(mode)
+    } else {
+        Ok(NetworkMode::Loopback)
+    }
+}
+
+async fn prune_excess_images(ctx: &Ctx, app: &App, keep_image: Option<&str>) {
+    if let Ok(tags) = ctx.db.succeeded_images_to_prune(app.id, app.images_to_keep, keep_image) {
+        for tag in tags {
+            let _ = docker_output(ctx, &["rmi", &tag]).await;
+        }
+    }
 }
 
 /// Desfaz um deploy que não deu certo: remove o container novo, religa os que foram parados
 /// e apaga a imagem recém-construída.
-async fn rollback(ctx: &Ctx, dep: i64, app: &App, new: &str, image: &str, stopped: &[String]) {
-    let _ = docker(ctx, dep, &["logs", "--tail", "50", new], SHORT).await;
-    let _ = docker(ctx, dep, &["rm", "-f", new], SHORT).await;
+async fn rollback(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    new: &str,
+    image: &str,
+    stopped: &[String],
+    scrubber: &SecretScrubber,
+) {
+    let _ = docker(ctx, dep, &["logs", "--tail", "50", new], scrubber, SHORT, None).await;
+    let _ = docker(ctx, dep, &["rm", "-f", new], scrubber, SHORT, None).await;
     for old in stopped {
         ctx.db.log(dep, &format!("revertendo: religando {old}"));
-        let _ = docker(ctx, dep, &["start", old], SHORT).await;
+        let _ = docker(ctx, dep, &["start", old], scrubber, SHORT, None).await;
     }
     if app.source_kind == "git" {
         let _ = docker_output(ctx, &["rmi", image]).await;
     }
 }
 
-async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
+async fn deploy(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    fence_token: i64,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
     // Revalida o que veio do banco: o deploy não confia que a linha passou pela API.
     validate_name(&app.name)?;
+    validate_build_pack(&app.build_pack)?;
+    for wp in &app.watch_paths {
+        validate_watch_path(wp)?;
+    }
+    if let Some(cmd) = app.pre_deploy_cmd.as_deref() {
+        validate_cmd_hook(cmd)?;
+    }
+    if let Some(cmd) = app.post_deploy_cmd.as_deref() {
+        validate_cmd_hook(cmd)?;
+    }
+    if let Some(sub) = app.base_directory.as_deref() {
+        safe_subpath(sub)?;
+    }
+    if let Some(sub) = app.publish_directory.as_deref() {
+        safe_subpath(sub)?;
+    }
+
+    let shared_env = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
+    let mut merged_env = shared_env.clone();
+    for (k, v) in &app.env {
+        merged_env.insert(k.clone(), v.clone());
+    }
+    for (key, value) in &merged_env {
+        validate_env(key, value)?;
+    }
+    for (key, value) in &app.build_env {
+        validate_build_var(key, value)?;
+    }
+    for (key, value) in &app.build_secrets {
+        validate_build_var(key, value)?;
+    }
+    validate_health_path(&app.health_path)?;
+    validate_resource_limits(
+        app.health_timeout_secs,
+        app.health_status_max,
+        app.drain_secs,
+        app.memory_mb,
+        app.cpus,
+        app.pids_limit,
+    )?;
+    if let Some(domain) = &app.domain {
+        validate_domain(domain)?;
+    }
+
+    let registry = app.registry_id.and_then(|rid| ctx.db.registry(rid).ok().flatten());
+    let mut extra_secrets = Vec::new();
+    let extra_mounts = prepare_extra_mounts(ctx, app, &mut extra_secrets).await?;
+    let mut extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    if let Some(ref reg) = registry {
+        extra_refs.push(reg.password.as_str());
+    }
+    let scrubber = build_scrubber_with(app, &shared_env, &extra_refs);
+
+    if app.build_pack == "compose" || app.source_kind == "compose" {
+        if app.source_kind == "git" {
+            validate_git_url(&app.source)?;
+            if let Some(r) = &app.git_ref {
+                validate_git_ref(r)?;
+            }
+        }
+        return crate::compose::deploy(ctx, dep, app, &merged_env, fence_token, &scrubber, cancel).await;
+    }
+
     match app.source_kind.as_str() {
         "image" => validate_image(&app.source)?,
         _ => {
@@ -555,69 +1347,91 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
             }
         }
     }
-    for (key, value) in &app.env {
-        validate_env(key, value)?;
-    }
-    if let Some(domain) = &app.domain {
-        validate_domain(domain)?;
-    }
-    // A porta pode vir depois, do Dockerfile gerado (app git, com ou sem domínio); app com
-    // domínio sempre publica uma.
-    if app.port.is_some() || app.domain.is_some() || app.source_kind == "git" {
-        let version = docker_output(ctx, &["version", "--format", "{{.Server.Version}}"])
-            .await
-            .map_err(|e| format!("não consegui falar com o Docker: {e}"))?;
-        if !loopback_publish_is_private(&version) {
-            return Err(format!(
-                "o servidor de containers respondeu versão {:?}: o cais exige Docker Engine 28 ou mais novo para apps com port (antes disso uma porta publicada em 127.0.0.1 pode ser alcançada por vizinhos de rede; Podman não é suportado).",
-                version.trim()
-            ));
-        }
-    }
 
-    // Nome já em uso = container de outra instalação (banco recriado, ids reiniciados).
-    // Recusa antes de qualquer efeito: o rollback só pode apagar o que este deploy criou.
+    let app_domains = ctx.db.app_domains(app.id).unwrap_or_default();
+    let has_domains = app.domain.is_some() || !app_domains.is_empty();
+    let net_mode = resolve_network_for_app(ctx, app, has_domains).await?;
+
     let new = container_name(&app.name, dep);
     if docker_output(ctx, &["container", "inspect", "-f", "{{.Id}}", &new]).await.is_ok() {
         return Err(format!("já existe um container {new} que este deploy não criou; remova-o e tente de novo"));
     }
 
-    // As variáveis vão por arquivo 0600, para o build (segredo do BuildKit) e para o run.
-    let env_path = ctx.data_dir.join(format!("env-{dep}"));
-    let env_file = (!app.env.is_empty()).then(|| env_path.to_string_lossy().into_owned());
+    let _ = ctx.db.set_deploy_stage(dep, "building");
+    // Separação estrita: apenas build_env + build_secrets vão para o build, nunca app.env.
+    let mut build_vars = app.build_env.clone();
+    for (k, v) in &app.build_secrets {
+        build_vars.insert(k.clone(), v.clone());
+    }
+    let build_env_path = ctx.data_dir.join(format!("env-build-{dep}"));
+    let build_env_file = (!build_vars.is_empty()).then(|| build_env_path.to_string_lossy().into_owned());
     let built = async {
-        if env_file.is_some() {
-            write_env_file(&env_path, &env_file_content(&app.env)).await?;
+        if build_env_file.is_some() {
+            write_env_file(&build_env_path, &env_file_content(&build_vars)).await?;
         }
-        build_image(ctx, dep, app, env_file.as_deref()).await
+        build_image(ctx, dep, app, build_env_file.as_deref(), registry.as_ref(), &scrubber, cancel.clone()).await
     }
     .await;
-    let (image, planned_port) = match built {
-        Ok(built) => built,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&env_path).await;
-            return Err(e);
+    let _ = tokio::fs::remove_file(&build_env_path).await;
+    let (image, planned_port) = match built? {
+        BuildOutcome::Ready { image, port } => (image, port),
+        BuildOutcome::SkippedWatchPaths => {
+            ctx.db.log(dep, "[cais] deploy ignorado: nenhuma alteração corresponde a watch_paths");
+            return Ok(());
         }
     };
-    // Porta do app: a configurada, ou a do Dockerfile que o cais gerou.
+
     let mut app = app.clone();
     app.port = app.port.or(planned_port);
     let app = &app;
-    if app.domain.is_some() && app.port.is_none() {
-        let _ = tokio::fs::remove_file(&env_path).await;
-        let _ = docker_output(ctx, &["rmi", &image]).await;
+    if has_domains && app.port.is_none() {
+        if app.source_kind == "git" {
+            let _ = docker_output(ctx, &["rmi", &image]).await;
+        }
         return Err("app com domínio precisa de port (a porta interna do container)".into());
     }
+    if app.port.is_some()
+        && net_mode == NetworkMode::Bridge
+        && let Err(e) = ensure_network(ctx, INTERNAL_NETWORK).await
+    {
+        if app.source_kind == "git" {
+            let _ = docker_output(ctx, &["rmi", &image]).await;
+        }
+        return Err(e);
+    }
 
-    // Porta fixa no host não permite dois containers ao mesmo tempo: para os atuais antes
-    // (sem apagar, para poder religar se o novo falhar).
+    let _ = ctx.db.set_deploy_stage(dep, "starting");
+    let secrets_dir = ctx.data_dir.join("secrets").join(dep.to_string());
+    let (single_env, secret_mounts) = match prepare_runtime_env(&ctx.data_dir, dep, &merged_env).await {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+            if app.source_kind == "git" {
+                let _ = docker_output(ctx, &["rmi", &image]).await;
+            }
+            return Err(e);
+        }
+    };
+    let env_path = ctx.data_dir.join(format!("env-{dep}"));
+    let env_file = (!single_env.is_empty()).then(|| env_path.to_string_lossy().into_owned());
+    if env_file.is_some()
+        && let Err(e) = write_env_file(&env_path, &env_file_content(&single_env)).await
+    {
+        let _ = tokio::fs::remove_file(&env_path).await;
+        let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+        if app.source_kind == "git" {
+            let _ = docker_output(ctx, &["rmi", &image]).await;
+        }
+        return Err(e);
+    }
+
     let mut stopped = Vec::new();
     if app.host_port.is_some() {
         let running = match app_containers(ctx, &app.name, false).await {
             Ok(running) => running,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&env_path).await;
-                // Só imagem construída aqui: uma imagem puxada pode estar em uso pelo container no ar.
+                let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
                 if app.source_kind == "git" {
                     let _ = docker_output(ctx, &["rmi", &image]).await;
                 }
@@ -626,28 +1440,36 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
         };
         for old in running {
             ctx.db.log(dep, &format!("porta fixa no host: parando {old} antes de subir o novo"));
-            let _ = docker(ctx, dep, &["stop", &old], SHORT).await;
+            let _ = docker(ctx, dep, &["stop", &old], &scrubber, SHORT, Some(cancel.clone())).await;
             stopped.push(old);
         }
     }
 
-    // Sem porta fixa, o cais reserva uma porta local nova a cada deploy: o container novo sobe
-    // ao lado do antigo e o proxy troca a rota só quando o novo responde (zero queda).
-    let rolling = app.port.is_some() && app.host_port.is_none();
+    let zero_downtime = app.port.is_some() && app.host_port.is_none();
+    let rolling_loopback = zero_downtime && net_mode == NetworkMode::Loopback;
+    let bridge_network = (app.port.is_some() && net_mode == NetworkMode::Bridge).then_some(INTERNAL_NETWORK);
     let mut host_port = app.host_port;
 
     let started = async {
         let mut tries = 0;
         loop {
-            if rolling {
-                host_port = Some(next_port(&ctx.db)?);
+            if rolling_loopback {
+                host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
             }
-            let args = run_args(app, &image, &new, env_file.as_deref(), host_port);
-            match run(ctx, dep, &ctx.docker, &args, &[], SHORT).await {
-                Err(e) if rolling && tries < 20 && is_port_conflict(&e) => {
+            let args = run_args_with_mounts(
+                app,
+                &image,
+                &new,
+                env_file.as_deref(),
+                &secret_mounts,
+                &extra_mounts,
+                host_port,
+                bridge_network,
+            );
+            match run(ctx, dep, &ctx.docker, &args, &[], &scrubber, SHORT, Some(cancel.clone())).await {
+                Err(e) if rolling_loopback && tries < 20 && is_port_conflict(&e) => {
                     tries += 1;
                     ctx.db.log(dep, "porta local ocupada: tentando a próxima");
-                    // O `run -d` que falha deixa o container criado; sem remover, o nome fica preso.
                     let _ = docker_output(ctx, &["rm", "-f", &new]).await;
                 }
                 other => break other,
@@ -659,108 +1481,503 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
 
     let mut failure = started.err();
     if failure.is_none() {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if !is_healthy(ctx, &new).await {
+        connect_project_network(ctx, app, &new).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = wait_true(&mut cancel) => {
+                failure = Some("deploy cancelado pelo usuário".into());
+            }
+        }
+        if failure.is_none() && !is_healthy(ctx, &new).await {
             failure = Some("o container novo parou ou reiniciou logo após iniciar".into());
         }
     }
-    if let (None, Some(domain), Some(port)) = (&failure, &app.domain, host_port) {
-        failure = http_ready(ctx, &new, port, domain).await.err();
+    if failure.is_none()
+        && let Some(pre) = app.pre_deploy_cmd.as_deref()
+    {
+        ctx.db.log(dep, "[cais] executando pre_deploy_cmd...");
+        if let Err(e) =
+            docker(ctx, dep, &["exec", &new, "/bin/sh", "-c", pre], &scrubber, LONG, Some(cancel.clone())).await
+        {
+            failure = Some(format!("pre_deploy_cmd falhou: {e}"));
+        }
+    }
+    let target_upstream: Option<SocketAddr> = if failure.is_none() {
+        if net_mode == NetworkMode::Bridge {
+            if let Some(port) = app.port {
+                match container_network_ip(ctx, &new, INTERNAL_NETWORK).await {
+                    Ok(ip) => Some(SocketAddr::new(ip, port)),
+                    Err(e) => {
+                        failure = Some(e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            host_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        }
+    } else {
+        None
+    };
+    if let (None, Some(target_addr)) = (&failure, target_upstream) {
+        let host =
+            app.domain.as_deref().or_else(|| app_domains.first().map(|d| d.domain.as_str())).unwrap_or("127.0.0.1");
+        failure = http_ready_addr(ctx, &new, target_addr, host, app, &mut cancel, true).await.err();
     }
     if failure.is_none() {
-        // Ponto de troca: a partir desta gravação o proxy manda o tráfego para o container novo.
-        let upstream = host_port.map(|p| format!("127.0.0.1:{p}"));
-        failure = ctx.db.set_app_live(app.id, &new, upstream.as_deref()).err().map(|e| format!("erro de banco: {e}"));
+        if *cancel.borrow() {
+            failure = Some("deploy cancelado pelo usuário".into());
+        } else {
+            let upstream = target_upstream.map(|addr| addr.to_string());
+            match ctx.db.set_app_live_fenced(app.id, &new, upstream.as_deref(), fence_token) {
+                Ok(true) => {
+                    ctx.cancellations.lock().unwrap_or_else(|e| e.into_inner()).remove(&dep);
+                    let _ = ctx.db.set_deploy_stage(dep, "live_switched");
+                }
+                Ok(false) => {
+                    failure = Some("deploy superado por um deploy mais recente (fencing token expirado)".into());
+                }
+                Err(e) => {
+                    failure = Some(format!("erro de banco: {e}"));
+                }
+            }
+        }
     }
     if let Some(error) = failure {
-        rollback(ctx, dep, app, &new, &image, &stopped).await;
+        rollback(ctx, dep, app, &new, &image, &stopped, &scrubber).await;
+        let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
         return Err(error);
     }
 
-    // Sucesso: remove todo outro container do app (o anterior e sobras de deploys
-    // interrompidos) e as imagens que ficaram sem uso. `rmi` sem -f recusa imagem em uso.
+    if let Some(post) = app.post_deploy_cmd.as_deref() {
+        ctx.db.log(dep, "[cais] executando post_deploy_cmd...");
+        if let Err(e) = docker(ctx, dep, &["exec", &new, "/bin/sh", "-c", post], &scrubber, LONG, None).await {
+            ctx.db.log(dep, &format!("[cais] aviso: post_deploy_cmd falhou: {e}"));
+        }
+    }
+
+    let _ = ctx.db.set_deploy_stage(dep, "cleaning");
     let others: Vec<String> =
         app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new).collect();
-    if rolling && !others.is_empty() {
+    let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
+    if zero_downtime && !others.is_empty() {
         ctx.db.log(
             dep,
-            &format!("rota trocada; aguardando {} s os pedidos em andamento no container antigo", DRAIN.as_secs()),
+            &format!("rota trocada; aguardando {} s os pedidos em andamento no container antigo", drain.as_secs()),
         );
-        tokio::time::sleep(DRAIN).await;
-    } else if app.domain.is_some() {
-        // Primeiro deploy: o proxy relê as rotas a cada 1 s. Esperar aqui faz "deploy
-        // concluído" significar que o domínio já responde.
+        tokio::time::sleep(drain).await;
+    } else if has_domains {
         tokio::time::sleep(ROUTE_PICKUP).await;
     }
     for old in others {
-        let old_image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &old]).await;
-        // `stop` antes do `rm`: SIGTERM e 10 s para o app terminar o que estiver respondendo.
         let _ = docker_output(ctx, &["stop", &old]).await;
-        let _ = docker(ctx, dep, &["rm", "-f", &old], SHORT).await;
-        if let Ok(id) = old_image {
-            let _ = docker_output(ctx, &["rmi", id.trim()]).await;
+        let _ = docker(ctx, dep, &["rm", "-f", &old], &scrubber, SHORT, None).await;
+        if let Some(old_dep) = container_dep_id(&app.name, &old) {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
         }
     }
+    prune_excess_images(ctx, app, Some(&image)).await;
     ctx.db.log(dep, &format!("deploy concluído: {new}"));
     Ok(())
 }
 
-/// Remove o app: containers (parados com SIGTERM primeiro), imagens construídas e o registro.
-/// Idempotente: pode ser repetida depois de uma interrupção.
+/// Rollback 1-clique para a imagem já construída de um deploy anterior bem-sucedido (`images_to_keep`).
+pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) -> Result<String, String> {
+    let app = ctx.db.app(app_id).map_err(|e| e.to_string())?.ok_or_else(|| "app não encontrado".to_string())?;
+    let target = ctx
+        .db
+        .deployment(target_dep_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "deploy alvo não encontrado".to_string())?;
+    if target.app_id != app_id || target.status != "succeeded" {
+        return Err("rollback permitido apenas para deploys concluídos do mesmo app".into());
+    }
+    let image = target.image_tag.ok_or_else(|| "este deploy não possui imagem armazenada para rollback".to_string())?;
+    docker_output(ctx, &["image", "inspect", "-f", "{{.Id}}", &image])
+        .await
+        .map_err(|_| format!("imagem '{image}' não está mais disponível no host"))?;
+
+    let shared_env = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
+    let mut merged_env = shared_env.clone();
+    for (k, v) in &app.env {
+        merged_env.insert(k.clone(), v.clone());
+    }
+    let mut extra_secrets = Vec::new();
+    let extra_mounts = prepare_extra_mounts(ctx, &app, &mut extra_secrets).await?;
+    let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    let scrubber = build_scrubber_with(&app, &shared_env, &extra_refs);
+
+    let app_domains = ctx.db.app_domains(app.id).unwrap_or_default();
+    let net_mode = resolve_network_for_app(ctx, &app, app.domain.is_some() || !app_domains.is_empty()).await?;
+    if app.port.is_some() && net_mode == NetworkMode::Bridge {
+        ensure_network(ctx, INTERNAL_NETWORK).await?;
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() % 100_000_000) as i64;
+    let rb_id = 900_000_000 + now_ms;
+    let new = container_name(&app.name, rb_id);
+    let (single_env, secret_mounts) = prepare_runtime_env(&ctx.data_dir, rb_id, &merged_env).await?;
+    let env_path = ctx.data_dir.join(format!("env-{rb_id}"));
+    let env_file = (!single_env.is_empty()).then(|| env_path.to_string_lossy().into_owned());
+    if let Some(ref p) = env_file {
+        write_env_file(Path::new(p), &env_file_content(&single_env)).await?;
+    }
+
+    let rolling_loopback = app.port.is_some() && app.host_port.is_none() && net_mode == NetworkMode::Loopback;
+    let bridge_network = (app.port.is_some() && net_mode == NetworkMode::Bridge).then_some(INTERNAL_NETWORK);
+    let mut host_port = app.host_port;
+    let mut tries = 0;
+    let run_res = loop {
+        if rolling_loopback {
+            host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
+        }
+        let args = run_args_with_mounts(
+            &app,
+            &image,
+            &new,
+            env_file.as_deref(),
+            &secret_mounts,
+            &extra_mounts,
+            host_port,
+            bridge_network,
+        );
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match docker_output(ctx, &refs).await {
+            Err(e) if rolling_loopback && tries < 20 && is_port_conflict(&e) => {
+                tries += 1;
+                let _ = docker_output(ctx, &["rm", "-f", &new]).await;
+            }
+            other => break other,
+        }
+    };
+    let _ = tokio::fs::remove_file(&env_path).await;
+    if let Err(e) = run_res {
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+        return Err(scrubber.scrub(&e));
+    }
+
+    connect_project_network(ctx, &app, &new).await;
+    let upstream: Option<SocketAddr> = if net_mode == NetworkMode::Bridge {
+        if let Some(p) = app.port {
+            Some(SocketAddr::new(container_network_ip(ctx, &new, INTERNAL_NETWORK).await?, p))
+        } else {
+            None
+        }
+    } else {
+        host_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+    };
+
+    if let Some(addr) = upstream {
+        let host =
+            app.domain.as_deref().or_else(|| app_domains.first().map(|d| d.domain.as_str())).unwrap_or("127.0.0.1");
+        let (_tx, mut dummy_cancel) = watch::channel(false);
+        if let Err(e) = http_ready_addr(ctx, &new, addr, host, &app, &mut dummy_cancel, true).await {
+            let _ = docker_output(ctx, &["rm", "-f", &new]).await;
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+            return Err(e);
+        }
+    }
+
+    let up_str = upstream.map(|a| a.to_string());
+    ctx.db.bump_fence_and_set_live(app.id, &new, up_str.as_deref()).map_err(|e| e.to_string())?;
+    let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
+    tokio::time::sleep(drain).await;
+    for old in app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new) {
+        let _ = docker_output(ctx, &["stop", &old]).await;
+        let _ = docker_output(ctx, &["rm", "-f", &old]).await;
+        if let Some(old_dep) = container_dep_id(&app.name, &old) {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
+        }
+    }
+    Ok(new)
+}
+
+/// Remove o app: containers (parados com SIGTERM primeiro), imagens construídas, secrets e registro.
 async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
+    if app.build_pack == "compose" || app.source_kind == "compose" {
+        return crate::compose::destroy(ctx, dep, app, &ctx.db).await;
+    }
     validate_name(&app.name)?;
+    let scrubber = build_scrubber(app);
     for container in app_containers(ctx, &app.name, true).await? {
         let image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &container]).await;
         let _ = docker_output(ctx, &["stop", &container]).await;
-        docker(ctx, dep, &["rm", "-f", &container], SHORT).await?;
+        docker(ctx, dep, &["rm", "-f", &container], &scrubber, SHORT, None).await?;
         if let Ok(id) = image {
             let _ = docker_output(ctx, &["rmi", id.trim()]).await;
         }
+        if let Some(old_dep) = container_dep_id(&app.name, &container) {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
+        }
     }
-    // Imagens de builds anteriores que não estavam em uso por nenhum container.
+    let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("files").join(&app.name)).await;
     let reference = format!("reference=cais/{}", app.name);
     let built = docker_output(ctx, &["images", "--filter", &reference, "--format", "{{.Repository}}:{{.Tag}}"]).await;
     for image in built.unwrap_or_default().lines().filter(|i| i.starts_with(&format!("cais/{}:", app.name))) {
         let _ = docker_output(ctx, &["rmi", image]).await;
     }
+    // Tenta podar o cache do BuildKit do app sem falhar em daemons que não aceitam o filtro.
+    let _ = docker_output(ctx, &["builder", "prune", "-f", "--filter", &format!("id=cais-{}-", app.name)]).await;
     ctx.db.delete_app(app.id).map_err(|e| format!("erro de banco: {e}"))
 }
 
-/// Ao iniciar: desfaz o que um deploy interrompido deixou pela metade. Se a troca não chegou
-/// a ser gravada, remove o container novo e religa o que o banco diz estar no ar. Sem isso,
-/// um deploy de porta fixa interrompido depois do `docker stop` deixaria o app fora do ar
-/// para sempre (o `--restart unless-stopped` não religa container parado manualmente).
-pub async fn recover_interrupted(ctx: &Ctx, interrupted: &[(i64, i64)]) {
-    for &(dep, app_id) in interrupted {
-        // Sobras em disco do deploy interrompido: as variáveis em claro e o checkout.
+pub(crate) async fn ensure_network(ctx: &Ctx, network: &str) -> Result<(), String> {
+    if docker_output(ctx, &["network", "inspect", network]).await.is_ok() {
+        return Ok(());
+    }
+    match docker_output(ctx, &["network", "create", "--driver", "bridge", network]).await {
+        Ok(_) => Ok(()),
+        Err(_) if docker_output(ctx, &["network", "inspect", network]).await.is_ok() => Ok(()),
+        Err(e) => Err(format!("não consegui criar a rede interna {network}: {e}")),
+    }
+}
+
+pub(crate) async fn container_network_ip(ctx: &Ctx, container: &str, network: &str) -> Result<IpAddr, String> {
+    let fmt = format!(
+        "{{{{with (index .NetworkSettings.Networks \"{network}\")}}}}{{{{if .IPAddress}}}}{{{{.IPAddress}}}}{{{{else}}}}{{{{.GlobalIPv6Address}}}}{{{{end}}}}{{{{end}}}}"
+    );
+    let out = docker_output(ctx, &["inspect", "-f", &fmt, container]).await?;
+    let ip = out.trim();
+    ip.parse::<IpAddr>().map_err(|_| format!("container {container} não recebeu IP válido na rede {network} ({ip:?})"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+fn parse_first_port_token(out: &str) -> Option<u16> {
+    out.split_whitespace().find_map(|tok| tok.split('/').next()?.parse::<u16>().ok().filter(|&p| p > 0))
+}
+
+async fn inspect_live_upstream(
+    ctx: &Ctx,
+    container: &str,
+    app_port: Option<u16>,
+    prev_upstream: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Ok(ip) = container_network_ip(ctx, container, INTERNAL_NETWORK).await {
+        let port = match app_port {
+            Some(p) => Some(p),
+            None => {
+                let exposed = docker_output(
+                    ctx,
+                    &["inspect", "-f", "{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}", container],
+                )
+                .await
+                .ok()
+                .and_then(|o| parse_first_port_token(&o));
+                exposed.or_else(|| prev_upstream.and_then(|u| u.parse::<SocketAddr>().ok()).map(|a| a.port()))
+            }
+        };
+        return Ok(port.map(|p| SocketAddr::new(ip, p).to_string()));
+    }
+
+    if let Some(port) = app_port {
+        let fmt = format!("{{{{(index (index .NetworkSettings.Ports \"{port}/tcp\") 0).HostPort}}}}");
+        let out = docker_output(ctx, &["inspect", "-f", &fmt, container]).await?;
+        let host_port: u16 =
+            out.trim().parse().map_err(|_| format!("não consegui descobrir a porta publicada de {container}"))?;
+        return Ok(Some(format!("127.0.0.1:{host_port}")));
+    }
+
+    let out = docker_output(
+        ctx,
+        &[
+            "inspect",
+            "-f",
+            "{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{(index $b 0).HostPort}} {{end}}{{end}}",
+            container,
+        ],
+    )
+    .await?;
+    Ok(parse_first_port_token(&out).map(|host_port| format!("127.0.0.1:{host_port}")))
+}
+
+/// Executa `start`, `stop` ou `restart` sobre o container live de `app` e devolve o novo `upstream`.
+pub async fn control_container(ctx: &Ctx, app: &App, action: ContainerAction) -> Result<Option<String>, String> {
+    if app.build_pack == "compose" || app.source_kind == "compose" {
+        return crate::compose::control(ctx, app, action).await;
+    }
+    validate_name(&app.name)?;
+    let Some(container) = app.container.as_deref() else {
+        return Err("app ainda não possui container; faça um deploy primeiro".into());
+    };
+    if !is_container_of(&app.name, container) {
+        return Err("container registrado não pertence a este app".into());
+    }
+    match action {
+        ContainerAction::Stop => {
+            docker_output(ctx, &["stop", container]).await?;
+            Ok(None)
+        }
+        ContainerAction::Start => {
+            docker_output(ctx, &["start", container]).await?;
+            inspect_live_upstream(ctx, container, app.port, app.upstream.as_deref()).await
+        }
+        ContainerAction::Restart => {
+            docker_output(ctx, &["restart", container]).await?;
+            inspect_live_upstream(ctx, container, app.port, app.upstream.as_deref()).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanupReport {
+    pub ran: bool,
+    pub disk_used_pct: Option<u8>,
+    pub threshold_pct: Option<u8>,
+    pub containers_pruned: String,
+    pub images_pruned: String,
+    pub builder_pruned: String,
+}
+
+pub(crate) fn parse_df_used_pct(output: &str) -> Option<u8> {
+    let line = output.lines().nth(1)?;
+    line.split_whitespace().find_map(|tok| tok.strip_suffix('%').and_then(|n| n.parse::<u8>().ok()))
+}
+
+async fn disk_used_pct(path: &Path) -> Option<u8> {
+    let out = Command::new("df").arg("-P").arg(path).stdin(Stdio::null()).output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_used_pct(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Remove containers órfãos do cais, imagens sem uso e cache do BuildKit quando o disco
+/// atinge `disk_threshold_pct` ou quando `force == true`.
+pub async fn docker_cleanup(ctx: &Ctx, disk_threshold_pct: Option<u8>, force: bool) -> Result<CleanupReport, String> {
+    let used = disk_used_pct(&ctx.data_dir).await;
+    let should_run = force
+        || match (used, disk_threshold_pct) {
+            (Some(u), Some(t)) => u >= t,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+    if !should_run {
+        return Ok(CleanupReport {
+            ran: false,
+            disk_used_pct: used,
+            threshold_pct: disk_threshold_pct,
+            containers_pruned: String::new(),
+            images_pruned: String::new(),
+            builder_pruned: String::new(),
+        });
+    }
+    let containers_pruned = docker_output(ctx, &["container", "prune", "-f", "--filter", "label=cais.app"]).await?;
+    let images_pruned = docker_output(ctx, &["image", "prune", "-f"]).await?;
+    let builder_pruned = docker_output(ctx, &["builder", "prune", "-f"]).await?;
+    Ok(CleanupReport {
+        ran: true,
+        disk_used_pct: used,
+        threshold_pct: disk_threshold_pct,
+        containers_pruned: containers_pruned.trim().to_string(),
+        images_pruned: images_pruned.trim().to_string(),
+        builder_pruned: builder_pruned.trim().to_string(),
+    })
+}
+
+/// Ao iniciar: desfaz deploys interrompidos antes da troca e finaliza limpeza dos que já estavam live.
+pub async fn recover_interrupted(ctx: &Ctx, interrupted: &InterruptedRecovery) {
+    for &(dep, app_id) in &interrupted.failed {
         let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-{dep}"))).await;
+        let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-build-{dep}"))).await;
         let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("builds").join(dep.to_string())).await;
-        let Ok(Some(app)) = ctx.db.app(app_id) else { continue };
+        let Ok(Some(app)) = ctx.db.app(app_id) else {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(dep.to_string())).await;
+            continue;
+        };
         let new = container_name(&app.name, dep);
         if validate_name(&app.name).is_err() || app.container.as_deref() == Some(new.as_str()) {
-            continue; // a troca já tinha sido gravada: o container novo é o que vale
+            continue;
         }
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(dep.to_string())).await;
         let _ = docker_output(ctx, &["rm", "-f", &new]).await;
         if let Some(live) = app.container.filter(|c| is_container_of(&app.name, c)) {
             let _ = docker_output(ctx, &["start", &live]).await;
             log!("cais: deploy {dep} interrompido: removi {new} e religuei {live}");
         }
     }
+
+    for &(dep, app_id) in &interrupted.needs_cleanup {
+        let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-{dep}"))).await;
+        let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-build-{dep}"))).await;
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("builds").join(dep.to_string())).await;
+        let Ok(Some(app)) = ctx.db.app(app_id) else { continue };
+        if validate_name(&app.name).is_err() {
+            continue;
+        }
+        let live = app.container.as_deref().unwrap_or("");
+        let Ok(containers) = app_containers(ctx, &app.name, true).await else { continue };
+        for old in containers.into_iter().filter(|c| c != live) {
+            let old_image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &old]).await;
+            let _ = docker_output(ctx, &["stop", &old]).await;
+            let _ = docker_output(ctx, &["rm", "-f", &old]).await;
+            if let Ok(id) = old_image {
+                let _ = docker_output(ctx, &["rmi", id.trim()]).await;
+            }
+            if let Some(old_dep) = container_dep_id(&app.name, &old) {
+                let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
+            }
+        }
+        log!("cais: deploy {dep} concluído antes do reinício: limpeza de containers antigos finalizada");
+    }
 }
 
-/// Worker único: um deploy por vez, em ordem de chegada.
-// shortcut: builds em série. Evoluir para N workers (com trava por app) quando a fila acumular.
+struct CancelGuard {
+    map: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    id: i64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+async fn finalize_deployment(db: &Db, dep_id: i64, result: &Result<(), String>, cancelled: bool) {
+    if let Err(e) = result {
+        db.log(dep_id, &format!("ERRO: {e}"));
+    }
+    if result.is_err() && cancelled {
+        let msg = result.as_ref().err().map(String::as_str).unwrap_or("deploy cancelado pelo usuário");
+        while let Err(e) = db.finish_cancelled(dep_id, msg) {
+            log!("cais: não consegui gravar o cancelamento do deploy {dep_id}: {e}; tentando de novo");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    } else {
+        let error = result.as_ref().err().map(String::as_str);
+        while let Err(e) = db.finish(dep_id, error) {
+            log!("cais: não consegui gravar o resultado do deploy {dep_id}: {e}; tentando de novo");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+/// Worker da fila: múltiplos workers rodam em paralelo sem disputar o mesmo app.
 pub async fn worker(ctx: Ctx) {
     loop {
+        if *ctx.shutdown.borrow() {
+            return;
+        }
         match ctx.db.claim_next() {
             Ok(Some(d)) => {
-                let result = match ctx.db.app(d.app_id) {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                ctx.cancellations.lock().unwrap_or_else(|e| e.into_inner()).insert(d.id, cancel_tx);
+                let _guard = CancelGuard { map: Arc::clone(&ctx.cancellations), id: d.id };
+
+                let (result, app_name) = match ctx.db.app(d.app_id) {
                     Ok(Some(app)) if d.kind == "destroy" => {
-                        // Remover é idempotente e o app já saiu do proxy: uma falha passageira
-                        // do Docker não pode deixar os containers de pé sem ninguém ver.
-                        // Tentativas limitadas, para não prender a fila.
+                        let name = app.name.clone();
                         let mut tries = 0;
-                        loop {
+                        let r = loop {
                             match destroy(&ctx, d.id, &app).await {
                                 Err(e) if tries < 5 => {
                                     tries += 1;
@@ -783,33 +2000,78 @@ pub async fn worker(ctx: Ctx) {
                                 }
                                 ok => break ok,
                             }
-                        }
+                        };
+                        (r, Some(name))
                     }
-                    Ok(Some(app)) => deploy(&ctx, d.id, &app).await,
-                    Ok(None) => Err("o app foi removido".to_string()),
-                    Err(e) => Err(e.to_string()),
+                    Ok(Some(app)) => {
+                        let name = app.name.clone();
+                        (deploy(&ctx, d.id, &app, d.fence_token, cancel_rx.clone()).await, Some(name))
+                    }
+                    Ok(None) => (Err("o app foi removido".to_string()), None),
+                    Err(e) => (Err(e.to_string()), None),
                 };
-                if let Err(e) = &result {
-                    ctx.db.log(d.id, &format!("ERRO: {e}"));
-                }
-                // Insiste até gravar: um deploy preso em 'running' travaria quem acompanha o log.
-                let error = result.as_ref().err().map(String::as_str);
-                while let Err(e) = ctx.db.finish(d.id, error) {
-                    log!("cais: não consegui gravar o resultado do deploy {}: {e}; tentando de novo", d.id);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+                let cancelled = *cancel_rx.borrow();
+                finalize_deployment(&ctx.db, d.id, &result, cancelled).await;
                 let _ = ctx.db.prune_logs(d.app_id);
+                if d.kind == "deploy"
+                    && let Some(ref name) = app_name
+                {
+                    match &result {
+                        Ok(()) => {
+                            crate::scheduler::dispatch_event(
+                                &ctx.db,
+                                &ctx.notify_throttle,
+                                "deploy_succeeded",
+                                &format!("Deploy #{}, {name} concluído", d.id),
+                                "Aplicação publicada com sucesso.",
+                                Some(name),
+                                "info",
+                            )
+                            .await;
+                        }
+                        Err(e) if !cancelled => {
+                            crate::scheduler::dispatch_event(
+                                &ctx.db,
+                                &ctx.notify_throttle,
+                                "deploy_failed",
+                                &format!("Deploy #{}, {name} falhou", d.id),
+                                e,
+                                Some(name),
+                                "critical",
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
             }
             Ok(None) => {
-                // O timeout cobre um aviso perdido; o normal é acordar pelo Notify.
-                let _ = tokio::time::timeout(Duration::from_secs(5), ctx.wake.notified()).await;
+                let mut shutdown = ctx.shutdown.clone();
+                tokio::select! {
+                    _ = tokio::time::timeout(Duration::from_secs(5), ctx.wake.notified()) => {}
+                    _ = wait_true(&mut shutdown) => return,
+                }
             }
             Err(e) => {
                 log!("cais: erro lendo a fila: {e}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                let mut shutdown = ctx.shutdown.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = wait_true(&mut shutdown) => return,
+                }
             }
         }
     }
+}
+
+/// Inicia `count` workers concorrentes (entre 1 e 16) até o sinal de shutdown.
+pub async fn workers(ctx: Ctx, count: usize) {
+    let n = count.clamp(1, 16);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        set.spawn(worker(ctx.clone()));
+    }
+    while set.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -831,24 +2093,43 @@ mod tests {
             upstream: None,
             git_token: None,
             auto_deploy: false,
+            build_env: BTreeMap::new(),
+            build_secrets: BTreeMap::new(),
+            health_path: "/".into(),
+            health_timeout_secs: 60,
+            health_status_max: 399,
+            drain_secs: 5,
+            memory_mb: None,
+            cpus: None,
+            pids_limit: 256,
+            live_fence: 0,
+            environment_id: Some(1),
+            build_pack: "auto".into(),
+            base_directory: None,
+            publish_directory: None,
+            watch_paths: vec![],
+            pre_deploy_cmd: None,
+            post_deploy_cmd: None,
+            disable_build_cache: false,
+            images_to_keep: 5,
+            compose_yaml: None,
+            registry_id: None,
         }
     }
 
     #[test]
     fn ports_rotate_within_the_range_and_wrap() {
         let db = Db::open(":memory:").unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST);
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST + 1);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST + 1);
         db.set_setting("next_port", &PORT_LAST.to_string()).unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_LAST);
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST);
-        // Valor corrompido ou fora da faixa volta ao início em vez de publicar porta estranha.
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_LAST);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST);
         db.set_setting("next_port", "80").unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST);
-        // Porta que a rota de outro app ainda aponta é pulada, mesmo se o container parou.
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST);
         let other = db.upsert_app(&crate::db::test_spec("outro")).unwrap();
         db.set_app_live(other.id, "cais-outro-1", Some(&format!("127.0.0.1:{}", PORT_FIRST + 1))).unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST + 2);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST + 2);
     }
 
     #[tokio::test]
@@ -856,9 +2137,9 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let app = db.upsert_app(&crate::db::test_spec("a")).unwrap();
         let dep = db.enqueue(app.id, None).unwrap();
-        // Saída real do `docker run` em conflito de porta no Docker 28+.
         let stderr = b"docker: Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint cais-a-1: Bind for 127.0.0.1:20000 failed: port is already allocated\n\nRun 'docker run --help' for more information\n";
-        assert!(is_port_conflict(&pump(stderr.as_slice(), &db, dep, "").await));
+        let scrubber = SecretScrubber::new([]);
+        assert!(is_port_conflict(&pump(stderr.as_slice(), &db, dep, &scrubber).await));
     }
 
     #[test]
@@ -904,16 +2185,29 @@ mod tests {
         ] {
             assert!(validate_git_url(bad).is_err(), "{bad}");
         }
-        for bad in ["", "-b", "a..b", "a b", "x;y"] {
+        for bad in ["", "-b", "a..b", "a b", "x;y", "HEAD", "refs/tags/", "a//b", "a.lock"] {
             assert!(validate_git_ref(bad).is_err(), "{bad}");
         }
         for bad in ["", "1A", "A=B", "A B", "A-B"] {
             assert!(validate_env(bad, "v").is_err(), "{bad}");
         }
-        // Uma quebra de linha no valor injetaria outra variável no env-file.
+        // Runtime env permite \n e \r (vira /run/secrets/), mas ainda recusa \0.
+        validate_env("PEM_KEY", "linha1\nlinha2\r\nfim").unwrap();
+        assert!(validate_env("A", "a\0b").is_err());
         for bad in ["a\nPATH=/x", "a\rb", "a\0b"] {
-            assert!(validate_env("A", bad).is_err(), "{bad:?}");
+            assert!(validate_build_var("A", bad).is_err(), "{bad:?}");
         }
+        for bad in ["", "health", "/a b", "/a\nb", "/a\x00b"] {
+            assert!(validate_health_path(bad).is_err(), "{bad:?}");
+        }
+        validate_health_path("/healthz").unwrap();
+        assert!(validate_resource_limits(0, 399, 5, None, None, 256).is_err());
+        assert!(validate_resource_limits(60, 199, 5, None, None, 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, Some(8), None, 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, None, Some(0.0), 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, None, Some(f64::NAN), 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, None, None, 8).is_err());
+        validate_resource_limits(30, 399, 5, Some(256), Some(1.5), 128).unwrap();
     }
 
     #[test]
@@ -923,19 +2217,221 @@ mod tests {
         validate_image("nginx@sha256:abc123").unwrap();
         validate_git_url("https://github.com/org/repo.git").unwrap();
         validate_git_ref("feature/x-1").unwrap();
+        validate_git_ref("refs/tags/v1.2.3").unwrap();
         validate_env("NEXT_PUBLIC_URL", "https://x.y/?a=b c").unwrap();
         validate_env("PATH", "/app/bin:/usr/bin").unwrap();
     }
 
     #[test]
-    fn run_args_carry_no_env_keys_or_values_and_bind_loopback_only() {
-        let args = run_args(&app(Some(8080)), "nginx:1.27", "cais-site-7", Some("/d/env-7"), Some(8080));
-        assert!(!args.iter().any(|a| a.contains("segredo") || a == "-e" || a == "TOKEN"));
+    fn run_args_include_hardening_cgroups_mounts_and_loopback_only() {
+        let mut a = app(Some(8080));
+        a.memory_mb = Some(512);
+        a.cpus = Some(1.5);
+        a.pids_limit = 128;
+        let mounts = vec![("/abs/secrets/7/PEM".to_string(), "PEM".to_string())];
+        let args = run_args(&a, "nginx:1.27", "cais-site-7", Some("/d/env-7"), &mounts, Some(8080), None);
+        assert!(!args.iter().any(|x| x.contains("segredo") || x == "-e" || x == "TOKEN"));
+        assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--ulimit", "core=0:0"]));
+        assert!(args.windows(2).any(|w| w == ["--pids-limit", "128"]));
+        assert!(args.windows(2).any(|w| w == ["--log-opt", "max-size=20m"]));
+        assert!(args.windows(2).any(|w| w == ["--log-opt", "max-file=3"]));
+        assert!(args.windows(2).any(|w| w == ["--memory", "512m"]));
+        assert!(args.windows(2).any(|w| w == ["--cpus", "1.5"]));
         assert!(args.windows(2).any(|w| w == ["--env-file", "/d/env-7"]));
+        assert!(args.windows(2).any(|w| w == ["-v", "/abs/secrets/7/PEM:/run/secrets/PEM:ro"]));
         assert!(args.windows(2).any(|w| w == ["-p", "127.0.0.1:8080:80"]));
         assert_eq!(args.last().unwrap(), "nginx:1.27");
-        let bare = run_args(&app(None), "nginx:1.27", "c", None, None);
+
+        let bare = run_args(&app(None), "nginx:1.27", "c", None, &[], None, None);
         assert!(!bare.contains(&"-p".to_string()) && !bare.contains(&"--env-file".to_string()));
+        assert!(!bare.contains(&"--memory".to_string()) && !bare.contains(&"--cpus".to_string()));
+        assert!(bare.windows(2).any(|w| w == ["--pids-limit", "256"]));
+
+        // Modo bridge (Docker < 28): usa --network cais-internal e NUNCA publica -p no host.
+        let bridge = run_args(&app(None), "nginx:1.27", "cais-site-8", None, &[], None, Some(INTERNAL_NETWORK));
+        assert!(bridge.windows(2).any(|w| w == ["--network", INTERNAL_NETWORK]));
+        assert!(!bridge.contains(&"-p".to_string()));
+    }
+
+    #[test]
+    fn resolves_network_mode_safely_and_extracts_expose_and_df() {
+        assert_eq!(resolve_network_mode(None, "28.0.0").unwrap(), NetworkMode::Loopback);
+        assert_eq!(resolve_network_mode(Some("auto"), "27.5.1").unwrap(), NetworkMode::Bridge);
+        assert_eq!(resolve_network_mode(Some("bridge"), "29.0.0").unwrap(), NetworkMode::Bridge);
+        assert!(resolve_network_mode(Some("loopback"), "27.5.1").is_err());
+        assert!(resolve_network_mode(Some("host"), "28.0.0").is_err());
+
+        assert_eq!(extract_dockerfile_expose("FROM node:24\n# EXPOSE 9999\nexpose 3000/tcp 8080\n"), Some(3000));
+        assert_eq!(extract_dockerfile_expose("FROM node:24\nEXPOSE $PORT\nEXPOSE 8080/udp\n"), Some(8080));
+        assert_eq!(extract_dockerfile_expose("FROM node:24\nCMD [\"node\",\"s.js\"]\n"), None);
+
+        let df_out = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 720 280 72% /\n";
+        assert_eq!(parse_df_used_pct(df_out), Some(72));
+
+        // prepare_checkout extrai EXPOSE do Dockerfile do repo quando app.domain está definido.
+        let dir = std::env::temp_dir().join(format!("cais-expose-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Dockerfile"), "FROM node:24-slim\nEXPOSE 4000/tcp\n").unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let (ctx, _tx) = test_ctx(db, dir.clone());
+        let mut a = app(None);
+        a.port = None;
+        a.domain = Some("a.exemplo.com".into());
+        assert_eq!(prepare_checkout(&ctx, 1, &a, &dir).unwrap(), Some(4000));
+        std::fs::write(dir.join("Dockerfile"), "FROM node:24-slim\nCMD [\"node\",\"s.js\"]\n").unwrap();
+        assert_eq!(prepare_checkout(&ctx, 1, &a, &dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_runtime_env_splits_multiline_to_0444_files_and_injects_file_var() {
+        let dir = std::env::temp_dir().join(format!("cais-secrets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = BTreeMap::from([
+            ("PORT_APP".to_string(), "3000".to_string()),
+            ("CERT".to_string(), "-----BEGIN-----\nabc\n-----END-----".to_string()),
+            ("OTHER".to_string(), "line1\r\nline2".to_string()),
+            ("OTHER_FILE".to_string(), "/custom/other".to_string()),
+        ]);
+        let (single, mounts) = prepare_runtime_env(&dir, 42, &env).await.unwrap();
+        assert_eq!(single.get("PORT_APP").map(String::as_str), Some("3000"));
+        assert_eq!(single.get("CERT_FILE").map(String::as_str), Some("/run/secrets/CERT"));
+        assert_eq!(single.get("OTHER_FILE").map(String::as_str), Some("/custom/other"));
+        assert!(!single.contains_key("CERT") && !single.contains_key("OTHER"));
+        assert_eq!(mounts.len(), 2);
+
+        let cert_file = dir.join("secrets/42/CERT");
+        assert_eq!(std::fs::read_to_string(&cert_file).unwrap(), "-----BEGIN-----\nabc\n-----END-----");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&cert_file).unwrap().permissions().mode() & 0o777, 0o444);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_live_cutover_does_not_overwrite_succeeded_status() {
+        let db = Db::open(":memory:").unwrap();
+        let app = db.upsert_app(&crate::db::test_spec("cutover")).unwrap();
+        let d_ok = db.enqueue(app.id, None).unwrap();
+        db.claim_next().unwrap();
+        // Mesmo que o canal de cancelamento seja sinalizado durante o drain pós-troca,
+        // um resultado Ok(()) nunca deve virar 'cancelled'.
+        finalize_deployment(&db, d_ok, &Ok(()), true).await;
+        assert_eq!(db.deployment(d_ok).unwrap().unwrap().status, "succeeded");
+
+        let d_cancel = db.enqueue(app.id, None).unwrap();
+        db.claim_next().unwrap();
+        finalize_deployment(&db, d_cancel, &Err("deploy cancelado pelo usuário".into()), true).await;
+        assert_eq!(db.deployment(d_cancel).unwrap().unwrap().status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn http_ready_handles_short_keepalive_response_and_custom_health_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req.starts_with("GET /readyz HTTP/1.1\r\n"));
+            // Resposta < 64 bytes e mantém conexão aberta (keep-alive): read_line não pode travar!
+            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let db = Db::open(":memory:").unwrap();
+        let (ctx, _tx) = test_ctx(db, std::env::temp_dir());
+        let mut a = app(Some(port));
+        a.health_path = "/readyz".into();
+        a.health_timeout_secs = 2;
+        a.health_status_max = 299;
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            http_ready_addr(
+                &ctx,
+                "c",
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                "127.0.0.1",
+                &a,
+                &mut cancel_rx,
+                false,
+            ),
+        )
+        .await
+        .expect("não deve travar em keep-alive")
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_container_restores_upstream_when_app_port_is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cais-ctrl-portless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Caso 1: loopback com app.port = None (Git app com porta detectada no build).
+        let docker_loopback = dir.join("docker-lb");
+        std::fs::write(
+            &docker_loopback,
+            "#!/bin/sh\ncase \"$1\" in\n  start|restart) exit 0 ;;\n  inspect)\n    case \"$3\" in\n      *Networks*) exit 1 ;;\n      *NetworkSettings.Ports*) echo \"20011 \" ;;\n      *) exit 1 ;;\n    esac\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_loopback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = Db::open(":memory:").unwrap();
+        let (mut ctx, _tx) = test_ctx(db, dir.clone());
+        ctx.docker = docker_loopback.to_string_lossy().into_owned();
+        let mut a = app(None);
+        a.port = None;
+        a.container = Some("cais-site-1".into());
+        a.upstream = Some("127.0.0.1:20011".into());
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Start).await.unwrap().as_deref(),
+            Some("127.0.0.1:20011")
+        );
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Restart).await.unwrap().as_deref(),
+            Some("127.0.0.1:20011")
+        );
+
+        // Caso 2: bridge IPv6 com app.port = None via ExposedPorts e fallback para upstream anterior.
+        let docker_bridge_v6 = dir.join("docker-v6");
+        std::fs::write(
+            &docker_bridge_v6,
+            "#!/bin/sh\ncase \"$1\" in\n  start|restart) exit 0 ;;\n  inspect)\n    case \"$3\" in\n      *Networks*) echo \"fd00:ca15::2\" ;;\n      *ExposedPorts*) echo \"3000/tcp \" ;;\n      *) exit 1 ;;\n    esac\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_bridge_v6, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = docker_bridge_v6.to_string_lossy().into_owned();
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Restart).await.unwrap().as_deref(),
+            Some("[fd00:ca15::2]:3000")
+        );
+
+        // Caso 3: bridge sem ExposedPorts usa a porta de app.upstream anterior com o novo IP.
+        let docker_bridge_prev = dir.join("docker-prev");
+        std::fs::write(
+            &docker_bridge_prev,
+            "#!/bin/sh\ncase \"$1\" in\n  start|restart) exit 0 ;;\n  inspect)\n    case \"$3\" in\n      *Networks*) echo \"172.18.0.9\" ;;\n      *ExposedPorts*) echo \"\" ;;\n      *) exit 1 ;;\n    esac\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_bridge_prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = docker_bridge_prev.to_string_lossy().into_owned();
+        a.upstream = Some("172.18.0.2:4000".into());
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Start).await.unwrap().as_deref(),
+            Some("172.18.0.9:4000")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -975,11 +2471,13 @@ mod tests {
     #[tokio::test]
     async fn the_token_never_reaches_the_log_or_the_error() {
         let db = Db::open(":memory:").unwrap();
-        let app = db.upsert_app(&crate::db::test_spec("a")).unwrap();
-        let dep = db.enqueue(app.id, None).unwrap();
+        let mut a = db.upsert_app(&crate::db::test_spec("a")).unwrap();
+        let dep = db.enqueue(a.id, None).unwrap();
         let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        a.git_token = Some(token.into());
+        let scrubber = build_scrubber(&a);
         let stderr = format!("fatal: unable to access 'https://x-access-token:{token}@github.com/o/r/'\n");
-        let tail = pump(stderr.as_bytes(), &db, dep, token).await;
+        let tail = pump(stderr.as_bytes(), &db, dep, &scrubber).await;
         let logged: String = db.logs_after(dep, 0).unwrap().into_iter().map(|(_, l)| l).collect();
         assert!(!tail.contains(token) && !logged.contains(token), "{tail} / {logged}");
         assert!(logged.contains("unable to access"));
@@ -992,10 +2490,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         assert_eq!(read_repo_file(&dir, "package.json").as_deref(), Some("{}"));
-        // Pasta com nome de arquivo e arquivo inexistente: nada lido.
         assert_eq!(read_repo_file(&dir, "sub"), None);
         assert_eq!(read_repo_file(&dir, "nao-existe"), None);
-        // Escrever por cima do que o repositório trouxe é recusado (create_new).
         assert!(write_repo_file(&dir, "package.json", "x").is_err());
         write_repo_file(&dir, "Dockerfile", "FROM scratch\n").unwrap();
         #[cfg(unix)]
@@ -1017,7 +2513,8 @@ mod tests {
         let mut input = b"ok\n\xff\xfe ruim\r\n".to_vec();
         input.extend(std::iter::repeat_n(b'x', MAX_LINE as usize + 10));
         input.extend(b"\nfim");
-        pump(input.as_slice(), &db, dep, "").await;
+        let scrubber = SecretScrubber::new([]);
+        pump(input.as_slice(), &db, dep, &scrubber).await;
         let lines: Vec<String> = db.logs_after(dep, 0).unwrap().into_iter().map(|(_, l)| l).collect();
         assert_eq!(lines.len(), 5, "{lines:?}");
         assert_eq!(lines[0], "ok");
@@ -1025,5 +2522,22 @@ mod tests {
         assert_eq!(lines[2].len(), MAX_LINE as usize);
         assert_eq!(lines[3], "x".repeat(10));
         assert_eq!(lines[4], "fim");
+    }
+
+    #[test]
+    fn watch_paths_and_disable_cache_and_hook_validations_work() {
+        let wp = vec!["apps/web/**".to_string(), "packages/ui/*.ts".to_string(), "Dockerfile".to_string()];
+        assert!(matches_watch_paths(&["apps/web/src/index.tsx"], &wp));
+        assert!(matches_watch_paths(&["./packages/ui/button.ts"], &wp));
+        assert!(matches_watch_paths(&["Dockerfile"], &wp));
+        assert!(!matches_watch_paths(&["apps/api/main.rs", "README.md"], &wp));
+        assert!(matches_watch_paths(&["anything.txt"], &[]));
+
+        let no_cache = build_args_opts("t", "/d", 9, None, true);
+        assert!(no_cache.contains(&"--no-cache".to_string()));
+        assert!(validate_build_pack("railpack").is_ok() && validate_build_pack("evil").is_err());
+        assert!(validate_container_path("/app/data").is_ok() && validate_container_path("../etc").is_err());
+        assert!(validate_volume_name("data_vol-1").is_ok() && validate_volume_name("bad:vol").is_err());
+        assert!(validate_cmd_hook("npm run migrate").is_ok() && validate_cmd_hook("a\0b").is_err());
     }
 }
