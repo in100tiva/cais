@@ -2,11 +2,13 @@
 
 use crate::agent::AgentClient;
 use crate::backups;
-use crate::buildplan::safe_subpath;
+use crate::buildplan::{DetectOpts, detect_with_opts, safe_subpath};
 use crate::compose;
 use crate::cron::validate_cron;
 use crate::databases;
-use crate::db::{App, AppPatch, CloudflareZoneCache, Db, Deployment, PatchField, User, is_valid_language};
+use crate::db::{
+    App, AppPatch, CloudflareZoneCache, Db, Deployment, GithubAppRow, PatchField, User, is_valid_language,
+};
 use crate::deploy::{self, CleanupReport, ContainerAction, Ctx};
 use crate::hook;
 use crate::integrations::{cloudflare, github_app, tailscale};
@@ -20,7 +22,7 @@ use crate::scheduler;
 use crate::secrets::{ProviderKind, build_provider};
 use crate::templates::{self, TemplateParams};
 use crate::totp;
-use crate::vault::SecretScrubber;
+use crate::vault::{SecretScrubber, SecretString};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, FromRef, OriginalUri, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -4455,6 +4457,151 @@ async fn delete_github_app(
     Ok(Json(json!({ "deleted": true })))
 }
 
+// ---- Importar repositório do GitHub: lista, branches e detecção do build ----
+
+#[derive(Deserialize)]
+struct GithubApiBaseQuery {
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubReposQuery {
+    q: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubBranchesQuery {
+    repo: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubDetectInput {
+    repo: String,
+    #[serde(rename = "ref")]
+    git_ref: String,
+    root_dir: Option<String>,
+}
+
+/// `api_base` só existe para teste, e só aponta para loopback: o token de instalação
+/// nunca pode sair para um host escolhido pelo cliente.
+fn github_api_base_override(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let loopback = v.starts_with("http://127.0.0.1:") || v.starts_with("http://localhost:");
+    if cfg!(test) && loopback {
+        return Ok(Some(v.trim_end_matches('/').to_string()));
+    }
+    Err(bad("api_base não é aceito fora de teste".into()))
+}
+
+/// Carrega a App do GitHub e o id da instalação; sem instalação responde 409 com o link de instalação.
+fn github_installation(ctx: &Ctx, id: i64) -> Result<(GithubAppRow, i64), Box<Response>> {
+    let gh = ctx
+        .db
+        .github_app(id)
+        .map_err(|e| Box::new(ApiError::from(e).into_response()))?
+        .ok_or_else(|| Box::new(not_found("GitHub App").into_response()))?;
+    let Some(inst) = gh.installation_id else {
+        let install_url = format!("{}/installations/new", gh.html_url.trim_end_matches('/'));
+        let body = json!({
+            "error": "instale o GitHub App em uma conta antes de importar",
+            "install_url": install_url,
+        });
+        return Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()));
+    };
+    Ok((gh, inst))
+}
+
+fn github_bad_gateway(e: String) -> ApiError {
+    ApiError(StatusCode::BAD_GATEWAY, e)
+}
+
+async fn github_token(gh: &GithubAppRow, inst: i64, api_base: Option<&str>) -> Result<SecretString, ApiError> {
+    let (token, _expires_at) =
+        github_app::create_installation_token(gh.app_id, &gh.pem, inst, api_base).await.map_err(github_bad_gateway)?;
+    Ok(token)
+}
+
+async fn github_repos(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Query(qs): Query<GithubReposQuery>,
+) -> Result<Response, ApiError> {
+    let (gh, inst) = match github_installation(&ctx, id) {
+        Ok(v) => v,
+        Err(resp) => return Ok(*resp),
+    };
+    let api_base = github_api_base_override(qs.api_base.as_deref())?;
+    let token = github_token(&gh, inst, api_base.as_deref()).await?;
+    let repos =
+        github_app::list_installation_repos(token.expose(), api_base.as_deref()).await.map_err(github_bad_gateway)?;
+    let needle = qs.q.unwrap_or_default().trim().to_lowercase();
+    let list: Vec<github_app::RepoInfo> =
+        repos.into_iter().filter(|r| needle.is_empty() || r.full_name.to_lowercase().contains(&needle)).collect();
+    Ok(Json(list).into_response())
+}
+
+async fn github_branches(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Query(qs): Query<GithubBranchesQuery>,
+) -> Result<Response, ApiError> {
+    let repo = qs.repo.unwrap_or_default();
+    if !github_app::is_valid_full_name(&repo) {
+        return Err(bad("repo deve estar no formato owner/nome".into()));
+    }
+    let (gh, inst) = match github_installation(&ctx, id) {
+        Ok(v) => v,
+        Err(resp) => return Ok(*resp),
+    };
+    let api_base = github_api_base_override(qs.api_base.as_deref())?;
+    let token = github_token(&gh, inst, api_base.as_deref()).await?;
+    let branches =
+        github_app::list_branches(token.expose(), &repo, api_base.as_deref()).await.map_err(github_bad_gateway)?;
+    Ok(Json(branches).into_response())
+}
+
+async fn github_detect(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Query(qs): Query<GithubApiBaseQuery>,
+    Json(input): Json<GithubDetectInput>,
+) -> Result<Response, ApiError> {
+    if !github_app::is_valid_full_name(&input.repo) {
+        return Err(bad("repo deve estar no formato owner/nome".into()));
+    }
+    crate::gitfetch::validate_ref_name(&input.git_ref).map_err(bad)?;
+    let root = safe_subpath(input.root_dir.as_deref().unwrap_or("")).map_err(bad)?;
+    let (gh, inst) = match github_installation(&ctx, id) {
+        Ok(v) => v,
+        Err(resp) => return Ok(*resp),
+    };
+    let api_base = github_api_base_override(qs.api_base.as_deref())?;
+    let token = github_token(&gh, inst, api_base.as_deref()).await?;
+    let entries = github_app::list_dir(token.expose(), &input.repo, &input.git_ref, &root, api_base.as_deref())
+        .await
+        .map_err(github_bad_gateway)?;
+    if entries.iter().any(|e| e.kind == "file" && e.name == "Dockerfile") {
+        return Ok(Json(json!({ "kind": "dockerfile", "port": null, "notes": [] })).into_response());
+    }
+    let read = github_app::fetch_probe_files(
+        token.expose(),
+        &input.repo,
+        &input.git_ref,
+        &root,
+        &entries,
+        api_base.as_deref(),
+    )
+    .await
+    .map_err(github_bad_gateway)?;
+    let plan = detect_with_opts(&|name: &str| read.get(name).cloned(), "detect", &DetectOpts::default())
+        .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    Ok(Json(json!({ "kind": plan.kind, "port": plan.port, "notes": plan.notes })).into_response())
+}
+
 async fn list_app_previews(
     State(ctx): State<Ctx>,
     Path(id): Path<i64>,
@@ -4871,6 +5018,9 @@ fn router_with_oauth_override(
         .route("/integrations/github/manifest", get(github_manifest))
         .route("/integrations/github/apps", get(list_github_apps))
         .route("/integrations/github/{id}", delete(delete_github_app))
+        .route("/integrations/github/{id}/repos", get(github_repos))
+        .route("/integrations/github/{id}/branches", get(github_branches))
+        .route("/integrations/github/{id}/detect", post(github_detect))
         .route("/integrations/tailscale/bootstrap-script", post(tailscale_bootstrap_script))
         .route("/secrets/providers", get(list_secret_providers).post(create_secret_provider))
         .route("/secrets/providers/{id}", delete(delete_secret_provider))
@@ -4914,6 +5064,36 @@ mod tests {
     use tokio::net::TcpListener;
 
     const ADMIN_TOKEN: &str = "admin-test-token-0123456789";
+
+    const TEST_PKCS8_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDFK96L7c/LEv4J
+5hWKK9Taxr5YEv95Kdb/Pp/pJ2+t/MKH+hksyk0hSGk8Qm5+eInHKA/GKCTAcr+H
+u4rTRWYyoFB4X40MpWLVrjK1YmBklWBBa3p33BuIQAXror5ukyti/E0zCV5SdZV/
+OegcHJ5JuXlkAcHkerjDRD6CDod2Em8SWcQh3z+ryMk7s8Rr78fIg/oG7Emxgiza
+qry07vsaS7i6uUo2NDCMouI4J4UH2UvrMeFU5gFf7ufcuZsqqDTYuk3RU3nkHorv
+3wpQt0btGWzw0tKdy5N4XeJB1trKto8LXHai5nourlVX+iC5moKkRjJV2mb+qky+
+bGr4SbkNAgMBAAECggEAMNyjRQgFE608OVXEhr4//It+BjOHDg65Uf3CATSdr39Q
+8gOfk4L6xEG+molX+o2Cj1E1P4UZPnvxTQDD8YFkRy2FY59CRB0ENjH6LQsZGjQO
+a4foDKYGSKidDv0AtkRQXzJpKzmqH0M2bhX6mGTbMSf+ljL9StLC0NkrqG1TUoXl
+Wtg1xmT/Hurqoa6ZKqy3ZxTUTuXtmVUaIBZgjCQoaN5qQUK60GvqEKnJj3jtr6ui
+9zi+QmU7gDGOGega9PFGjVY9WIyUKZtR2Q2Nr4OmWULGj2+lYYjVLBz9c/hbXRhV
+NbHigYVU99QEiCRbvkKHwHb5cXlYHwVND9cZxh7R3QKBgQDv4wkSM85Sp+cus+Up
+nXmDE3wrgcrQv1sMzKOVKJKRWZVBFTsh/kpSubdLR5bS3K64Yqj5YvYQjK3jx9+6
+ooZ2482wHf1jzEVUF1RyYn9EPmeeHedndDB1brvxDsBPBip6vrH9KUgFSOtffhv8
+xJDEik5cXqszaIIbBJHGES5N0wKBgQDSalJG/LKICpx96XflrKcxt2gwULty/9Ld
+9ZaJYOBuh0bVuP3JFsDcQRpekZJ9iy/UusZTQSb4MgSHwTYrSvwwEXErJDaY41n8
+wUD0cKYZNWJByvTM2ysAtE6k0JMw78npPFWbCv/wwd7Sqpz+26v4iIwBZnCjapEb
+0FQ2EpYxnwKBgA2L/7YkcNFgJAESLa3U88jAL/HxCXgSZlzprY891FEbAv/C6Cz6
+RE45qK06pLzRs5g8EhjLSuQSXbuQTQUoKnnKUZJRjz60iXG/Q4iWIWPENmvKeofw
+GtB26WwqjheoXHvECx8l1qhdvtUMtR3oJ9jBir1Sp05m53oJHwZVcAz7AoGBALQn
+tCpzUaiI7VQhATb0jHJUxjAX72aXAsRn8WvONlpsGIoEycXSZW4vj5RIr1QuR9Wr
+1QKTVfpLWPWix+5pVWMSjAKUDur4PaPbEvI3QP90ZZxPWSnMvRTtTChxLJVJuWao
+8eK9mEVauJ1G1wSesK8qujS4sNg59eQKiw+A+nehAoGBAI3LiKmKvEUlVLpnmYhH
+C5f9i9X4K3pO+TrZbcTM1pH1QAUH2m8CYbhdeYTTjvBwZZqYn0v6MBoGCLrjZ327
+nzKxxVHEvSMpnTWyYuTw5pH975NF+eu+oAfEC33i5SA8LgNksWm41VHttKO2EtKv
+GlvqZdKBzKerbVBRqaVezOeV
+-----END PRIVATE KEY-----";
 
     async fn spawn_api() -> (SocketAddr, Ctx, tokio::sync::watch::Sender<bool>) {
         let db = Db::open(":memory:").unwrap();
@@ -6384,36 +6564,6 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use rustls::SignatureScheme;
 
-        const TEST_PKCS8_PEM: &str = "\
------BEGIN PRIVATE KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDFK96L7c/LEv4J
-5hWKK9Taxr5YEv95Kdb/Pp/pJ2+t/MKH+hksyk0hSGk8Qm5+eInHKA/GKCTAcr+H
-u4rTRWYyoFB4X40MpWLVrjK1YmBklWBBa3p33BuIQAXror5ukyti/E0zCV5SdZV/
-OegcHJ5JuXlkAcHkerjDRD6CDod2Em8SWcQh3z+ryMk7s8Rr78fIg/oG7Emxgiza
-qry07vsaS7i6uUo2NDCMouI4J4UH2UvrMeFU5gFf7ufcuZsqqDTYuk3RU3nkHorv
-3wpQt0btGWzw0tKdy5N4XeJB1trKto8LXHai5nourlVX+iC5moKkRjJV2mb+qky+
-bGr4SbkNAgMBAAECggEAMNyjRQgFE608OVXEhr4//It+BjOHDg65Uf3CATSdr39Q
-8gOfk4L6xEG+molX+o2Cj1E1P4UZPnvxTQDD8YFkRy2FY59CRB0ENjH6LQsZGjQO
-a4foDKYGSKidDv0AtkRQXzJpKzmqH0M2bhX6mGTbMSf+ljL9StLC0NkrqG1TUoXl
-Wtg1xmT/Hurqoa6ZKqy3ZxTUTuXtmVUaIBZgjCQoaN5qQUK60GvqEKnJj3jtr6ui
-9zi+QmU7gDGOGega9PFGjVY9WIyUKZtR2Q2Nr4OmWULGj2+lYYjVLBz9c/hbXRhV
-NbHigYVU99QEiCRbvkKHwHb5cXlYHwVND9cZxh7R3QKBgQDv4wkSM85Sp+cus+Up
-nXmDE3wrgcrQv1sMzKOVKJKRWZVBFTsh/kpSubdLR5bS3K64Yqj5YvYQjK3jx9+6
-ooZ2482wHf1jzEVUF1RyYn9EPmeeHedndDB1brvxDsBPBip6vrH9KUgFSOtffhv8
-xJDEik5cXqszaIIbBJHGES5N0wKBgQDSalJG/LKICpx96XflrKcxt2gwULty/9Ld
-9ZaJYOBuh0bVuP3JFsDcQRpekZJ9iy/UusZTQSb4MgSHwTYrSvwwEXErJDaY41n8
-wUD0cKYZNWJByvTM2ysAtE6k0JMw78npPFWbCv/wwd7Sqpz+26v4iIwBZnCjapEb
-0FQ2EpYxnwKBgA2L/7YkcNFgJAESLa3U88jAL/HxCXgSZlzprY891FEbAv/C6Cz6
-RE45qK06pLzRs5g8EhjLSuQSXbuQTQUoKnnKUZJRjz60iXG/Q4iWIWPENmvKeofw
-GtB26WwqjheoXHvECx8l1qhdvtUMtR3oJ9jBir1Sp05m53oJHwZVcAz7AoGBALQn
-tCpzUaiI7VQhATb0jHJUxjAX72aXAsRn8WvONlpsGIoEycXSZW4vj5RIr1QuR9Wr
-1QKTVfpLWPWix+5pVWMSjAKUDur4PaPbEvI3QP90ZZxPWSnMvRTtTChxLJVJuWao
-8eK9mEVauJ1G1wSesK8qujS4sNg59eQKiw+A+nehAoGBAI3LiKmKvEUlVLpnmYhH
-C5f9i9X4K3pO+TrZbcTM1pH1QAUH2m8CYbhdeYTTjvBwZZqYn0v6MBoGCLrjZ327
-nzKxxVHEvSMpnTWyYuTw5pH975NF+eu+oAfEC33i5SA8LgNksWm41VHttKO2EtKv
-GlvqZdKBzKerbVBRqaVezOeV
------END PRIVATE KEY-----";
-
         fn read_tlv(data: &[u8]) -> (u8, &[u8], &[u8]) {
             let tag = data[0];
             let (len, hdr) = if data[1] < 0x80 {
@@ -7372,5 +7522,243 @@ GlvqZdKBzKerbVBRqaVezOeV
             let expected = if i < 4 { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
             assert_eq!(s_try, expected, "tentativa {i}");
         }
+    }
+
+    const NEXT_PKG: &str =
+        r#"{"dependencies":{"next":"15.0.0"},"scripts":{"build":"next build","start":"next start"}}"#;
+    const EXPRESS_PKG: &str = r#"{"dependencies":{"express":"4.19.0"}}"#;
+
+    fn gh_repo_json(full: &str, pushed: &str) -> serde_json::Value {
+        let (owner, name) = full.split_once('/').unwrap();
+        json!({
+            "full_name": full,
+            "name": name,
+            "owner": { "login": owner },
+            "private": false,
+            "default_branch": "main",
+            "html_url": format!("https://github.com/{full}"),
+            "pushed_at": pushed,
+        })
+    }
+
+    /// Mock do GitHub em loopback: token de instalação, repositórios, branches e contents.
+    async fn spawn_github_mock() -> SocketAddr {
+        use base64::Engine as _;
+        async fn handle(req: Request) -> Response {
+            let path = req.uri().path().strip_prefix("/gh").unwrap_or("").to_string();
+            let query = req.uri().query().unwrap_or("").to_string();
+            if req.method() == axum::http::Method::POST && path == "/app/installations/7/access_tokens" {
+                let body = json!({ "token": "ghs_mock", "expires_at": "2030-01-01T00:00:00Z" });
+                return (StatusCode::CREATED, Json(body)).into_response();
+            }
+            let bearer = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            if bearer != "Bearer ghs_mock" {
+                return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
+            }
+            let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+            let body = match path.as_str() {
+                "/installation/repositories" => {
+                    let page = query.split('&').find_map(|kv| kv.strip_prefix("page=")).unwrap_or("1");
+                    let repos = if page == "1" {
+                        (0..100)
+                            .map(|i| gh_repo_json(&format!("acme/lib-{i:03}"), &format!("2026-01-01T00:00:{i:02}Z")))
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![
+                            gh_repo_json("acme/docker-app", "2026-06-01T00:00:00Z"),
+                            gh_repo_json("acme/next-app", "2026-03-01T00:00:00Z"),
+                            gh_repo_json("acme/express-app", "2026-02-01T00:00:00Z"),
+                        ]
+                    };
+                    Some(json!({ "total_count": 103, "repositories": repos }))
+                }
+                "/repos/acme/next-app" => Some(json!({ "default_branch": "main" })),
+                "/repos/acme/next-app/branches" => Some(json!([
+                    { "name": "feature-x", "protected": false },
+                    { "name": "main", "protected": true }
+                ])),
+                "/repos/acme/docker-app/contents" => {
+                    Some(json!([{ "name": "Dockerfile", "type": "file", "size": 20 }]))
+                }
+                "/repos/acme/next-app/contents" => {
+                    Some(json!([{ "name": "package.json", "type": "file", "size": 120 }]))
+                }
+                "/repos/acme/express-app/contents" => {
+                    Some(json!([{ "name": "package.json", "type": "file", "size": 40 }]))
+                }
+                "/repos/acme/next-app/contents/package.json" => {
+                    Some(json!({ "content": b64(NEXT_PKG), "encoding": "base64" }))
+                }
+                "/repos/acme/express-app/contents/package.json" => {
+                    Some(json!({ "content": b64(EXPRESS_PKG), "encoding": "base64" }))
+                }
+                _ => None,
+            };
+            match body {
+                Some(v) => (StatusCode::OK, Json(v)).into_response(),
+                None => (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response(),
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, Router::new().fallback(handle)).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn github_import_repos_e_branches() {
+        let (addr, ctx, _shutdown) = spawn_api().await;
+        let mock = spawn_github_mock().await;
+        let api = format!("http://{mock}/gh");
+        let gh = ctx
+            .db
+            .create_github_app(
+                1,
+                "cais-test",
+                "Cais Test",
+                TEST_PKCS8_PEM,
+                "whsec",
+                "cid",
+                "csec",
+                "https://github.com/apps/cais-test",
+                Some(7),
+            )
+            .unwrap();
+        let base = format!("/api/integrations/github/{}", gh.id);
+
+        // Duas páginas (100 + 3) ordenadas por pushed_at desc; q ignora caixa.
+        let (s, all) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK, "{all}");
+        let list = all.as_array().unwrap();
+        assert_eq!(list.len(), 103);
+        assert_eq!(list[0]["full_name"], "acme/docker-app");
+        assert_eq!(list[0]["owner"], "acme");
+        let (s, one) =
+            req_json(addr, "GET", &format!("{base}/repos?q=DOCKER&api_base={api}"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK, "{one}");
+        assert_eq!(one.as_array().unwrap().len(), 1);
+        assert_eq!(one[0]["full_name"], "acme/docker-app");
+
+        // Default primeiro, mesmo quando o GitHub lista outra branch antes.
+        let (s, br) = req_json(
+            addr,
+            "GET",
+            &format!("{base}/branches?repo=acme/next-app&api_base={api}"),
+            Some(ADMIN_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{br}");
+        assert_eq!(br[0]["name"], "main");
+        assert_eq!(br[0]["protected"], true);
+        assert_eq!(br[1]["name"], "feature-x");
+    }
+
+    #[tokio::test]
+    async fn github_import_detect_dockerfile_next_e_422() {
+        let (addr, ctx, _shutdown) = spawn_api().await;
+        let mock = spawn_github_mock().await;
+        let api = format!("http://{mock}/gh");
+        let gh = ctx
+            .db
+            .create_github_app(
+                1,
+                "cais-test",
+                "Cais Test",
+                TEST_PKCS8_PEM,
+                "whsec",
+                "cid",
+                "csec",
+                "https://github.com/apps/cais-test",
+                Some(7),
+            )
+            .unwrap();
+        let path = format!("/api/integrations/github/{}/detect?api_base={api}", gh.id);
+        let body = |repo: &str| Some(json!({ "repo": repo, "ref": "main" }));
+
+        let (s, d) = req_json(addr, "POST", &path, Some(ADMIN_TOKEN), body("acme/docker-app")).await;
+        assert_eq!(s, StatusCode::OK, "{d}");
+        assert_eq!(d["kind"], "dockerfile");
+        assert!(d["port"].is_null());
+
+        let (s, d) = req_json(addr, "POST", &path, Some(ADMIN_TOKEN), body("acme/next-app")).await;
+        assert_eq!(s, StatusCode::OK, "{d}");
+        assert_eq!(d["kind"], "next");
+        assert_eq!(d["port"], 3000);
+
+        // Sem next, vite nem start: a detecção não tem stack e responde 422.
+        let (s, d) = req_json(addr, "POST", &path, Some(ADMIN_TOKEN), body("acme/express-app")).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{d}");
+        assert!(d["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn github_import_409_400_e_502() {
+        let (addr, ctx, _shutdown) = spawn_api().await;
+        let mock = spawn_github_mock().await;
+        let api = format!("http://{mock}/gh");
+
+        // Sem installation_id: 409 com o link de instalação.
+        let sem = ctx
+            .db
+            .create_github_app(
+                2,
+                "cais-sem",
+                "Cais Sem",
+                TEST_PKCS8_PEM,
+                "whsec",
+                "cid",
+                "csec",
+                "https://github.com/apps/cais-test",
+                None,
+            )
+            .unwrap();
+        let (s, d) =
+            req_json(addr, "GET", &format!("/api/integrations/github/{}/repos", sem.id), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{d}");
+        assert_eq!(d["install_url"], "https://github.com/apps/cais-test/installations/new");
+
+        let com = ctx
+            .db
+            .create_github_app(
+                1,
+                "cais-test",
+                "Cais Test",
+                TEST_PKCS8_PEM,
+                "whsec",
+                "cid",
+                "csec",
+                "https://github.com/apps/cais-test",
+                Some(7),
+            )
+            .unwrap();
+        let base = format!("/api/integrations/github/{}", com.id);
+
+        // Repo inválido: 400 antes de qualquer chamada ao GitHub.
+        let (s, d) =
+            req_json(addr, "GET", &format!("{base}/branches?repo=acme/../x&api_base={api}"), Some(ADMIN_TOKEN), None)
+                .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{d}");
+
+        // root_dir com ".." também é 400.
+        let body = json!({ "repo": "acme/next-app", "ref": "main", "root_dir": "../x" });
+        let (s, d) =
+            req_json(addr, "POST", &format!("{base}/detect?api_base={api}"), Some(ADMIN_TOKEN), Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{d}");
+
+        // GitHub responde 404: 502 com o status, sem token.
+        let (s, d) = req_json(
+            addr,
+            "GET",
+            &format!("{base}/branches?repo=acme/missing&api_base={api}"),
+            Some(ADMIN_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{d}");
+        assert!(d["error"].as_str().unwrap().contains("GitHub respondeu HTTP 404"));
+        assert!(!d.to_string().contains("ghs_mock"));
     }
 }
