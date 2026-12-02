@@ -3,6 +3,10 @@
 [![CI](https://github.com/in100tiva/cais/actions/workflows/ci.yml/badge.svg)](https://github.com/in100tiva/cais/actions/workflows/ci.yml)
 [![Licença: Apache-2.0](https://img.shields.io/badge/licen%C3%A7a-Apache--2.0-blue.svg)](LICENSE)
 
+<p align="center">
+  <img src="docs/preview.png" alt="Painel do cais: visão geral do servidor e o log de um deploy" width="100%">
+</p>
+
 Plataforma de deploy em **um binário só**, escrita em Rust. Você aponta para um repositório
 do GitHub (ou uma imagem Docker) e o cais constrói, publica com HTTPS e troca a versão sem
 derrubar o site — na sua própria VPS.
@@ -11,9 +15,10 @@ A meta é ser o caminho mais simples para sair da Vercel: sem Postgres, sem Redi
 Traefik, sem dezenas de containers de controle. Um arquivo executável, um banco SQLite e o
 Docker que já está no servidor.
 
-> **Estado: alfa.** As etapas 1 a 3 do roteiro estão implementadas e testadas em uma VPS
-> real, mas ainda não há painel web e a API pode mudar. Veja [Estado e roteiro](#estado-e-roteiro)
-> e [Limites conhecidos](#limites-conhecidos) antes de usar em produção.
+> **Estado: alfa.** O núcleo (etapas 1 a 3 do roteiro) foi testado em uma VPS real. O painel
+> web e os recursos que vieram depois têm testes automatizados, mas ainda não rodaram em
+> produção, e a API pode mudar. Veja [Estado e roteiro](#estado-e-roteiro) e
+> [Limites conhecidos](#limites-conhecidos) antes de usar em produção.
 
 ## O que já faz
 
@@ -31,7 +36,26 @@ Docker que já está no servidor.
 - **Variáveis de ambiente** — entregues ao container e, no build, como segredo do BuildKit
   (não ficam no histórico da imagem).
 - **Logs de deploy ao vivo** por Server-Sent Events.
+- **Painel web** embutido no binário, em 6 idiomas, com login em dois fatores (TOTP) e papéis
+  `admin`, `write`, `deploy` e `read`.
+- **Segredos cifrados** — variáveis, segredos de build e tokens Git ficam cifrados no SQLite
+  (AES-256-GCM, chave por app).
+- **Docker Compose, bancos e volumes** — stacks com vários serviços, PostgreSQL, Redis, MySQL,
+  MariaDB e MongoDB gerenciados, e volumes persistentes.
+- **Backups e alertas** — backups agendados para S3 ou R2, tarefas cron por app, monitores de
+  uptime e avisos por Telegram, Discord, Slack, ntfy, e-mail ou webhook.
+- **Catálogo 1-clique** — 10 serviços prontos (n8n, Umami, PocketBase, KeyHybrid…) com os
+  segredos gerados e as variáveis já ligadas.
+- **Integrações** — Cloudflare (DNS, Tunnel, Access e R2) com um token só, GitHub App, prévias
+  de pull request, cofres de segredos externos (KeyHybrid, Infisical, Doppler, Vault/OpenBao),
+  vários servidores com `cais agent` e Tailscale, e servidor MCP.
 - **Leve** — painel e proxy usaram cerca de 10 MB de RAM cada nos testes.
+
+## Telas
+
+| Visão geral | Deploy sem queda | Catálogo 1-clique |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/visao-geral.png" alt="Visão geral: CPU, memória, disco e aplicações no ar" width="260"> | <img src="docs/screenshots/deploy.png" alt="Log ao vivo de um deploy: build, health check e troca de tráfego" width="260"> | <img src="docs/screenshots/catalogo.png" alt="Catálogo com PostgreSQL, Redis, n8n, Evolution API, PocketBase e KeyHybrid" width="260"> |
 
 ## Como funciona
 
@@ -60,7 +84,7 @@ fica exposto à internet — só o caminho do webhook passa pelo proxy.
 
 - Linux com **Docker 28 ou mais novo** (com BuildKit/buildx) e **git**.
 - Portas 80 e 443 livres para o proxy, se for usar HTTPS automático.
-- Para compilar: Rust 1.88 ou mais novo.
+- Para compilar: Rust 1.89 ou mais novo.
 
 ## Instalação
 
@@ -209,12 +233,9 @@ Para relatar uma vulnerabilidade, veja [SECURITY.md](SECURITY.md).
 
 ## Limites conhecidos
 
-- **Sem painel web ainda** — tudo é feito pela API.
-- **Variáveis de ambiente e tokens ficam em texto claro no SQLite**, protegidos apenas pelas
-  permissões do diretório de dados. Criptografia em repouso está no roteiro.
-- Um servidor só; um deploy por vez.
+- Painel, Compose, bancos, backups, integrações e prévias de pull request têm testes
+  automatizados, mas ainda não foram validados em produção.
 - Webhook e repositórios privados: apenas GitHub.
-- Sem prévias de pull request, sem volumes persistentes, sem Docker Compose.
 - Emissão real pelo Let's Encrypt e entrega real de webhook pelo GitHub foram testadas contra
   simuladores ([Pebble](https://github.com/letsencrypt/pebble) e entregas assinadas
   localmente), ainda não contra os serviços de produção.
@@ -224,8 +245,8 @@ Para relatar uma vulnerabilidade, veja [SECURITY.md](SECURITY.md).
 - [x] **1. Núcleo** — API, fila em SQLite, deploy de imagem, recuperação após queda.
 - [x] **2. Proxy** — roteamento por domínio, HTTPS automático, troca sem queda.
 - [x] **3a. Git** — build por repositório, Dockerfile gerado, webhook, repositórios privados.
-- [ ] **3b. Prévias de pull request**, com isolamento dos segredos do app.
-- [ ] **4. Painel web**, variáveis criptografadas, workers, Docker Compose, volumes.
+- [x] **3b. Prévias de pull request**, com isolamento dos segredos do app.
+- [x] **4. Painel web**, variáveis criptografadas, workers, Docker Compose, volumes.
 - [ ] **5. Instalador** e aplicativo desktop (Tauri).
 
 ## Desenvolvimento
