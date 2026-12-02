@@ -30,14 +30,22 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const ACME_ALPN: &[u8] = b"acme-tls/1";
+
+/// Resolvedor assíncrono para desafios ACME DNS-01 (ex.: Cloudflare DNS API).
+pub trait Dns01Solver: Send + Sync {
+    fn present(&self, fqdn: &str, value: &str) -> BoxFuture<'_, Result<(), Error>>;
+    fn cleanup(&self, fqdn: &str, value: &str) -> BoxFuture<'_, Result<(), Error>>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcmeChallengeMode {
     Auto,
     TlsAlpn01,
     Http01,
+    Dns01,
 }
 
 impl AcmeChallengeMode {
@@ -45,9 +53,26 @@ impl AcmeChallengeMode {
         match std::env::var("CAIS_ACME_CHALLENGE").ok().as_deref().map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("tls-alpn-01") => Self::TlsAlpn01,
             Some(s) if s.eq_ignore_ascii_case("http-01") => Self::Http01,
+            Some(s) if s.eq_ignore_ascii_case("dns-01") => Self::Dns01,
             _ => Self::Auto,
         }
     }
+}
+
+fn dns01_propagation() -> Duration {
+    if let Some(secs) = std::env::var("CAIS_DNS01_PROPAGATION_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Duration::from_secs(secs);
+    }
+    Duration::from_secs(if cfg!(test) { 0 } else { 5 })
+}
+
+fn dns01_fqdn(domain: &str) -> String {
+    format!("_acme-challenge.{}", domain.trim_start_matches("*."))
+}
+
+fn wildcard_parent(domain: &str) -> Option<String> {
+    let (_, parent) = domain.split_once('.')?;
+    parent.contains('.').then(|| format!("*.{parent}"))
 }
 
 /// Name of the certificate served on a connection; inserted in the request extensions so the
@@ -64,7 +89,6 @@ struct Entry {
     fails: u32,
 }
 
-#[derive(Debug)]
 pub struct Certs {
     dir: PathBuf,
     directory_url: String,
@@ -73,9 +97,16 @@ pub struct Certs {
     custom_domains: RwLock<HashMap<String, (Arc<CertifiedKey>, u64)>>,
     challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
     http_challenges: RwLock<HashMap<(String, String), String>>,
+    dns01_solver: RwLock<Option<Arc<dyn Dns01Solver>>>,
     https_active: AtomicBool,
     challenge_mode: AcmeChallengeMode,
     changed: Notify,
+}
+
+impl std::fmt::Debug for Certs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Certs").field("dir", &self.dir).field("directory_url", &self.directory_url).finish()
+    }
 }
 
 impl Certs {
@@ -103,10 +134,20 @@ impl Certs {
             custom_domains: Default::default(),
             challenges: Default::default(),
             http_challenges: Default::default(),
+            dns01_solver: RwLock::default(),
             https_active: AtomicBool::new(true),
             challenge_mode: AcmeChallengeMode::from_env(),
             changed: Notify::new(),
         }))
+    }
+
+    pub fn set_dns01_solver(&self, solver: Arc<dyn Dns01Solver>) {
+        *self.dns01_solver.write().unwrap_or_else(|e| e.into_inner()) = Some(solver);
+        self.changed.notify_one();
+    }
+
+    fn has_dns01_solver(&self) -> bool {
+        self.dns01_solver.read().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     pub fn set_https_active(&self, active: bool) {
@@ -119,7 +160,7 @@ impl Certs {
         let mut loaded = HashMap::new();
         for (domain, pem, not_after) in list {
             let domain = domain.trim().to_ascii_lowercase();
-            if domain.is_empty() {
+            if !valid_name_or_wildcard(&domain) {
                 continue;
             }
             match load(pem.as_bytes()) {
@@ -136,8 +177,33 @@ impl Certs {
         *self.custom_domains.write().unwrap_or_else(|e| e.into_inner()) = loaded;
     }
 
+    fn lookup_custom(&self, domain: &str, t: u64) -> Option<Arc<CertifiedKey>> {
+        let map = self.custom_domains.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, exp)) = map.get(domain)
+            && *exp > t
+        {
+            return Some(Arc::clone(key));
+        }
+        let wild = wildcard_parent(domain)?;
+        let (key, exp) = map.get(&wild)?;
+        (*exp > t).then(|| Arc::clone(key))
+    }
+
+    fn lookup_acme(&self, domain: &str, t: u64) -> Option<Arc<CertifiedKey>> {
+        let map = self.domains.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(domain)
+            && entry.not_after > t
+            && let Some(key) = &entry.key
+        {
+            return Some(Arc::clone(key));
+        }
+        let wild = wildcard_parent(domain)?;
+        let entry = map.get(&wild)?;
+        (entry.not_after > t).then(|| entry.key.clone()).flatten()
+    }
+
     fn has_valid_custom_cert(&self, domain: &str, t: u64) -> bool {
-        self.custom_domains.read().unwrap_or_else(|e| e.into_inner()).get(domain).is_some_and(|(_, exp)| *exp > t)
+        self.lookup_custom(domain, t).is_some()
     }
 
     /// Retorna o valor `key_authorization` pendente para um desafio HTTP-01 (`/.well-known/acme-challenge/{token}`).
@@ -153,8 +219,12 @@ impl Certs {
     /// (or are queued for issuance); removed names stop resolving but keep their file, so
     /// re-adding does not spend CA rate limit. Invalid names are ignored.
     pub fn set_domains<S: AsRef<str>>(&self, names: &[S]) {
-        let names: std::collections::HashSet<String> =
-            names.iter().map(|n| n.as_ref().to_ascii_lowercase()).filter(|n| valid_name(n)).collect();
+        let allow_wildcards = self.has_dns01_solver();
+        let names: std::collections::HashSet<String> = names
+            .iter()
+            .map(|n| n.as_ref().to_ascii_lowercase())
+            .filter(|n| valid_name(n) || (allow_wildcards && valid_name_or_wildcard(n)))
+            .collect();
         // Disk reads happen outside the write lock: every TLS handshake takes the read lock.
         let have: Vec<String> = self.domains.read().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
         let loaded: Vec<(String, Entry)> = names
@@ -191,21 +261,15 @@ impl Certs {
     /// True when an HTTPS handshake for `domain` (lowercase) can succeed right now.
     pub fn has_cert(&self, domain: &str) -> bool {
         let t = now();
-        self.has_valid_custom_cert(domain, t)
-            || self
-                .domains
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(domain)
-                .is_some_and(|e| e.key.is_some() && e.not_after > t)
+        self.lookup_custom(domain, t).is_some() || self.lookup_acme(domain, t).is_some()
     }
 
     fn retry_path(&self, domain: &str) -> PathBuf {
-        self.dir.join(format!("{domain}.retry"))
+        self.dir.join(format!("{}.retry", domain.replace('*', "_wildcard_")))
     }
 
     fn cert_path(&self, domain: &str) -> PathBuf {
-        self.dir.join(format!("{domain}.pem"))
+        self.dir.join(format!("{}.pem", domain.replace('*', "_wildcard_")))
     }
 }
 
@@ -217,14 +281,7 @@ impl ResolvesServerCert for Certs {
             return self.challenges.read().unwrap_or_else(|e| e.into_inner()).get(&name).cloned();
         }
         let t = now();
-        if let Some((key, exp)) = self.custom_domains.read().unwrap_or_else(|e| e.into_inner()).get(&name)
-            && *exp > t
-        {
-            return Some(Arc::clone(key));
-        }
-        let map = self.domains.read().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(&name)?;
-        (entry.not_after > t).then(|| entry.key.clone()).flatten()
+        self.lookup_custom(&name, t).or_else(|| self.lookup_acme(&name, t))
     }
 }
 
@@ -512,10 +569,21 @@ fn clear_challenges(certs: &Certs, domain: &str) {
 }
 
 async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
+    if domain.starts_with("*.") {
+        return issue_with(certs, account, domain, ChallengeType::Dns01).await;
+    }
     match certs.challenge_mode {
         AcmeChallengeMode::TlsAlpn01 => issue_with(certs, account, domain, ChallengeType::TlsAlpn01).await,
         AcmeChallengeMode::Http01 => issue_with(certs, account, domain, ChallengeType::Http01).await,
+        AcmeChallengeMode::Dns01 => issue_with(certs, account, domain, ChallengeType::Dns01).await,
         AcmeChallengeMode::Auto => {
+            if certs.has_dns01_solver() {
+                match issue_with(certs, account, domain, ChallengeType::Dns01).await {
+                    Ok(res) => return Ok(res),
+                    Err(err) if ca_unreachable(&err) => return Err(err),
+                    Err(err) => log!("tls: dns-01 falhou para {domain} ({err}); tentando fallback"),
+                }
+            }
             if !certs.https_active.load(Ordering::Relaxed) {
                 return issue_with(certs, account, domain, ChallengeType::Http01).await;
             }
@@ -538,41 +606,79 @@ async fn issue_with(
     domain: &str,
     challenge_type: ChallengeType,
 ) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
+    let solver = if challenge_type == ChallengeType::Dns01 {
+        Some(
+            certs
+                .dns01_solver
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or("DNS-01 requer Dns01Solver configurado")?,
+        )
+    } else {
+        None
+    };
     let ids = [Identifier::Dns(domain.to_string())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await?;
-    let mut authorizations = order.authorizations();
-    while let Some(authz) = authorizations.next().await {
-        let mut authz = authz?;
-        match authz.status {
-            AuthorizationStatus::Pending => {}
-            AuthorizationStatus::Valid => continue,
-            s => return Err(format!("authorization is {s:?}").into()),
-        }
-        let mut challenge = authz
-            .challenge(challenge_type.clone())
-            .ok_or_else(|| format!("CA offered no {challenge_type:?} challenge"))?;
-        match challenge_type {
-            ChallengeType::TlsAlpn01 => {
-                let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
-                certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+    let mut dns_records: Vec<(String, String)> = Vec::new();
+    let challenge_flow: Result<(), Error> = async {
+        {
+            let mut authorizations = order.authorizations();
+            while let Some(authz) = authorizations.next().await {
+                let mut authz = authz?;
+                match authz.status {
+                    AuthorizationStatus::Pending => {}
+                    AuthorizationStatus::Valid => continue,
+                    s => return Err(format!("authorization is {s:?}").into()),
+                }
+                let mut challenge = authz
+                    .challenge(challenge_type.clone())
+                    .ok_or_else(|| format!("CA offered no {challenge_type:?} challenge"))?;
+                match challenge_type {
+                    ChallengeType::TlsAlpn01 => {
+                        let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
+                        certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+                    }
+                    ChallengeType::Http01 => {
+                        let token = challenge.token.clone();
+                        let key_auth = challenge.key_authorization().as_str().to_string();
+                        certs
+                            .http_challenges
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((domain.to_string(), token), key_auth);
+                    }
+                    ChallengeType::Dns01 => {
+                        let solver = solver.as_ref().ok_or("DNS-01 requer Dns01Solver configurado")?;
+                        let fqdn = dns01_fqdn(domain);
+                        let txt = challenge.key_authorization().dns_value();
+                        solver.present(&fqdn, &txt).await?;
+                        dns_records.push((fqdn, txt));
+                        let prop = dns01_propagation();
+                        if !prop.is_zero() {
+                            tokio::time::sleep(prop).await;
+                        }
+                    }
+                    _ => return Err("unsupported ACME challenge type".into()),
+                }
+                challenge.set_ready().await?;
             }
-            ChallengeType::Http01 => {
-                let token = challenge.token.clone();
-                let key_auth = challenge.key_authorization().as_str().to_string();
-                certs
-                    .http_challenges
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((domain.to_string(), token), key_auth);
-            }
-            _ => return Err("unsupported ACME challenge type".into()),
         }
-        challenge.set_ready().await?;
+        let status = order.poll_ready(&RetryPolicy::default()).await?;
+        if status != OrderStatus::Ready {
+            return Err(format!("order is {status:?}").into());
+        }
+        Ok(())
     }
-    let status = order.poll_ready(&RetryPolicy::default()).await?;
-    if status != OrderStatus::Ready {
-        return Err(format!("order is {status:?}").into());
+    .await;
+    if let Some(solver) = &solver {
+        for (fqdn, txt) in &dns_records {
+            if let Err(e) = solver.cleanup(fqdn, txt).await {
+                log!("tls: falha ao limpar TXT DNS-01 {fqdn}: {e}");
+            }
+        }
     }
+    challenge_flow?;
     let key_pem = order.finalize().await?;
     let chain_pem = order.poll_certificate(&RetryPolicy::default()).await?;
     let pem = format!("{key_pem}\n{chain_pem}");
@@ -625,6 +731,11 @@ pub fn valid_name(d: &str) -> bool {
                 && !l.ends_with('-')
                 && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
+}
+
+/// Aceita domínio comum (`valid_name`) ou wildcard de 1º nível (`*.dominio.com`).
+pub fn valid_name_or_wildcard(d: &str) -> bool {
+    valid_name(d) || (d.len() <= 253 && d.strip_prefix("*.").is_some_and(valid_name))
 }
 
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -1133,6 +1244,120 @@ mod tests {
         assert_eq!(certs.http_challenge("APP.Test", "tok123").as_deref(), Some("tok123.thumb"));
         assert_eq!(certs.http_challenge("app.test", "other"), None);
 
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn wildcard_custom_cert_serves_subdomain_and_skips_acme() {
+        let certs = Certs::new(&temp_dir("wild-custom"), "https://pebble.invalid/dir", None).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["*.app.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 11, 1);
+        params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = format!("{}\n{}", key.serialize_pem(), cert.pem());
+
+        certs.set_custom_certs(&[("*.app.test".to_string(), pem, 0)]);
+        certs.set_domains(&["api.app.test"]);
+
+        assert!(certs.has_cert("api.app.test"));
+        assert!(certs.has_valid_custom_cert("api.app.test", now()));
+        // Subdomínio de 2 níveis ou apex não casa com wildcard de 1º nível.
+        assert!(!certs.has_cert("a.b.app.test"));
+        assert!(!certs.has_cert("app.test"));
+
+        let addr = start(certs.clone()).await;
+        let h1 = client(&[cert.der().clone()], &[b"http/1.1"]);
+        assert_eq!(
+            get(connect(&h1, addr, "api.app.test").await.unwrap(), "api.app.test").await,
+            "hello HTTP/1.1 peer=true"
+        );
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    struct MockDnsSolver {
+        events: Mutex<Vec<String>>,
+    }
+
+    async fn run_dns01_step<F, Fut>(
+        solver: &dyn Dns01Solver,
+        domain: &str,
+        txt_value: &str,
+        propagation: Duration,
+        notify_and_poll: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        let fqdn = dns01_fqdn(domain);
+        solver.present(&fqdn, txt_value).await?;
+        let outcome = async {
+            if !propagation.is_zero() {
+                tokio::time::sleep(propagation).await;
+            }
+            notify_and_poll().await
+        }
+        .await;
+        if let Err(e) = solver.cleanup(&fqdn, txt_value).await {
+            log!("tls: falha ao limpar TXT DNS-01 {fqdn}: {e}");
+        }
+        outcome
+    }
+
+    impl Dns01Solver for MockDnsSolver {
+        fn present(&self, fqdn: &str, value: &str) -> BoxFuture<'_, Result<(), Error>> {
+            self.events.lock().unwrap().push(format!("present:{fqdn}:{value}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cleanup(&self, fqdn: &str, value: &str) -> BoxFuture<'_, Result<(), Error>> {
+            self.events.lock().unwrap().push(format!("cleanup:{fqdn}:{value}"));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dns01_solver_presents_and_cleans_up_even_on_error_and_allows_wildcards() {
+        assert!(valid_name_or_wildcard("*.app.test"));
+        assert!(valid_name_or_wildcard("api.app.test"));
+        assert!(!valid_name_or_wildcard("*.test"));
+        assert!(!valid_name_or_wildcard("*.*.app.test"));
+
+        let solver = Arc::new(MockDnsSolver { events: Mutex::new(Vec::new()) });
+        run_dns01_step(solver.as_ref(), "*.app.test", "digest-val", Duration::ZERO, || async {
+            assert_eq!(solver.events.lock().unwrap().as_slice(), ["present:_acme-challenge.app.test:digest-val"]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            solver.events.lock().unwrap().as_slice(),
+            ["present:_acme-challenge.app.test:digest-val", "cleanup:_acme-challenge.app.test:digest-val"]
+        );
+
+        // Mesmo quando a validação ACME falha, cleanup precisa ser executado.
+        solver.events.lock().unwrap().clear();
+        let err = run_dns01_step(solver.as_ref(), "api.app.test", "digest-2", Duration::ZERO, || async {
+            Err("ordem falhou".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("ordem falhou"));
+        assert_eq!(
+            solver.events.lock().unwrap().as_slice(),
+            ["present:_acme-challenge.api.app.test:digest-2", "cleanup:_acme-challenge.api.app.test:digest-2"]
+        );
+
+        // Com solver configurado, set_domains passa a aceitar wildcard *.app.test.
+        let certs = Certs::new(&temp_dir("dns01"), "https://pebble.invalid/dir", None).unwrap();
+        certs.set_dns01_solver(solver);
+        certs.set_domains(&["*.app.test", "app.test", "*.invalid"]);
+        let map = certs.domains.read().unwrap_or_else(|e| e.into_inner());
+        assert!(map.contains_key("*.app.test"));
+        assert!(map.contains_key("app.test"));
+        assert!(!map.contains_key("*.invalid"));
+        drop(map);
         let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
     }
 }

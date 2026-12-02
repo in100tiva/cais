@@ -3,7 +3,14 @@ import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../../api";
 import { pushToast } from "../Toast";
 import { useI18n } from "../../i18n";
-import type { AppView, BuildPack, Registry } from "../../types";
+import type {
+  AppView,
+  BuildPack,
+  CloudflareZone,
+  ClusterNode,
+  GitHubAppItem,
+  Registry,
+} from "../../types";
 
 interface TabGeneralProps {
   app: AppView;
@@ -18,6 +25,9 @@ function watchPathsToText(wp?: string[] | string | null): string {
 export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
   const { t } = useI18n();
   const [registries, setRegistries] = useState<Registry[]>([]);
+  const [ghApps, setGhApps] = useState<GitHubAppItem[]>([]);
+  const [cfZones, setCfZones] = useState<CloudflareZone[]>([]);
+  const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [saving, setSaving] = useState(false);
 
   const [sourceKind, setSourceKind] = useState<string>(app.source_kind);
@@ -54,10 +64,28 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
   const [cpus, setCpus] = useState<string>(app.cpus != null ? String(app.cpus) : "");
   const [pidsLimit, setPidsLimit] = useState<string>(String(app.pids_limit ?? 256));
 
+  const [prPreviews, setPrPreviews] = useState<boolean>(Boolean(app.pr_previews_enabled));
+  const [githubAppId, setGithubAppId] = useState<string>(
+    app.github_app_id != null ? String(app.github_app_id) : "",
+  );
+  const [cfZoneId, setCfZoneId] = useState<string>(app.cf_zone_id || "");
+  const [cfTunnel, setCfTunnel] = useState<boolean>(Boolean(app.cf_tunnel_enabled));
+  const [cfAccess, setCfAccess] = useState<boolean>(Boolean(app.cf_access_enabled));
+  const [cfPurge, setCfPurge] = useState<boolean>(app.cf_purge_on_deploy ?? true);
+  const [nodeId, setNodeId] = useState<string>(app.node_id != null ? String(app.node_id) : "");
+
   useEffect(() => {
-    apiFetch<unknown>("/api/registries")
-      .then((res) => setRegistries(extractArray<Registry>(res, ["registries"])))
-      .catch(() => {});
+    Promise.allSettled([
+      apiFetch<unknown>("/api/registries"),
+      apiFetch<unknown>("/api/integrations/github/apps"),
+      apiFetch<unknown>("/api/integrations/cloudflare/zones"),
+      apiFetch<unknown>("/api/nodes"),
+    ]).then(([rRes, gRes, zRes, nRes]) => {
+      if (rRes.status === "fulfilled") setRegistries(extractArray<Registry>(rRes.value, ["registries"]));
+      if (gRes.status === "fulfilled") setGhApps(extractArray<GitHubAppItem>(gRes.value, ["apps", "github_apps"]));
+      if (zRes.status === "fulfilled") setCfZones(extractArray<CloudflareZone>(zRes.value, ["zones"]));
+      if (nRes.status === "fulfilled") setNodes(extractArray<ClusterNode>(nRes.value, ["nodes"]));
+    });
   }, []);
 
   useEffect(() => {
@@ -86,6 +114,13 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
     setMemoryMb(app.memory_mb != null ? String(app.memory_mb) : "");
     setCpus(app.cpus != null ? String(app.cpus) : "");
     setPidsLimit(String(app.pids_limit ?? 256));
+    setPrPreviews(Boolean(app.pr_previews_enabled));
+    setGithubAppId(app.github_app_id != null ? String(app.github_app_id) : "");
+    setCfZoneId(app.cf_zone_id || "");
+    setCfTunnel(Boolean(app.cf_tunnel_enabled));
+    setCfAccess(Boolean(app.cf_access_enabled));
+    setCfPurge(app.cf_purge_on_deploy ?? true);
+    setNodeId(app.node_id != null ? String(app.node_id) : "");
   }, [app]);
 
   const handleSave = async (e: Event) => {
@@ -116,6 +151,13 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
         memory_mb: memoryMb.trim() ? Number(memoryMb) : null,
         cpus: cpus.trim() ? Number(cpus) : null,
         pids_limit: Number(pidsLimit) || 256,
+        pr_previews_enabled: prPreviews,
+        github_app_id: githubAppId ? Number(githubAppId) : null,
+        cf_zone_id: cfZoneId || null,
+        cf_tunnel_enabled: cfTunnel,
+        cf_access_enabled: cfAccess,
+        cf_purge_on_deploy: cfPurge,
+        node_id: nodeId ? Number(nodeId) : null,
       };
 
       if (sourceKind === "git") {
@@ -445,6 +487,92 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               onInput={(e) => setPidsLimit((e.target as HTMLInputElement).value)}
             />
           </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <h3 class="card-title">{t("appGeneral.integrationsSection")}</h3>
+        <div class="grid-3">
+          <div class="field">
+            <label class="field-label">{t("appGeneral.githubApp")}</label>
+            <select
+              class="select"
+              value={githubAppId}
+              onChange={(e) => setGithubAppId((e.target as HTMLSelectElement).value)}
+            >
+              <option value="">{t("appGeneral.noGithubApp")}</option>
+              {ghApps.map((g) => (
+                <option key={g.id} value={String(g.id)}>
+                  {g.name} ({g.slug})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label">{t("appGeneral.cfZone")}</label>
+            <select
+              class="select"
+              value={cfZoneId}
+              onChange={(e) => setCfZoneId((e.target as HTMLSelectElement).value)}
+            >
+              <option value="">{t("appGeneral.noCfZone")}</option>
+              {cfZones.map((z) => (
+                <option key={z.zone_id} value={z.zone_id}>
+                  {z.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label">{t("appGeneral.executionNode")}</label>
+            <select
+              class="select"
+              value={nodeId}
+              onChange={(e) => setNodeId((e.target as HTMLSelectElement).value)}
+            >
+              <option value="">{t("appGeneral.localNode")}</option>
+              {nodes.map((n) => (
+                <option key={n.id} value={String(n.id)}>
+                  {n.name} ({n.role})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={prPreviews}
+              onChange={(e) => setPrPreviews((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t("appGeneral.prPreviews")}</span>
+          </label>
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={cfTunnel}
+              onChange={(e) => setCfTunnel((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t("appGeneral.cfTunnel")}</span>
+          </label>
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={cfAccess}
+              onChange={(e) => setCfAccess((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t("appGeneral.cfAccess")}</span>
+          </label>
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={cfPurge}
+              onChange={(e) => setCfPurge((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t("appGeneral.cfPurge")}</span>
+          </label>
         </div>
       </div>
 

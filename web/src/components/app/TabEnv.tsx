@@ -4,7 +4,7 @@ import { apiFetch, apiJson, extractArray } from "../../api";
 import { Icon } from "../Icon";
 import { pushToast } from "../Toast";
 import { useI18n } from "../../i18n";
-import type { AppView, SharedEnv } from "../../types";
+import type { AppView, SecretProviderItem, SharedEnv } from "../../types";
 
 type EnvCategory = "runtime" | "build_env" | "build_secrets";
 
@@ -49,18 +49,35 @@ export function TabEnv({
   const [sharedVal, setSharedVal] = useState("");
   const [sharedScope, setSharedScope] = useState("global");
 
+  // External Secret Provider / Zero-Exposure
+  const [providers, setProviders] = useState<SecretProviderItem[]>([]);
+  const [secretMode, setSecretMode] = useState<string>(app.secret_mode || "native");
+  const [secretProviderId, setSecretProviderId] = useState<string>(
+    app.secret_provider_id != null ? String(app.secret_provider_id) : "",
+  );
+  const [secretNamespace, setSecretNamespace] = useState<string>(app.secret_namespace || "");
+  const [offlinePolicy, setOfflinePolicy] = useState<string>(app.secret_offline_policy || "cache");
+  const [syncing, setSyncing] = useState(false);
+
   const loadShared = useCallback(async () => {
-    try {
-      const res = await apiFetch<unknown>("/api/shared-envs");
-      setSharedEnvs(extractArray<SharedEnv>(res, ["shared_envs"]));
-    } catch {
-      // ignore if empty/unimplemented
-    }
+    const [sRes, pRes] = await Promise.allSettled([
+      apiFetch<unknown>("/api/shared-envs"),
+      apiFetch<unknown>("/api/secrets/providers"),
+    ]);
+    if (sRes.status === "fulfilled") setSharedEnvs(extractArray<SharedEnv>(sRes.value, ["shared_envs"]));
+    if (pRes.status === "fulfilled") setProviders(extractArray<SecretProviderItem>(pRes.value, ["providers"]));
   }, []);
 
   useEffect(() => {
     void loadShared();
   }, [loadShared]);
+
+  useEffect(() => {
+    setSecretMode(app.secret_mode || "native");
+    setSecretProviderId(app.secret_provider_id != null ? String(app.secret_provider_id) : "");
+    setSecretNamespace(app.secret_namespace || "");
+    setOfflinePolicy(app.secret_offline_policy || "cache");
+  }, [app.secret_mode, app.secret_provider_id, app.secret_namespace, app.secret_offline_policy]);
 
   const currentKeys =
     cat === "runtime"
@@ -168,8 +185,127 @@ export function TabEnv({
     }
   };
 
+  const handleSaveSecretBinding = async (e: Event) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const updated = await apiJson<AppView>("PATCH", `/api/apps/${app.id}`, {
+        secret_mode: secretMode,
+        secret_provider_id: secretProviderId ? Number(secretProviderId) : null,
+        secret_namespace: secretNamespace.trim() || null,
+        secret_offline_policy: offlinePolicy,
+      });
+      pushToast("success", t("common.saved"));
+      onUpdated(updated);
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncSecrets = async () => {
+    setSyncing(true);
+    try {
+      await apiJson("POST", `/api/apps/${app.id}/secrets/sync`, {});
+      pushToast("success", t("appEnv.syncDone"));
+      const refreshed = await apiFetch<AppView>(`/api/apps/${app.id}`);
+      onUpdated(refreshed);
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   return (
     <div class="stack">
+      <div class="card stack">
+        <div class="row-between">
+          <h3 class="card-title" style={{ margin: 0 }}>
+            {t("appEnv.secretProviderTitle")}
+          </h3>
+          {secretMode !== "native" && (
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={syncing || !secretProviderId}
+              onClick={() => void handleSyncSecrets()}
+            >
+              <Icon name="refresh" size={13} />
+              <span>{t("appEnv.syncNowBtn")}</span>
+            </button>
+          )}
+        </div>
+
+        <form class="stack" onSubmit={handleSaveSecretBinding}>
+          <div class="grid-4">
+            <div class="field">
+              <label class="field-label">{t("appEnv.secretModeLabel")}</label>
+              <select
+                class="select"
+                value={secretMode}
+                onChange={(e) => setSecretMode((e.target as HTMLSelectElement).value)}
+              >
+                <option value="native">{t("appEnv.modeNative")}</option>
+                <option value="pull">{t("appEnv.modePull")}</option>
+                <option value="zero_exposure">{t("appEnv.modeZeroExposure")}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label">{t("appEnv.providerSelectLabel")}</label>
+              <select
+                class="select"
+                disabled={secretMode === "native"}
+                value={secretProviderId}
+                onChange={(e) => setSecretProviderId((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">{t("appEnv.noProvider")}</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={String(p.id)}>
+                    {p.name} ({p.kind})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label">{t("appEnv.namespaceLabel")}</label>
+              <input
+                class="input mono"
+                disabled={secretMode === "native"}
+                placeholder={t("appEnv.namespacePlaceholder")}
+                value={secretNamespace}
+                onInput={(e) => setSecretNamespace((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            <div class="field">
+              <label class="field-label">{t("appEnv.offlinePolicyLabel")}</label>
+              <select
+                class="select"
+                disabled={secretMode === "native"}
+                value={offlinePolicy}
+                onChange={(e) => setOfflinePolicy((e.target as HTMLSelectElement).value)}
+              >
+                <option value="cache">{t("appEnv.policyCache")}</option>
+                <option value="fail_closed">{t("appEnv.policyFail")}</option>
+              </select>
+            </div>
+          </div>
+
+          {secretMode === "zero_exposure" && (
+            <div class="notice notice-ok" style={{ fontSize: "12.5px" }}>
+              {t("appEnv.zeroExposureHint")}
+            </div>
+          )}
+
+          <div class="row" style={{ justifyContent: "flex-end" }}>
+            <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
+              {t("appEnv.saveBindingBtn")}
+            </button>
+          </div>
+        </form>
+      </div>
+
       <div class="notice notice-warn row">
         <Icon name="lock" size={16} />
         <span>{t("appEnv.securityNotice")}</span>

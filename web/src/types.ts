@@ -76,6 +76,17 @@ export interface AppView {
   images_to_keep?: number | null;
   compose_yaml?: string | null;
   registry_id?: number | null;
+  secret_provider_id?: number | null;
+  secret_namespace?: string | null;
+  secret_mode?: "native" | "pull" | "zero_exposure" | string;
+  secret_offline_policy?: "cache" | "fail_closed" | string;
+  cf_zone_id?: string | null;
+  cf_tunnel_enabled?: boolean;
+  cf_access_enabled?: boolean;
+  cf_purge_on_deploy?: boolean;
+  github_app_id?: number | null;
+  pr_previews_enabled?: boolean;
+  node_id?: number | null;
   env_keys: string[];
   build_env_keys: string[];
   build_secret_keys: string[];
@@ -251,11 +262,61 @@ export interface UptimeCheck {
 
 export interface IntegrationItem {
   id?: string | number;
-  provider: string;
-  name: string;
-  status: "connected" | "configured" | "available" | "planned" | string;
+  kind?: string;
+  provider?: string;
+  name?: string;
+  status?: "connected" | "configured" | "available" | "planned" | string;
+  enabled?: boolean;
   description?: string;
+  state?: Record<string, unknown>;
+  state_json?: string;
   details?: Record<string, string | number | boolean | null>;
+}
+
+export interface CloudflareZone {
+  zone_id: string;
+  account_id: string;
+  name: string;
+  plan?: string;
+  record_count: number;
+  synced_at?: string;
+}
+
+export type SecretProviderKind =
+  | "keyhybrid"
+  | "infisical"
+  | "doppler"
+  | "hashicorp_vault"
+  | "onepassword";
+
+export interface SecretProviderItem {
+  id: number;
+  name: string;
+  kind: SecretProviderKind | string;
+  enabled: boolean;
+  created_at?: string;
+}
+
+export interface GitHubAppItem {
+  id: number;
+  app_id: number;
+  slug: string;
+  name: string;
+  html_url: string;
+  installation_id?: number | null;
+  created_at?: string;
+}
+
+export interface ClusterNode {
+  id: number;
+  name: string;
+  address: string;
+  agent_url: string;
+  tailscale_ip?: string | null;
+  role: "deployment" | "build" | "both" | string;
+  status: string;
+  last_seen_at?: string | null;
+  created_at?: string;
 }
 
 export interface SettingsData {
@@ -263,6 +324,8 @@ export interface SettingsData {
   hook_url: string | null;
   language?: LocaleCode | string | null;
   trusted_proxies?: string | null;
+  cf_access_team_domain?: string | null;
+  cf_access_aud?: string | null;
 }
 
 export interface Registry {

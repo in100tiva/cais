@@ -6,7 +6,7 @@ import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { useI18n } from "../i18n";
-import type { AppView, BuildPack, Environment, Project } from "../types";
+import type { AppView, BuildPack, ClusterNode, Environment, Project } from "../types";
 
 export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void }): JSX.Element {
   const { t } = useI18n();
@@ -35,6 +35,9 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
   const [port, setPort] = useState("");
   const [domain, setDomain] = useState("");
   const [envId, setEnvId] = useState("");
+  const [nodeId, setNodeId] = useState("");
+  const [prPreviews, setPrPreviews] = useState(false);
+  const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   // Create Project / Env form
@@ -61,12 +64,16 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [aRes, pRes] = await Promise.allSettled([
+    const [aRes, pRes, nRes] = await Promise.allSettled([
       apiFetch<unknown>("/api/apps"),
       apiFetch<unknown>("/api/projects"),
+      apiFetch<unknown>("/api/nodes"),
     ]);
     if (aRes.status === "fulfilled") {
       setApps(extractArray<AppView>(aRes.value, ["apps"]));
+    }
+    if (nRes.status === "fulfilled") {
+      setNodes(extractArray<ClusterNode>(nRes.value, ["nodes"]));
     }
     if (pRes.status === "fulfilled") {
       const projList = extractArray<Project>(pRes.value, ["projects"]);
@@ -133,6 +140,8 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
       if (port.trim()) payload.port = Number(port);
       if (domain.trim()) payload.domain = domain.trim();
       if (envId) payload.environment_id = Number(envId);
+      if (nodeId) payload.node_id = Number(nodeId);
+      if (sourceType === "git" && prPreviews) payload.pr_previews_enabled = true;
 
       const created = await apiJson<AppView>("POST", "/api/apps", payload);
       pushToast("success", t("common.created"));
@@ -532,6 +541,35 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
               />
             </div>
           </div>
+
+          {nodes.length > 0 && (
+            <div class="field">
+              <label class="field-label">{t("appGeneral.executionNode")}</label>
+              <select
+                class="select"
+                value={nodeId}
+                onChange={(e) => setNodeId((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">{t("appGeneral.localNode")}</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={String(n.id)}>
+                    {n.name} ({n.role})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {sourceType === "git" && (
+            <label class="checkbox-row">
+              <input
+                type="checkbox"
+                checked={prPreviews}
+                onChange={(e) => setPrPreviews((e.target as HTMLInputElement).checked)}
+              />
+              <span>{t("appGeneral.prPreviews")}</span>
+            </label>
+          )}
 
           <div class="row" style={{ justifyContent: "flex-end", marginTop: "8px" }}>
             <button type="button" class="btn" onClick={() => setCreateAppOpen(false)}>

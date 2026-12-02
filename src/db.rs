@@ -389,6 +389,113 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
      );
      CREATE INDEX audit_logs_created ON audit_logs(id DESC);",
+    // 6: Suíte Cloudflare Gratuita, Cofres de Secrets (KeyHybrid 1ª classe), GitHub Apps,
+    // Previews de PR e Multi-Server (cais agent + Tailscale).
+    "CREATE TABLE integrations (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('cloudflare','github_app','tailscale','keyhybrid')),
+        name TEXT NOT NULL,
+        config_enc TEXT NOT NULL DEFAULT '{}',
+        state_json TEXT NOT NULL DEFAULT '{}',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE cloudflare_zones_cache (
+        zone_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        plan TEXT NOT NULL DEFAULT 'free',
+        record_count INTEGER NOT NULL DEFAULT 0,
+        synced_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE cloudflare_dns_records (
+        id INTEGER PRIMARY KEY,
+        zone_id TEXT NOT NULL,
+        cf_record_id TEXT NOT NULL,
+        app_id INTEGER REFERENCES apps(id) ON DELETE CASCADE,
+        preview_id INTEGER,
+        rtype TEXT NOT NULL,
+        name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        proxied INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     CREATE INDEX cloudflare_dns_app ON cloudflare_dns_records(app_id, preview_id);
+
+     CREATE TABLE secret_providers (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        config_enc TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE secret_offline_cache (
+        provider_id INTEGER NOT NULL REFERENCES secret_providers(id) ON DELETE CASCADE,
+        scope_key TEXT NOT NULL,
+        bundle_enc TEXT NOT NULL,
+        revision TEXT,
+        fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (provider_id, scope_key)
+     );
+
+     CREATE TABLE github_apps (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        pem_enc TEXT NOT NULL,
+        webhook_secret_enc TEXT NOT NULL,
+        client_id TEXT NOT NULL DEFAULT '',
+        client_secret_enc TEXT NOT NULL DEFAULT '',
+        html_url TEXT NOT NULL,
+        installation_id INTEGER,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE pr_previews (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        pr_number INTEGER NOT NULL,
+        branch TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        from_fork INTEGER NOT NULL DEFAULT 0,
+        subdomain TEXT,
+        cf_record_id TEXT,
+        preview_app_id INTEGER REFERENCES apps(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(app_id, pr_number)
+     );
+
+     CREATE TABLE nodes (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        address TEXT NOT NULL,
+        agent_url TEXT NOT NULL,
+        token_enc TEXT NOT NULL,
+        tailscale_ip TEXT,
+        role TEXT NOT NULL DEFAULT 'deployment' CHECK (role IN ('deployment','build','both')),
+        status TEXT NOT NULL DEFAULT 'unknown',
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     ALTER TABLE apps ADD COLUMN secret_provider_id INTEGER REFERENCES secret_providers(id) ON DELETE SET NULL;
+     ALTER TABLE apps ADD COLUMN secret_namespace TEXT;
+     ALTER TABLE apps ADD COLUMN secret_mode TEXT NOT NULL DEFAULT 'native' CHECK (secret_mode IN ('native','pull','zero_exposure'));
+     ALTER TABLE apps ADD COLUMN secret_offline_policy TEXT NOT NULL DEFAULT 'cache';
+     ALTER TABLE apps ADD COLUMN cf_zone_id TEXT;
+     ALTER TABLE apps ADD COLUMN cf_tunnel_enabled INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE apps ADD COLUMN cf_access_enabled INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE apps ADD COLUMN cf_purge_on_deploy INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE apps ADD COLUMN github_app_id INTEGER REFERENCES github_apps(id) ON DELETE SET NULL;
+     ALTER TABLE apps ADD COLUMN pr_previews_enabled INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE apps ADD COLUMN node_id INTEGER REFERENCES nodes(id) ON DELETE SET NULL;",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -438,6 +545,17 @@ pub struct App {
     pub images_to_keep: u32,
     pub compose_yaml: Option<String>,
     pub registry_id: Option<i64>,
+    pub secret_provider_id: Option<i64>,
+    pub secret_namespace: Option<String>,
+    pub secret_mode: String,
+    pub secret_offline_policy: String,
+    pub cf_zone_id: Option<String>,
+    pub cf_tunnel_enabled: bool,
+    pub cf_access_enabled: bool,
+    pub cf_purge_on_deploy: bool,
+    pub github_app_id: Option<i64>,
+    pub pr_previews_enabled: bool,
+    pub node_id: Option<i64>,
 }
 
 /// Rota rica exposta pelo DB para o proxy (`proxy.rs`).
@@ -704,6 +822,108 @@ pub struct AuditLog {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct Integration {
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    #[serde(skip)]
+    pub config_json: String,
+    pub state_json: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudflareZoneCache {
+    pub zone_id: String,
+    pub account_id: String,
+    pub name: String,
+    pub plan: String,
+    pub record_count: u32,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudflareDnsRecord {
+    pub id: i64,
+    pub zone_id: String,
+    pub cf_record_id: String,
+    pub app_id: Option<i64>,
+    pub preview_id: Option<i64>,
+    pub rtype: String,
+    pub name: String,
+    pub content: String,
+    pub proxied: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretProviderRow {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    #[serde(skip)]
+    pub config_json: String,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecretOfflineCache {
+    pub bundle_json: String,
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GithubAppRow {
+    pub id: i64,
+    pub app_id: i64,
+    pub slug: String,
+    pub name: String,
+    #[serde(skip)]
+    pub pem: String,
+    #[serde(skip)]
+    pub webhook_secret: String,
+    pub client_id: String,
+    #[serde(skip)]
+    pub client_secret: String,
+    pub html_url: String,
+    pub installation_id: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrPreview {
+    pub id: i64,
+    pub app_id: i64,
+    pub pr_number: i64,
+    pub branch: String,
+    pub sha: String,
+    pub from_fork: bool,
+    pub subdomain: Option<String>,
+    pub cf_record_id: Option<String>,
+    pub preview_app_id: Option<i64>,
+    pub status: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeRow {
+    pub id: i64,
+    pub name: String,
+    pub address: String,
+    pub agent_url: String,
+    #[serde(skip)]
+    pub token: String,
+    pub tailscale_ip: Option<String>,
+    pub role: String,
+    pub status: String,
+    pub last_seen_at: Option<String>,
+    pub created_at: String,
+}
+
 /// Campo tri-estado para updates parciais não-destrutivos (`POST` existente e `PATCH`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PatchField<T> {
@@ -741,7 +961,6 @@ impl<T> PatchField<T> {
         }
     }
 
-    #[cfg(test)]
     pub fn from_nullable(opt: Option<T>) -> Self {
         match opt {
             Some(v) => Self::Value(v),
@@ -832,6 +1051,17 @@ pub struct AppPatch<'a> {
     pub images_to_keep: PatchField<u32>,
     pub compose_yaml: PatchField<&'a str>,
     pub registry_id: PatchField<i64>,
+    pub secret_provider_id: PatchField<i64>,
+    pub secret_namespace: PatchField<&'a str>,
+    pub secret_mode: PatchField<&'a str>,
+    pub secret_offline_policy: PatchField<&'a str>,
+    pub cf_zone_id: PatchField<&'a str>,
+    pub cf_tunnel_enabled: PatchField<bool>,
+    pub cf_access_enabled: PatchField<bool>,
+    pub cf_purge_on_deploy: PatchField<bool>,
+    pub github_app_id: PatchField<i64>,
+    pub pr_previews_enabled: PatchField<bool>,
+    pub node_id: PatchField<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -947,7 +1177,7 @@ pub fn test_spec(name: &str) -> AppSpec<'_> {
 const DESTROY_PENDING: &str =
     "SELECT 1 FROM deployments d WHERE d.kind = 'destroy' AND d.status IN ('queued','running')";
 
-const APP_SELECT_COLS: &str = "a.id, a.name, a.source_kind, a.source, a.git_ref, a.port, a.host_port, a.env, a.container, a.domain, a.upstream, a.git_token, a.auto_deploy, a.build_env, a.build_secrets, a.health_path, a.health_timeout_secs, a.health_status_max, a.drain_secs, a.memory_mb, a.cpus, a.pids_limit, a.live_fence, a.environment_id, a.build_pack, a.base_directory, a.publish_directory, a.watch_paths, a.pre_deploy_cmd, a.post_deploy_cmd, a.disable_build_cache, a.images_to_keep, a.compose_yaml, a.registry_id, vd.encrypted_dek";
+const APP_SELECT_COLS: &str = "a.id, a.name, a.source_kind, a.source, a.git_ref, a.port, a.host_port, a.env, a.container, a.domain, a.upstream, a.git_token, a.auto_deploy, a.build_env, a.build_secrets, a.health_path, a.health_timeout_secs, a.health_status_max, a.drain_secs, a.memory_mb, a.cpus, a.pids_limit, a.live_fence, a.environment_id, a.build_pack, a.base_directory, a.publish_directory, a.watch_paths, a.pre_deploy_cmd, a.post_deploy_cmd, a.disable_build_cache, a.images_to_keep, a.compose_yaml, a.registry_id, a.secret_provider_id, a.secret_namespace, a.secret_mode, a.secret_offline_policy, a.cf_zone_id, a.cf_tunnel_enabled, a.cf_access_enabled, a.cf_purge_on_deploy, a.github_app_id, a.pr_previews_enabled, a.node_id, vd.encrypted_dek";
 const DEP_COLS: &str =
     "id, app_id, status, error, created_at, started_at, finished_at, kind, commit_sha, stage, fence_token, image_tag";
 
@@ -1015,7 +1245,7 @@ fn row_app(vault: &NativeVault, r: &rusqlite::Row) -> R<App> {
     let raw_git_token: Option<String> = r.get(11)?;
     let raw_build_env: String = r.get(13)?;
     let raw_build_secrets: String = r.get(14)?;
-    let wrapped_dek: Option<String> = r.get(34)?;
+    let wrapped_dek: Option<String> = r.get(45)?;
 
     let needs_dek = NativeVault::is_encrypted(&raw_env)
         || NativeVault::is_encrypted(&raw_build_secrets)
@@ -1079,6 +1309,17 @@ fn row_app(vault: &NativeVault, r: &rusqlite::Row) -> R<App> {
         images_to_keep,
         compose_yaml: r.get(32)?,
         registry_id: r.get(33)?,
+        secret_provider_id: r.get(34)?,
+        secret_namespace: r.get(35)?,
+        secret_mode: r.get(36)?,
+        secret_offline_policy: r.get(37)?,
+        cf_zone_id: r.get(38)?,
+        cf_tunnel_enabled: r.get::<_, i64>(39)? != 0,
+        cf_access_enabled: r.get::<_, i64>(40)? != 0,
+        cf_purge_on_deploy: r.get::<_, i64>(41)? != 0,
+        github_app_id: r.get(42)?,
+        pr_previews_enabled: r.get::<_, i64>(43)? != 0,
+        node_id: r.get(44)?,
     })
 }
 
@@ -1372,6 +1613,31 @@ impl Db {
         let compose_yaml =
             resolve_clearable_str(p.compose_yaml, existing.as_ref().and_then(|a| a.compose_yaml.clone()));
         let registry_id = resolve_opt(p.registry_id, existing.as_ref().and_then(|a| a.registry_id));
+        let secret_provider_id =
+            resolve_opt(p.secret_provider_id, existing.as_ref().and_then(|a| a.secret_provider_id));
+        let secret_namespace =
+            resolve_clearable_str(p.secret_namespace, existing.as_ref().and_then(|a| a.secret_namespace.clone()));
+        let secret_mode = resolve_default(
+            p.secret_mode.map(str::to_string),
+            existing.as_ref().map(|a| a.secret_mode.clone()),
+            "native".to_string(),
+        );
+        let secret_offline_policy = resolve_default(
+            p.secret_offline_policy.map(str::to_string),
+            existing.as_ref().map(|a| a.secret_offline_policy.clone()),
+            "cache".to_string(),
+        );
+        let cf_zone_id = resolve_clearable_str(p.cf_zone_id, existing.as_ref().and_then(|a| a.cf_zone_id.clone()));
+        let cf_tunnel_enabled =
+            resolve_default(p.cf_tunnel_enabled, existing.as_ref().map(|a| a.cf_tunnel_enabled), false);
+        let cf_access_enabled =
+            resolve_default(p.cf_access_enabled, existing.as_ref().map(|a| a.cf_access_enabled), false);
+        let cf_purge_on_deploy =
+            resolve_default(p.cf_purge_on_deploy, existing.as_ref().map(|a| a.cf_purge_on_deploy), true);
+        let github_app_id = resolve_opt(p.github_app_id, existing.as_ref().and_then(|a| a.github_app_id));
+        let pr_previews_enabled =
+            resolve_default(p.pr_previews_enabled, existing.as_ref().map(|a| a.pr_previews_enabled), false);
+        let node_id = resolve_opt(p.node_id, existing.as_ref().and_then(|a| a.node_id));
 
         let mut candidate = App {
             id: existing.as_ref().map(|a| a.id).unwrap_or(0),
@@ -1408,9 +1674,31 @@ impl Db {
             images_to_keep,
             compose_yaml,
             registry_id,
+            secret_provider_id,
+            secret_namespace,
+            secret_mode,
+            secret_offline_policy,
+            cf_zone_id,
+            cf_tunnel_enabled,
+            cf_access_enabled,
+            cf_purge_on_deploy,
+            github_app_id,
+            pr_previews_enabled,
+            node_id,
         };
 
         validate(&candidate).map_err(rusqlite::Error::InvalidParameterName)?;
+
+        if !matches!(candidate.secret_mode.as_str(), "native" | "pull" | "zero_exposure") {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "secret_mode inválido (use native, pull ou zero_exposure)".into(),
+            ));
+        }
+        if !matches!(candidate.secret_offline_policy.as_str(), "cache" | "fail_closed" | "fail") {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "secret_offline_policy inválido (use cache ou fail_closed)".into(),
+            ));
+        }
 
         if let Some(env_id) = candidate.environment_id {
             let exists: bool =
@@ -1424,6 +1712,26 @@ impl Db {
                 tx.query_row("SELECT EXISTS(SELECT 1 FROM registries WHERE id = ?1)", [reg_id], |r| r.get(0))?;
             if !exists {
                 return Err(rusqlite::Error::InvalidParameterName("registry não encontrado".into()));
+            }
+        }
+        if let Some(sp_id) = candidate.secret_provider_id {
+            let exists: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM secret_providers WHERE id = ?1)", [sp_id], |r| r.get(0))?;
+            if !exists {
+                return Err(rusqlite::Error::InvalidParameterName("provedor de secrets não encontrado".into()));
+            }
+        }
+        if let Some(gh_id) = candidate.github_app_id {
+            let exists: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM github_apps WHERE id = ?1)", [gh_id], |r| r.get(0))?;
+            if !exists {
+                return Err(rusqlite::Error::InvalidParameterName("GitHub App não encontrado".into()));
+            }
+        }
+        if let Some(nid) = candidate.node_id {
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)", [nid], |r| r.get(0))?;
+            if !exists {
+                return Err(rusqlite::Error::InvalidParameterName("nó de servidor não encontrado".into()));
             }
         }
 
@@ -1475,11 +1783,14 @@ impl Db {
                 build_env, build_secrets, health_path, health_timeout_secs, health_status_max, drain_secs,
                 memory_mb, cpus, pids_limit, environment_id, build_pack, base_directory, publish_directory,
                 watch_paths, pre_deploy_cmd, post_deploy_cmd, disable_build_cache, images_to_keep,
-                compose_yaml, registry_id
+                compose_yaml, registry_id, secret_provider_id, secret_namespace, secret_mode,
+                secret_offline_policy, cf_zone_id, cf_tunnel_enabled, cf_access_enabled,
+                cf_purge_on_deploy, github_app_id, pr_previews_enabled, node_id
              )
              VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41
              )
              ON CONFLICT(name) DO UPDATE SET
                 source_kind = excluded.source_kind,
@@ -1510,7 +1821,18 @@ impl Db {
                 disable_build_cache = excluded.disable_build_cache,
                 images_to_keep = excluded.images_to_keep,
                 compose_yaml = excluded.compose_yaml,
-                registry_id = excluded.registry_id
+                registry_id = excluded.registry_id,
+                secret_provider_id = excluded.secret_provider_id,
+                secret_namespace = excluded.secret_namespace,
+                secret_mode = excluded.secret_mode,
+                secret_offline_policy = excluded.secret_offline_policy,
+                cf_zone_id = excluded.cf_zone_id,
+                cf_tunnel_enabled = excluded.cf_tunnel_enabled,
+                cf_access_enabled = excluded.cf_access_enabled,
+                cf_purge_on_deploy = excluded.cf_purge_on_deploy,
+                github_app_id = excluded.github_app_id,
+                pr_previews_enabled = excluded.pr_previews_enabled,
+                node_id = excluded.node_id
              RETURNING id, container, upstream, live_fence",
             params![
                 candidate.name,
@@ -1543,6 +1865,17 @@ impl Db {
                 candidate.images_to_keep as i64,
                 candidate.compose_yaml,
                 candidate.registry_id,
+                candidate.secret_provider_id,
+                candidate.secret_namespace,
+                candidate.secret_mode,
+                candidate.secret_offline_policy,
+                candidate.cf_zone_id,
+                i64::from(candidate.cf_tunnel_enabled),
+                i64::from(candidate.cf_access_enabled),
+                i64::from(candidate.cf_purge_on_deploy),
+                candidate.github_app_id,
+                i64::from(candidate.pr_previews_enabled),
+                candidate.node_id,
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
@@ -3565,6 +3898,715 @@ impl Db {
         })?
         .collect()
     }
+
+    // ---- Integrações (Cloudflare, GitHub App, Tailscale, KeyHybrid) ----
+
+    pub fn integrations(&self) -> R<Vec<Integration>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT i.id, i.kind, i.name, i.config_enc, i.state_json, i.enabled, i.created_at, i.updated_at, vd.encrypted_dek
+             FROM integrations i
+             LEFT JOIN vault_deks vd ON vd.scope = 'integration:' || i.id
+             ORDER BY i.id ASC",
+        )?;
+        st.query_map([], |r| row_integration(&self.vault, r))?.collect()
+    }
+
+    pub fn integration_by_kind(&self, kind: &str) -> R<Option<Integration>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT i.id, i.kind, i.name, i.config_enc, i.state_json, i.enabled, i.created_at, i.updated_at, vd.encrypted_dek
+             FROM integrations i
+             LEFT JOIN vault_deks vd ON vd.scope = 'integration:' || i.id
+             WHERE i.kind = ?1
+             ORDER BY i.id DESC LIMIT 1",
+            [kind],
+            |r| row_integration(&self.vault, r),
+        )
+        .optional()
+    }
+
+    pub fn upsert_integration(
+        &self,
+        kind: &str,
+        name: &str,
+        config_json: &str,
+        state_json: &str,
+        enabled: bool,
+    ) -> R<Integration> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM integrations WHERE kind = ?1 AND (kind != 'github_app' OR name = ?2) ORDER BY id DESC LIMIT 1",
+                params![kind, name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE integrations SET name = ?2, state_json = ?3, enabled = ?4, updated_at = datetime('now') WHERE id = ?1",
+                params![id, name, state_json, i64::from(enabled)],
+            )?;
+            id
+        } else {
+            tx.query_row(
+                "INSERT INTO integrations (kind, name, config_enc, state_json, enabled)
+                 VALUES (?1, ?2, '', ?3, ?4)
+                 RETURNING id",
+                params![kind, name, state_json, i64::from(enabled)],
+                |r| r.get(0),
+            )?
+        };
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("integration:{id}"),
+            &format!("cais:v1:integration:{id}:config"),
+            config_json,
+        )?;
+        tx.execute(
+            "UPDATE integrations SET config_enc = ?2, updated_at = datetime('now') WHERE id = ?1",
+            params![id, enc],
+        )?;
+        let out = tx.query_row(
+            "SELECT i.id, i.kind, i.name, i.config_enc, i.state_json, i.enabled, i.created_at, i.updated_at, vd.encrypted_dek
+             FROM integrations i
+             LEFT JOIN vault_deks vd ON vd.scope = 'integration:' || i.id
+             WHERE i.id = ?1",
+            [id],
+            |r| row_integration(&self.vault, r),
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn delete_integrations_by_kind(&self, kind: &str) -> R<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<i64> = {
+            let mut st = tx.prepare("SELECT id FROM integrations WHERE kind = ?1")?;
+            st.query_map([kind], |r| r.get(0))?.collect::<R<Vec<_>>>()?
+        };
+        for id in &ids {
+            tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("integration:{id}")])?;
+        }
+        let changed = tx.execute("DELETE FROM integrations WHERE kind = ?1", [kind])?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    // ---- Cloudflare Zonas & Registros DNS ----
+
+    pub fn replace_cloudflare_zones(&self, zones: &[CloudflareZoneCache]) -> R<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM cloudflare_zones_cache", [])?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO cloudflare_zones_cache (zone_id, account_id, name, plan, record_count, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))",
+            )?;
+            for z in zones {
+                st.execute(params![z.zone_id, z.account_id, z.name, z.plan, i64::from(z.record_count)])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn cloudflare_zones(&self) -> R<Vec<CloudflareZoneCache>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT zone_id, account_id, name, plan, record_count, synced_at FROM cloudflare_zones_cache ORDER BY name ASC",
+        )?;
+        st.query_map([], |r| {
+            Ok(CloudflareZoneCache {
+                zone_id: r.get(0)?,
+                account_id: r.get(1)?,
+                name: r.get(2)?,
+                plan: r.get(3)?,
+                record_count: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                synced_at: r.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_cloudflare_dns_record(
+        &self,
+        zone_id: &str,
+        cf_record_id: &str,
+        app_id: Option<i64>,
+        preview_id: Option<i64>,
+        rtype: &str,
+        name: &str,
+        content: &str,
+        proxied: bool,
+    ) -> R<CloudflareDnsRecord> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM cloudflare_dns_records WHERE zone_id = ?1 AND name = ?2 AND rtype = ?3 ORDER BY id DESC LIMIT 1",
+                params![zone_id, name, rtype],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE cloudflare_dns_records
+                 SET cf_record_id = ?2, app_id = ?3, preview_id = ?4, content = ?5, proxied = ?6
+                 WHERE id = ?1",
+                params![id, cf_record_id, app_id, preview_id, content, i64::from(proxied)],
+            )?;
+            id
+        } else {
+            tx.query_row(
+                "INSERT INTO cloudflare_dns_records (zone_id, cf_record_id, app_id, preview_id, rtype, name, content, proxied)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 RETURNING id",
+                params![zone_id, cf_record_id, app_id, preview_id, rtype, name, content, i64::from(proxied)],
+                |r| r.get(0),
+            )?
+        };
+        let out = tx.query_row(
+            "SELECT id, zone_id, cf_record_id, app_id, preview_id, rtype, name, content, proxied, created_at
+             FROM cloudflare_dns_records WHERE id = ?1",
+            [id],
+            row_cf_dns,
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn cloudflare_dns_records(&self, app_id: Option<i64>, preview_id: Option<i64>) -> R<Vec<CloudflareDnsRecord>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, zone_id, cf_record_id, app_id, preview_id, rtype, name, content, proxied, created_at
+             FROM cloudflare_dns_records
+             WHERE (?1 IS NULL OR app_id = ?1) AND (?2 IS NULL OR preview_id = ?2)
+             ORDER BY id DESC",
+        )?;
+        st.query_map(params![app_id, preview_id], row_cf_dns)?.collect()
+    }
+
+    pub fn delete_cloudflare_dns_record_by_cf_id(&self, cf_record_id: &str) -> R<bool> {
+        let changed =
+            self.conn().execute("DELETE FROM cloudflare_dns_records WHERE cf_record_id = ?1", [cf_record_id])?;
+        Ok(changed > 0)
+    }
+
+    // ---- Provedores de Secrets & Cache Offline ----
+
+    pub fn create_secret_provider(
+        &self,
+        name: &str,
+        kind: &str,
+        config_json: &str,
+        enabled: bool,
+    ) -> R<SecretProviderRow> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO secret_providers (name, kind, config_enc, enabled) VALUES (?1, ?2, '', ?3)
+             RETURNING id, created_at",
+            params![name, kind, i64::from(enabled)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("secret_provider:{id}"),
+            &format!("cais:v1:secret_provider:{id}:config"),
+            config_json,
+        )?;
+        tx.execute("UPDATE secret_providers SET config_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(SecretProviderRow {
+            id,
+            name: name.to_string(),
+            kind: kind.to_string(),
+            config_json: config_json.to_string(),
+            enabled,
+            created_at,
+        })
+    }
+
+    pub fn secret_providers(&self) -> R<Vec<SecretProviderRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT sp.id, sp.name, sp.kind, sp.config_enc, sp.enabled, sp.created_at, vd.encrypted_dek
+             FROM secret_providers sp
+             LEFT JOIN vault_deks vd ON vd.scope = 'secret_provider:' || sp.id
+             ORDER BY sp.id ASC",
+        )?;
+        st.query_map([], |r| row_secret_provider(&self.vault, r))?.collect()
+    }
+
+    pub fn secret_provider(&self, id: i64) -> R<Option<SecretProviderRow>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT sp.id, sp.name, sp.kind, sp.config_enc, sp.enabled, sp.created_at, vd.encrypted_dek
+             FROM secret_providers sp
+             LEFT JOIN vault_deks vd ON vd.scope = 'secret_provider:' || sp.id
+             WHERE sp.id = ?1",
+            [id],
+            |r| row_secret_provider(&self.vault, r),
+        )
+        .optional()
+    }
+
+    pub fn delete_secret_provider(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("secret_provider:{id}")])?;
+        let changed = tx.execute("DELETE FROM secret_providers WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn upsert_secret_offline_cache(
+        &self,
+        provider_id: i64,
+        scope_key: &str,
+        bundle_json: &str,
+        revision: Option<&str>,
+    ) -> R<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("secret_provider:{provider_id}"),
+            &format!("cais:v1:secret_cache:{provider_id}:{scope_key}"),
+            bundle_json,
+        )?;
+        tx.execute(
+            "INSERT INTO secret_offline_cache (provider_id, scope_key, bundle_enc, revision, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             ON CONFLICT(provider_id, scope_key) DO UPDATE SET
+                bundle_enc = excluded.bundle_enc,
+                revision = excluded.revision,
+                fetched_at = datetime('now')",
+            params![provider_id, scope_key, enc, revision],
+        )?;
+        tx.commit()
+    }
+
+    pub fn secret_offline_cache(&self, provider_id: i64, scope_key: &str) -> R<Option<SecretOfflineCache>> {
+        let conn = self.conn();
+        let row: Option<(String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT c.bundle_enc, c.revision, vd.encrypted_dek
+                 FROM secret_offline_cache c
+                 LEFT JOIN vault_deks vd ON vd.scope = 'secret_provider:' || c.provider_id
+                 WHERE c.provider_id = ?1 AND c.scope_key = ?2",
+                params![provider_id, scope_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((bundle_enc, revision, dek)) => {
+                let bundle_json = decrypt_scoped(
+                    &self.vault,
+                    &format!("secret_provider:{provider_id}"),
+                    dek.as_deref(),
+                    &format!("cais:v1:secret_cache:{provider_id}:{scope_key}"),
+                    &bundle_enc,
+                )?;
+                Ok(Some(SecretOfflineCache { bundle_json, revision }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // ---- GitHub Apps ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_github_app(
+        &self,
+        gh_app_id: i64,
+        slug: &str,
+        name: &str,
+        pem: &str,
+        webhook_secret: &str,
+        client_id: &str,
+        client_secret: &str,
+        html_url: &str,
+        installation_id: Option<i64>,
+    ) -> R<GithubAppRow> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO github_apps (app_id, slug, name, pem_enc, webhook_secret_enc, client_id, client_secret_enc, html_url, installation_id)
+             VALUES (?1, ?2, ?3, '', '', ?4, '', ?5, ?6)
+             RETURNING id, created_at",
+            params![gh_app_id, slug, name, client_id, html_url, installation_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let scope = format!("github_app:{id}");
+        let pem_enc = encrypt_tx(&tx, &self.vault, &scope, &format!("cais:v1:github_app:{id}:pem"), pem)?;
+        let wh_enc =
+            encrypt_tx(&tx, &self.vault, &scope, &format!("cais:v1:github_app:{id}:webhook_secret"), webhook_secret)?;
+        let cs_enc =
+            encrypt_tx(&tx, &self.vault, &scope, &format!("cais:v1:github_app:{id}:client_secret"), client_secret)?;
+        tx.execute(
+            "UPDATE github_apps SET pem_enc = ?2, webhook_secret_enc = ?3, client_secret_enc = ?4 WHERE id = ?1",
+            params![id, pem_enc, wh_enc, cs_enc],
+        )?;
+        tx.commit()?;
+        Ok(GithubAppRow {
+            id,
+            app_id: gh_app_id,
+            slug: slug.to_string(),
+            name: name.to_string(),
+            pem: pem.to_string(),
+            webhook_secret: webhook_secret.to_string(),
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            html_url: html_url.to_string(),
+            installation_id,
+            created_at,
+        })
+    }
+
+    pub fn update_github_app_installation(&self, id: i64, installation_id: i64) -> R<bool> {
+        let changed = self
+            .conn()
+            .execute("UPDATE github_apps SET installation_id = ?2 WHERE id = ?1", params![id, installation_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn github_apps(&self) -> R<Vec<GithubAppRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT g.id, g.app_id, g.slug, g.name, g.pem_enc, g.webhook_secret_enc, g.client_id, g.client_secret_enc, g.html_url, g.installation_id, g.created_at, vd.encrypted_dek
+             FROM github_apps g
+             LEFT JOIN vault_deks vd ON vd.scope = 'github_app:' || g.id
+             ORDER BY g.id DESC",
+        )?;
+        st.query_map([], |r| row_github_app(&self.vault, r))?.collect()
+    }
+
+    pub fn github_app(&self, id: i64) -> R<Option<GithubAppRow>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT g.id, g.app_id, g.slug, g.name, g.pem_enc, g.webhook_secret_enc, g.client_id, g.client_secret_enc, g.html_url, g.installation_id, g.created_at, vd.encrypted_dek
+             FROM github_apps g
+             LEFT JOIN vault_deks vd ON vd.scope = 'github_app:' || g.id
+             WHERE g.id = ?1",
+            [id],
+            |r| row_github_app(&self.vault, r),
+        )
+        .optional()
+    }
+
+    pub fn delete_github_app(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("github_app:{id}")])?;
+        let changed = tx.execute("DELETE FROM github_apps WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    // ---- Previews de Pull Request ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_pr_preview(
+        &self,
+        app_id: i64,
+        pr_number: i64,
+        branch: &str,
+        sha: &str,
+        from_fork: bool,
+        subdomain: Option<&str>,
+        cf_record_id: Option<&str>,
+        preview_app_id: Option<i64>,
+        status: &str,
+    ) -> R<PrPreview> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO pr_previews (app_id, pr_number, branch, sha, from_fork, subdomain, cf_record_id, preview_app_id, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+             ON CONFLICT(app_id, pr_number) DO UPDATE SET
+                branch = excluded.branch,
+                sha = excluded.sha,
+                from_fork = excluded.from_fork,
+                subdomain = COALESCE(excluded.subdomain, pr_previews.subdomain),
+                cf_record_id = COALESCE(excluded.cf_record_id, pr_previews.cf_record_id),
+                preview_app_id = COALESCE(excluded.preview_app_id, pr_previews.preview_app_id),
+                status = excluded.status,
+                updated_at = datetime('now')",
+            params![
+                app_id,
+                pr_number,
+                branch,
+                sha,
+                i64::from(from_fork),
+                subdomain,
+                cf_record_id,
+                preview_app_id,
+                status
+            ],
+        )?;
+        let out = tx.query_row(
+            "SELECT id, app_id, pr_number, branch, sha, from_fork, subdomain, cf_record_id, preview_app_id, status, updated_at
+             FROM pr_previews WHERE app_id = ?1 AND pr_number = ?2",
+            params![app_id, pr_number],
+            row_pr_preview,
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn pr_preview_by_preview_app(&self, preview_app_id: i64) -> R<Option<PrPreview>> {
+        self.conn()
+            .query_row(
+                "SELECT id, app_id, pr_number, branch, sha, from_fork, subdomain, cf_record_id, preview_app_id, status, updated_at
+                 FROM pr_previews WHERE preview_app_id = ?1",
+                [preview_app_id],
+                row_pr_preview,
+            )
+            .optional()
+    }
+
+    pub fn pr_previews(&self, app_id: Option<i64>) -> R<Vec<PrPreview>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, app_id, pr_number, branch, sha, from_fork, subdomain, cf_record_id, preview_app_id, status, updated_at
+             FROM pr_previews WHERE (?1 IS NULL OR app_id = ?1) ORDER BY id DESC",
+        )?;
+        st.query_map([app_id], row_pr_preview)?.collect()
+    }
+
+    pub fn delete_pr_preview(&self, app_id: i64, pr_number: i64) -> R<Option<PrPreview>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT id, app_id, pr_number, branch, sha, from_fork, subdomain, cf_record_id, preview_app_id, status, updated_at
+                 FROM pr_previews WHERE app_id = ?1 AND pr_number = ?2",
+                params![app_id, pr_number],
+                row_pr_preview,
+            )
+            .optional()?;
+        if existing.is_some() {
+            tx.execute("DELETE FROM pr_previews WHERE app_id = ?1 AND pr_number = ?2", params![app_id, pr_number])?;
+        }
+        tx.commit()?;
+        Ok(existing)
+    }
+
+    // ---- Nós Remotos (Multi-Server / cais agent / Tailscale) ----
+
+    pub fn create_node(
+        &self,
+        name: &str,
+        address: &str,
+        agent_url: &str,
+        token: &str,
+        tailscale_ip: Option<&str>,
+        role: &str,
+    ) -> R<NodeRow> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO nodes (name, address, agent_url, token_enc, tailscale_ip, role)
+             VALUES (?1, ?2, ?3, '', ?4, ?5)
+             RETURNING id, created_at",
+            params![name, address, agent_url, tailscale_ip, role],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let enc = encrypt_tx(&tx, &self.vault, &format!("node:{id}"), &format!("cais:v1:node:{id}:token"), token)?;
+        tx.execute("UPDATE nodes SET token_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(NodeRow {
+            id,
+            name: name.to_string(),
+            address: address.to_string(),
+            agent_url: agent_url.to_string(),
+            token: token.to_string(),
+            tailscale_ip: tailscale_ip.map(str::to_string),
+            role: role.to_string(),
+            status: "unknown".to_string(),
+            last_seen_at: None,
+            created_at,
+        })
+    }
+
+    pub fn nodes(&self) -> R<Vec<NodeRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT n.id, n.name, n.address, n.agent_url, n.token_enc, n.tailscale_ip, n.role, n.status, n.last_seen_at, n.created_at, vd.encrypted_dek
+             FROM nodes n
+             LEFT JOIN vault_deks vd ON vd.scope = 'node:' || n.id
+             ORDER BY n.id ASC",
+        )?;
+        st.query_map([], |r| row_node(&self.vault, r))?.collect()
+    }
+
+    pub fn node(&self, id: i64) -> R<Option<NodeRow>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT n.id, n.name, n.address, n.agent_url, n.token_enc, n.tailscale_ip, n.role, n.status, n.last_seen_at, n.created_at, vd.encrypted_dek
+             FROM nodes n
+             LEFT JOIN vault_deks vd ON vd.scope = 'node:' || n.id
+             WHERE n.id = ?1",
+            [id],
+            |r| row_node(&self.vault, r),
+        )
+        .optional()
+    }
+
+    pub fn update_node_status(&self, id: i64, status: &str, last_seen_at: Option<&str>) -> R<bool> {
+        let changed = self.conn().execute(
+            "UPDATE nodes SET status = ?2, last_seen_at = COALESCE(?3, datetime('now')) WHERE id = ?1",
+            params![id, status, last_seen_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_node(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("node:{id}")])?;
+        let changed = tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+}
+
+fn row_integration(vault: &NativeVault, r: &rusqlite::Row) -> R<Integration> {
+    let id: i64 = r.get(0)?;
+    let raw_cfg: String = r.get(3)?;
+    let dek: Option<String> = r.get(8)?;
+    let config_json = decrypt_scoped(
+        vault,
+        &format!("integration:{id}"),
+        dek.as_deref(),
+        &format!("cais:v1:integration:{id}:config"),
+        &raw_cfg,
+    )?;
+    Ok(Integration {
+        id,
+        kind: r.get(1)?,
+        name: r.get(2)?,
+        config_json,
+        state_json: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
+}
+
+fn row_cf_dns(r: &rusqlite::Row) -> R<CloudflareDnsRecord> {
+    Ok(CloudflareDnsRecord {
+        id: r.get(0)?,
+        zone_id: r.get(1)?,
+        cf_record_id: r.get(2)?,
+        app_id: r.get(3)?,
+        preview_id: r.get(4)?,
+        rtype: r.get(5)?,
+        name: r.get(6)?,
+        content: r.get(7)?,
+        proxied: r.get::<_, i64>(8)? != 0,
+        created_at: r.get(9)?,
+    })
+}
+
+fn row_secret_provider(vault: &NativeVault, r: &rusqlite::Row) -> R<SecretProviderRow> {
+    let id: i64 = r.get(0)?;
+    let raw_cfg: String = r.get(3)?;
+    let dek: Option<String> = r.get(6)?;
+    let config_json = decrypt_scoped(
+        vault,
+        &format!("secret_provider:{id}"),
+        dek.as_deref(),
+        &format!("cais:v1:secret_provider:{id}:config"),
+        &raw_cfg,
+    )?;
+    Ok(SecretProviderRow {
+        id,
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        config_json,
+        enabled: r.get::<_, i64>(4)? != 0,
+        created_at: r.get(5)?,
+    })
+}
+
+fn row_github_app(vault: &NativeVault, r: &rusqlite::Row) -> R<GithubAppRow> {
+    let id: i64 = r.get(0)?;
+    let scope = format!("github_app:{id}");
+    let dek: Option<String> = r.get(11)?;
+    let raw_pem: String = r.get(4)?;
+    let raw_wh: String = r.get(5)?;
+    let raw_cs: String = r.get(7)?;
+    Ok(GithubAppRow {
+        id,
+        app_id: r.get(1)?,
+        slug: r.get(2)?,
+        name: r.get(3)?,
+        pem: decrypt_scoped(vault, &scope, dek.as_deref(), &format!("cais:v1:github_app:{id}:pem"), &raw_pem)?,
+        webhook_secret: decrypt_scoped(
+            vault,
+            &scope,
+            dek.as_deref(),
+            &format!("cais:v1:github_app:{id}:webhook_secret"),
+            &raw_wh,
+        )?,
+        client_id: r.get(6)?,
+        client_secret: decrypt_scoped(
+            vault,
+            &scope,
+            dek.as_deref(),
+            &format!("cais:v1:github_app:{id}:client_secret"),
+            &raw_cs,
+        )?,
+        html_url: r.get(8)?,
+        installation_id: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+fn row_pr_preview(r: &rusqlite::Row) -> R<PrPreview> {
+    Ok(PrPreview {
+        id: r.get(0)?,
+        app_id: r.get(1)?,
+        pr_number: r.get(2)?,
+        branch: r.get(3)?,
+        sha: r.get(4)?,
+        from_fork: r.get::<_, i64>(5)? != 0,
+        subdomain: r.get(6)?,
+        cf_record_id: r.get(7)?,
+        preview_app_id: r.get(8)?,
+        status: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+fn row_node(vault: &NativeVault, r: &rusqlite::Row) -> R<NodeRow> {
+    let id: i64 = r.get(0)?;
+    let raw_tok: String = r.get(4)?;
+    let dek: Option<String> = r.get(10)?;
+    let token =
+        decrypt_scoped(vault, &format!("node:{id}"), dek.as_deref(), &format!("cais:v1:node:{id}:token"), &raw_tok)?;
+    Ok(NodeRow {
+        id,
+        name: r.get(1)?,
+        address: r.get(2)?,
+        agent_url: r.get(3)?,
+        token,
+        tailscale_ip: r.get(5)?,
+        role: r.get(6)?,
+        status: r.get(7)?,
+        last_seen_at: r.get(8)?,
+        created_at: r.get(9)?,
+    })
 }
 
 fn row_backup_schedule(r: &rusqlite::Row) -> R<BackupSchedule> {
@@ -4092,5 +5134,169 @@ mod tests {
         assert_eq!(maint.upstream, "");
         assert!(!routes.iter().any(|r| r.domain == "normal-off.example.com"));
         assert!(db.routes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_6_encrypts_integration_secrets_and_persists_paas_fields() {
+        let dir = std::env::temp_dir().join(format!("cais-db-m6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cais.db").to_string_lossy().into_owned();
+        let db = Db::open(&path).unwrap();
+
+        let integ = db
+            .upsert_integration(
+                "cloudflare",
+                "Cloudflare",
+                r#"{"token":"cf-secret-token-123"}"#,
+                r#"{"tunnel_id":"tun-1"}"#,
+                true,
+            )
+            .unwrap();
+        assert_eq!(integ.config_json, r#"{"token":"cf-secret-token-123"}"#);
+
+        let sp = db
+            .create_secret_provider(
+                "kh-local",
+                "keyhybrid",
+                r#"{"token":"kh_st_0123456789abcde_fedcba9876543210","socket":"/tmp/kh.sock"}"#,
+                true,
+            )
+            .unwrap();
+        db.upsert_secret_offline_cache(sp.id, "app/prod", r#"{"DB_PASS":"segredo-cache"}"#, Some("v2")).unwrap();
+        let cached = db.secret_offline_cache(sp.id, "app/prod").unwrap().unwrap();
+        assert_eq!(cached.revision.as_deref(), Some("v2"));
+        assert!(cached.bundle_json.contains("segredo-cache"));
+
+        let gh = db
+            .create_github_app(
+                12345,
+                "cais-gh",
+                "Cais GH",
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----",
+                "whsec_top_secret",
+                "Iv1.abc",
+                "client_secret_xyz",
+                "https://github.com/apps/cais-gh",
+                Some(999),
+            )
+            .unwrap();
+        assert_eq!(db.github_apps().unwrap().len(), 1);
+
+        let node = db
+            .create_node(
+                "eu-1",
+                "100.64.0.10",
+                "http://100.64.0.10:8701",
+                "node-bearer-secret",
+                Some("100.64.0.10"),
+                "both",
+            )
+            .unwrap();
+        assert!(db.update_node_status(node.id, "online", None).unwrap());
+
+        db.replace_cloudflare_zones(&[CloudflareZoneCache {
+            zone_id: "z1".into(),
+            account_id: "acc1".into(),
+            name: "example.com".into(),
+            plan: "free".into(),
+            record_count: 190,
+            synced_at: String::new(),
+        }])
+        .unwrap();
+        assert_eq!(db.cloudflare_zones().unwrap()[0].record_count, 190);
+
+        let app = db
+            .upsert_patch_checked(
+                "app-m6",
+                &AppPatch {
+                    name: Some("app-m6"),
+                    source_kind: Some("git"),
+                    source: Some("https://github.com/org/repo.git"),
+                    secret_provider_id: PatchField::Value(sp.id),
+                    secret_namespace: PatchField::Value("app/prod"),
+                    secret_mode: PatchField::Value("zero_exposure"),
+                    cf_zone_id: PatchField::Value("z1"),
+                    cf_tunnel_enabled: PatchField::Value(true),
+                    cf_access_enabled: PatchField::Value(true),
+                    cf_purge_on_deploy: PatchField::Value(true),
+                    github_app_id: PatchField::Value(gh.id),
+                    pr_previews_enabled: PatchField::Value(true),
+                    node_id: PatchField::Value(node.id),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(app.secret_mode, "zero_exposure");
+        assert_eq!(app.secret_provider_id, Some(sp.id));
+        assert!(app.pr_previews_enabled && app.cf_tunnel_enabled && app.cf_access_enabled);
+        assert_eq!(app.node_id, Some(node.id));
+
+        let prev = db
+            .upsert_pr_preview(
+                app.id,
+                42,
+                "feat/x",
+                "0123456789abcdef0123456789abcdef01234567",
+                true,
+                Some("pr-42-app-m6.example.com"),
+                Some("rec1"),
+                None,
+                "running",
+            )
+            .unwrap();
+        assert!(prev.from_fork);
+        db.upsert_cloudflare_dns_record(
+            "z1",
+            "rec1",
+            Some(app.id),
+            Some(prev.id),
+            "CNAME",
+            "pr-42-app-m6.example.com",
+            "tun.cfargotunnel.com",
+            true,
+        )
+        .unwrap();
+        assert_eq!(db.cloudflare_dns_records(Some(app.id), Some(prev.id)).unwrap().len(), 1);
+
+        // Verifica via SQL cru que nenhum *_enc ficou em texto claro.
+        {
+            let raw = Connection::open(&path).unwrap();
+            let integ_raw: String =
+                raw.query_row("SELECT config_enc FROM integrations WHERE id = ?1", [integ.id], |r| r.get(0)).unwrap();
+            let sp_raw: String =
+                raw.query_row("SELECT config_enc FROM secret_providers WHERE id = ?1", [sp.id], |r| r.get(0)).unwrap();
+            let cache_raw: String = raw
+                .query_row("SELECT bundle_enc FROM secret_offline_cache WHERE provider_id = ?1", [sp.id], |r| r.get(0))
+                .unwrap();
+            let (pem_raw, wh_raw, cs_raw): (String, String, String) = raw
+                .query_row(
+                    "SELECT pem_enc, webhook_secret_enc, client_secret_enc FROM github_apps WHERE id = ?1",
+                    [gh.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let node_raw: String =
+                raw.query_row("SELECT token_enc FROM nodes WHERE id = ?1", [node.id], |r| r.get(0)).unwrap();
+            for s in [&integ_raw, &sp_raw, &cache_raw, &pem_raw, &wh_raw, &cs_raw, &node_raw] {
+                assert!(s.starts_with("enc:v1:"), "esperado enc:v1:, veio {s}");
+            }
+            assert!(!integ_raw.contains("cf-secret-token-123"));
+            assert!(!sp_raw.contains("kh_st_"));
+            assert!(!cache_raw.contains("segredo-cache"));
+            assert!(!pem_raw.contains("BEGIN RSA PRIVATE KEY"));
+            assert!(!wh_raw.contains("whsec_top_secret"));
+            assert!(!cs_raw.contains("client_secret_xyz"));
+            assert!(!node_raw.contains("node-bearer-secret"));
+        }
+
+        // Deleção limpa registros e vault_deks sem falhar por FK.
+        assert!(db.delete_secret_provider(sp.id).unwrap());
+        assert!(db.delete_github_app(gh.id).unwrap());
+        assert!(db.delete_node(node.id).unwrap());
+        let reloaded = db.app(app.id).unwrap().unwrap();
+        assert_eq!((reloaded.secret_provider_id, reloaded.github_app_id, reloaded.node_id), (None, None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
