@@ -1,0 +1,79 @@
+name: 🐞 Bug
+description: Reportar um comportamento inesperado no cais
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por reportar! Quanto mais contexto, mais rápido o problema é resolvido.
+
+        > ⚠️ **Nunca** cole o token de admin, tokens do GitHub, segredos de apps ou o conteúdo do diretório de dados.
+        > Para falhas de segurança, use o canal privado em [SECURITY.md](../blob/main/SECURITY.md).
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Checklist
+      options:
+        - label: Procurei issues abertas e não encontrei o mesmo problema
+          required: true
+        - label: Removi tokens, segredos e domínios privados dos logs e capturas de tela
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Área afetada
+      options:
+        - Deploy e build
+        - Proxy e HTTPS
+        - Painel web
+        - API ou CLI
+        - Integrações (Cloudflare, GitHub, cofres de segredos)
+        - Bancos, backups ou alertas
+        - Documentação
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Versão ou commit do cais
+      placeholder: v0.1.0 ou e893972
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Servidor
+      description: Distribuição Linux e versão do Docker
+      placeholder: Ubuntu 24.04, Docker 28.1
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Passos para reproduzir
+      placeholder: |
+        1. Criei um app a partir de ...
+        2. Fiz o deploy ...
+        3. Vi o erro ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: O que você esperava
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Log do deploy ou do `cais`, sem segredos.
+      render: shell
