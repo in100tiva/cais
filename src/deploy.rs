@@ -1,25 +1,20 @@
 //! Motor de deploy: validação das entradas, chamadas ao Docker e o worker da fila.
 
-use crate::db::{App, Db};
-use std::collections::BTreeMap;
+use crate::db::{App, Db, InterruptedRecovery};
+use crate::vault::SecretScrubber;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 /// Limite para passos que baixam ou compilam (clone, pull, build).
-// shortcut: limites fixos. Evoluir para limite por app + rota de cancelamento.
 const LONG: Duration = Duration::from_secs(30 * 60);
 /// Limite para comandos que deveriam ser instantâneos (run, stop, start, rm, logs).
 const SHORT: Duration = Duration::from_secs(120);
-/// Quanto esperar o app responder HTTP depois de subir (Next.js frio leva alguns segundos).
-// shortcut: fixo e sempre em "/". Evoluir para caminho e prazo configuráveis por app.
-const HEALTH_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
-/// Tempo para o proxy reler a rota (1 s) e os pedidos em andamento no container antigo terminarem.
-const DRAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 /// Tempo para o proxy (outro processo) reler a tabela de rotas depois de uma gravação.
 const ROUTE_PICKUP: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1500 });
 /// Pausa entre tentativas de remoção de app (cobre um restart do daemon do Docker).
@@ -28,6 +23,9 @@ const DESTROY_RETRY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3
 const MAX_LINE: u64 = 8 * 1024;
 /// Teto de linhas gravadas por fluxo (stdout ou stderr) de cada comando.
 const MAX_LINES: usize = 20_000;
+/// Tamanho do lote e intervalo máximo de flush para `deployment_logs`.
+const LOG_BATCH_MAX: usize = 64;
+const LOG_FLUSH_MS: u64 = 100;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -37,6 +35,24 @@ pub struct Ctx {
     /// Binário do Docker (configurável para testes). Podman não é suportado para apps com
     /// `port`: a checagem de versão do deploy só vale para o Docker Engine.
     pub docker: String,
+    pub cancellations: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    pub shutdown: watch::Receiver<bool>,
+    pub admin_token_hash: Arc<RwLock<Option<String>>>,
+}
+
+#[cfg(test)]
+pub fn test_ctx(db: Db, data_dir: PathBuf) -> (Ctx, watch::Sender<bool>) {
+    let (tx, rx) = watch::channel(false);
+    let ctx = Ctx {
+        db,
+        wake: Arc::new(Notify::new()),
+        data_dir,
+        docker: "docker".into(),
+        cancellations: Arc::new(Mutex::new(HashMap::new())),
+        shutdown: rx,
+        admin_token_hash: Arc::new(RwLock::new(None)),
+    };
+    (ctx, tx)
 }
 
 // ---------- validação (fronteira de confiança: tudo aqui vira argumento de processo) ----------
@@ -78,6 +94,8 @@ pub fn validate_git_ref(s: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| "git_ref inválido (branch ou tag)".into())
 }
 
+/// Valida variável de runtime: permite `\n` e `\r` (montados via `/run/secrets/`),
+/// mas continua rejeitando byte nulo e nomes inválidos.
 pub fn validate_env(key: &str, value: &str) -> Result<(), String> {
     let key_ok = !key.is_empty()
         && key.len() <= 200
@@ -86,10 +104,55 @@ pub fn validate_env(key: &str, value: &str) -> Result<(), String> {
     if !key_ok {
         return Err(format!("variável de ambiente inválida: {key:?}"));
     }
-    // shortcut: o --env-file do Docker é uma variável por linha, então valor com quebra de
-    // linha (ex.: chave PEM) é recusado. Evoluir para codificar em base64 ou montar arquivo.
-    if value.contains(['\n', '\r', '\0']) {
-        return Err(format!("o valor de {key} contém quebra de linha ou byte nulo (não suportado)"));
+    if value.contains('\0') {
+        return Err(format!("o valor de {key} contém byte nulo (não suportado)"));
+    }
+    Ok(())
+}
+
+/// Variáveis de build entram via `--secret id=env` lido linha a linha no Dockerfile: não aceitam quebras de linha.
+pub fn validate_build_var(key: &str, value: &str) -> Result<(), String> {
+    validate_env(key, value)?;
+    if value.contains(['\n', '\r']) {
+        return Err(format!("o valor de {key} em build contém quebra de linha (não suportado)"));
+    }
+    Ok(())
+}
+
+pub fn validate_health_path(path: &str) -> Result<(), String> {
+    let ok = path.starts_with('/') && path.len() <= 256 && !path.chars().any(|c| c.is_control() || c.is_whitespace());
+    ok.then_some(()).ok_or_else(|| "health_path deve começar com '/' e não conter controle ou espaços".into())
+}
+
+pub fn validate_resource_limits(
+    health_timeout_secs: u64,
+    health_status_max: u16,
+    drain_secs: u64,
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+    pids_limit: u32,
+) -> Result<(), String> {
+    if !(1..=3600).contains(&health_timeout_secs) {
+        return Err("health_timeout_secs deve estar entre 1 e 3600".into());
+    }
+    if !(200..=599).contains(&health_status_max) {
+        return Err("health_status_max deve estar entre 200 e 599".into());
+    }
+    if drain_secs > 300 {
+        return Err("drain_secs deve ser no máximo 300".into());
+    }
+    if let Some(mb) = memory_mb
+        && mb < 16
+    {
+        return Err("memory_mb deve ser no mínimo 16".into());
+    }
+    if let Some(c) = cpus
+        && (!c.is_finite() || c <= 0.0)
+    {
+        return Err("cpus deve ser um número finito maior que 0".into());
+    }
+    if pids_limit < 16 {
+        return Err("pids_limit deve ser no mínimo 16".into());
     }
     Ok(())
 }
@@ -107,29 +170,6 @@ pub fn validate_domain(s: &str) -> Result<(), String> {
 const PORT_FIRST: u16 = 20000;
 const PORT_LAST: u16 = 29999;
 
-/// Porta fixada pelo cais, não efêmera do Docker: a efêmera muda a cada restart do container
-/// e, depois de um reboot, dois apps podem trocar de porta (o proxy serviria um no domínio
-/// do outro). A fixada faz parte da configuração do container e sobrevive a reboot.
-/// Rodízio: uma porta liberada só volta a ser usada depois de dar a volta na faixa, então uma
-/// rota desatualizada cai em porta fechada (502), nunca no container de outro app.
-/// Pula as portas que a rota ou a porta fixa de qualquer app ainda aponta: o Docker só
-/// protege a porta de container RODANDO, e a de um app parado ou em crash-loop não pode ir
-/// para outro app (o domínio do primeiro passaria a servir o segundo).
-fn next_port(db: &Db) -> Result<u16, String> {
-    let stored = db.setting("next_port").map_err(|e| e.to_string())?;
-    let mut port =
-        stored.and_then(|s| s.parse().ok()).filter(|p| (PORT_FIRST..=PORT_LAST).contains(p)).unwrap_or(PORT_FIRST);
-    for _ in PORT_FIRST..=PORT_LAST {
-        let next = if port == PORT_LAST { PORT_FIRST } else { port + 1 };
-        if !db.port_claimed(port).map_err(|e| e.to_string())? {
-            db.set_setting("next_port", &next.to_string()).map_err(|e| e.to_string())?;
-            return Ok(port);
-        }
-        port = next;
-    }
-    Err(format!("nenhuma porta local livre na faixa {PORT_FIRST}-{PORT_LAST}"))
-}
-
 /// O Docker é quem arbitra: ele faz o bind antes de programar a rede. Estes são os dois
 /// textos de erro (porta de outro container / porta de outro processo).
 fn is_port_conflict(error: &str) -> bool {
@@ -142,30 +182,64 @@ fn loopback_publish_is_private(server_version: &str) -> bool {
     server_version.trim().split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major >= 28)
 }
 
-/// Espera o app responder HTTP de verdade. Só "container rodando" não basta: o docker-proxy
-/// aceita a conexão TCP antes de o app estar escutando.
-async fn http_ready(ctx: &Ctx, container: &str, port: u16, host: &str) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    let deadline = tokio::time::Instant::now() + HEALTH_WAIT;
+/// Espera o app responder HTTP de verdade usando `BufReader::read_line` na 1ª linha
+/// (não trava em keep-alive com resposta curta).
+async fn http_ready(
+    ctx: &Ctx,
+    container: &str,
+    port: u16,
+    host: &str,
+    app: &App,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    http_ready_addr(ctx, container, ("127.0.0.1", port), host, app, cancel, true).await
+}
+
+async fn http_ready_addr(
+    ctx: &Ctx,
+    container: &str,
+    addr: (&str, u16),
+    host: &str,
+    app: &App,
+    cancel: &mut watch::Receiver<bool>,
+    check_docker: bool,
+) -> Result<(), String> {
+    let wait_secs = if cfg!(test) { app.health_timeout_secs.min(3) } else { app.health_timeout_secs };
+    let wait = Duration::from_secs(wait_secs.max(1));
+    let deadline = tokio::time::Instant::now() + wait;
+    let path = if app.health_path.is_empty() { "/" } else { app.health_path.as_str() };
     loop {
+        if *cancel.borrow() {
+            return Err("deploy cancelado pelo usuário".into());
+        }
+        if *ctx.shutdown.borrow() {
+            return Err("interrompido pelo desligamento do cais".into());
+        }
         let attempt = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-            s.write_all(format!("GET / HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes()).await.ok()?;
-            let mut head = Vec::new();
-            (&mut s).take(64).read_to_end(&mut head).await.ok()?;
-            // "HTTP/1.1 200 OK": qualquer resposta abaixo de 500 prova que o app está servindo.
-            String::from_utf8_lossy(&head).split(' ').nth(1)?.parse::<u16>().ok()
+            let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .ok()?;
+            let mut reader = BufReader::new(s);
+            let mut line = String::new();
+            (&mut reader).take(1024).read_line(&mut line).await.ok()?;
+            line.split(' ').nth(1)?.trim().parse::<u16>().ok()
         })
         .await;
         match attempt {
-            Ok(Some(status)) if status < 500 => return Ok(()),
-            _ if !is_healthy(ctx, container).await => {
+            Ok(Some(status)) if (200..=app.health_status_max).contains(&status) => return Ok(()),
+            _ if check_docker && !is_healthy(ctx, container).await => {
                 return Err("o container parou ou reiniciou durante a inicialização".into());
             }
             _ if tokio::time::Instant::now() >= deadline => {
-                return Err(format!("o app não respondeu HTTP na porta {port} em {} s", HEALTH_WAIT.as_secs()));
+                return Err(format!("o app não respondeu HTTP ({path}) na porta {} em {} s", addr.1, wait.as_secs()));
             }
-            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            _ => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = wait_true(cancel) => return Err("deploy cancelado pelo usuário".into()),
+                }
+            }
         }
     }
 }
@@ -177,11 +251,15 @@ pub fn container_name(app: &str, deployment_id: i64) -> String {
 }
 
 /// Um container pertence ao app só se o nome for exatamente `cais-<app>-<número>`.
-fn is_container_of(app: &str, name: &str) -> bool {
+fn container_dep_id<'a>(app: &str, name: &'a str) -> Option<&'a str> {
     name.strip_prefix("cais-")
         .and_then(|r| r.strip_prefix(app))
         .and_then(|r| r.strip_prefix('-'))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_container_of(app: &str, name: &str) -> bool {
+    container_dep_id(app, name).is_some()
 }
 
 /// Conteúdo do --env-file. As variáveis vão por arquivo (0600) e nunca pelo ambiente do
@@ -197,12 +275,33 @@ pub fn run_args(
     image: &str,
     container: &str,
     env_file: Option<&str>,
+    secret_mounts: &[(String, String)],
     host_port: Option<u16>,
 ) -> Vec<String> {
     // --init: o processo do app deixa de ser o PID 1. Como PID 1, o Node ignora SIGTERM se o
     // app não tratar o sinal, e cada troca de container esperaria 10 s até o SIGKILL.
-    let mut a: Vec<String> =
-        ["run", "-d", "--init", "--name", container, "--restart", "unless-stopped"].map(String::from).to_vec();
+    let mut a: Vec<String> = [
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        container,
+        "--restart",
+        "unless-stopped",
+        "--security-opt=no-new-privileges",
+        "--ulimit",
+        "core=0:0",
+    ]
+    .map(String::from)
+    .to_vec();
+    a.extend(["--pids-limit".into(), app.pids_limit.to_string()]);
+    a.extend(["--log-opt".into(), "max-size=20m".into(), "--log-opt".into(), "max-file=3".into()]);
+    if let Some(mb) = app.memory_mb {
+        a.extend(["--memory".into(), format!("{mb}m")]);
+    }
+    if let Some(cpus) = app.cpus {
+        a.extend(["--cpus".into(), format!("{cpus}")]);
+    }
     a.push("--label".into());
     a.push(format!("cais.app={}", app.name));
     if let (Some(host), Some(port)) = (host_port, app.port) {
@@ -214,13 +313,16 @@ pub fn run_args(
         a.push("--env-file".into());
         a.push(path.into());
     }
+    for (host_path, key) in secret_mounts {
+        a.push("-v".into());
+        a.push(format!("{host_path}:/run/secrets/{key}:ro"));
+    }
     a.push(image.into());
     a
 }
 
-/// Argumentos de `docker build`. As variáveis do app entram como SEGREDO do BuildKit
-/// (`--secret id=env`): ficam disponíveis no build (NEXT_PUBLIC_*, VITE_*) sem ir para argv
-/// nem para as camadas da imagem.
+/// Argumentos de `docker build`. As variáveis de build entram como SEGREDO do BuildKit
+/// (`--secret id=env`): ficam disponíveis no build sem ir para argv nem para as camadas.
 pub fn build_args(tag: &str, dir: &str, dep: i64, env_file: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = ["build", "-t", tag].map(String::from).to_vec();
     // Sempre: o conteúdo do segredo não entra na chave de cache do BuildKit. O Dockerfile
@@ -281,8 +383,6 @@ fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option
         Err(_) => {}
     }
     // Sem Dockerfile: o cais gera um para as stacks que conhece.
-    // Um `Dockerfile.dockerignore` (de qualquer tipo, inclusive link) teria precedência sobre
-    // o `.dockerignore` gerado.
     if std::fs::symlink_metadata(dir.join("Dockerfile.dockerignore")).is_ok() {
         return Err(
             "o repositório tem Dockerfile.dockerignore mas não tem Dockerfile: adicione um Dockerfile na raiz".into()
@@ -305,29 +405,68 @@ fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option
     Ok(Some(plan.port))
 }
 
-// ---------- execução de processos ----------
+// ---------- execução de processos e redação de segredos ----------
 
-/// Lê bytes, não String: saída não-UTF-8 não pode encerrar a leitura, senão o pipe fecha e o
-/// processo filho morre com SIGPIPE. Continua drenando mesmo depois do teto de linhas.
-/// Devolve as últimas linhas não vazias lidas (no stderr, é a mensagem de erro do comando).
-/// Várias e não só a última: o `docker run` encerra o erro com uma linha de ajuda
-/// ("Run 'docker run --help' for more information") DEPOIS da mensagem do daemon.
-/// `secret`: token que nunca pode ir para o log nem para a mensagem de erro; é apagado de
-/// cada linha ANTES de gravar (o log é transmitido ao vivo pela API). Vazio = nada a apagar.
-async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, secret: &str) -> String {
+pub(crate) fn build_scrubber(app: &App) -> SecretScrubber {
+    let mut secrets: Vec<&str> = Vec::new();
+    if let Some(tok) = app.git_token.as_deref() {
+        secrets.push(tok);
+    }
+    for map in [&app.env, &app.build_env, &app.build_secrets] {
+        for v in map.values() {
+            secrets.push(v.as_str());
+            if v.contains(['\n', '\r']) {
+                for line in v.lines() {
+                    secrets.push(line);
+                }
+            }
+        }
+    }
+    SecretScrubber::new(secrets)
+}
+
+/// Lê bytes, redige segredos em cada linha (inclusive no `tail` retornado) e grava em lote
+/// no banco a cada 100 ms ou 64 linhas, mais flush final no EOF.
+pub(crate) async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, scrubber: &SecretScrubber) -> String {
     const TAIL: usize = 4;
     let mut reader = BufReader::new(reader);
-    let (mut buf, mut count) = (Vec::new(), 0usize);
+    let mut buf = Vec::new();
+    let mut count = 0usize;
     let mut tail = std::collections::VecDeque::with_capacity(TAIL);
+    let mut batch = Vec::with_capacity(LOG_BATCH_MAX);
+    let mut tick = tokio::time::interval(Duration::from_millis(LOG_FLUSH_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    let mut eof = false;
+
     loop {
-        buf.clear();
-        match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let remaining = MAX_LINE.saturating_sub(buf.len() as u64);
+        if remaining > 0 {
+            let mut limited = (&mut reader).take(remaining);
+            tokio::select! {
+                res = limited.read_until(b'\n', &mut buf) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            if buf.is_empty() {
+                                break;
+                            }
+                            eof = true;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                _ = tick.tick() => {
+                    if !batch.is_empty() {
+                        db.log_batch(dep, &batch);
+                        batch.clear();
+                    }
+                    continue;
+                }
+            }
         }
         count += 1;
         let text = String::from_utf8_lossy(&buf);
-        let text = crate::gitfetch::redact(&text, secret);
+        let text = scrubber.scrub(&text);
         let line = text.trim_end_matches(['\n', '\r']);
         if !line.trim().is_empty() {
             if tail.len() == TAIL {
@@ -336,25 +475,54 @@ async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, secret: &str) 
             tail.push_back(line.trim().to_string());
         }
         if count <= MAX_LINES {
-            db.log(dep, line);
+            batch.push(line.to_string());
+            if batch.len() >= LOG_BATCH_MAX {
+                db.log_batch(dep, &batch);
+                batch.clear();
+            }
         } else if count == MAX_LINES + 1 {
-            db.log(dep, &format!("[cais] saída truncada: mais de {MAX_LINES} linhas neste comando"));
+            batch.push(format!("[cais] saída truncada: mais de {MAX_LINES} linhas neste comando"));
+            db.log_batch(dep, &batch);
+            batch.clear();
         }
+        buf.clear();
+        if eof {
+            break;
+        }
+    }
+    if !batch.is_empty() {
+        db.log_batch(dep, &batch);
     }
     Vec::from(tail).join(" | ")
 }
 
-/// Roda um comando já montado, gravando stdout/stderr no log do deploy, com limite de tempo.
-/// `what` identifica o passo nas mensagens de erro (ex.: "docker run", "git fetch").
-/// Devolve as últimas linhas do stdout.
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
 async fn exec(
     ctx: &Ctx,
     dep: i64,
     mut cmd: Command,
     what: &str,
-    secret: &str,
+    scrubber: &SecretScrubber,
     limit: Duration,
+    mut cancel: Option<watch::Receiver<bool>>,
 ) -> Result<String, String> {
+    if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+        return Err("deploy cancelado pelo usuário".into());
+    }
+    if *ctx.shutdown.borrow() {
+        return Err("interrompido pelo desligamento do cais".into());
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -363,40 +531,69 @@ async fn exec(
         .spawn()
         .map_err(|e| format!("não consegui executar {what}: {e}"))?;
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let waited = tokio::time::timeout(limit, async {
-        tokio::join!(pump(out, &ctx.db, dep, secret), pump(err, &ctx.db, dep, secret), child.wait())
-    })
-    .await;
-    match waited {
-        Ok((stdout_last, _, Ok(s))) if s.success() => Ok(stdout_last),
-        Ok((_, why, Ok(s))) => Err(format!("{what} terminou com {s}: {why}")),
-        Ok((_, _, Err(e))) => Err(format!("{what}: {e}")),
-        Err(_) => {
+    let mut shutdown = ctx.shutdown.clone();
+    let cancel_fut = async {
+        match cancel.as_mut() {
+            Some(rx) => wait_true(rx).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let shutdown_fut = wait_true(&mut shutdown);
+
+    tokio::select! {
+        waited = tokio::time::timeout(limit, async {
+            tokio::join!(pump(out, &ctx.db, dep, scrubber), pump(err, &ctx.db, dep, scrubber), child.wait())
+        }) => {
+            match waited {
+                Ok((stdout_last, _, Ok(s))) if s.success() => Ok(stdout_last),
+                Ok((_, why, Ok(s))) => Err(format!("{what} terminou com {s}: {why}")),
+                Ok((_, _, Err(e))) => Err(format!("{what}: {e}")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    Err(format!("{what} passou do limite de {} s e foi encerrado", limit.as_secs()))
+                }
+            }
+        }
+        _ = cancel_fut => {
             let _ = child.kill().await;
-            Err(format!("{what} passou do limite de {} s e foi encerrado", limit.as_secs()))
+            Err("deploy cancelado pelo usuário".into())
+        }
+        _ = shutdown_fut => {
+            let _ = child.kill().await;
+            Err("interrompido pelo desligamento do cais".into())
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     ctx: &Ctx,
     dep: i64,
     bin: &str,
     args: &[String],
     envs: &[(&str, &str)],
+    scrubber: &SecretScrubber,
     limit: Duration,
+    cancel: Option<watch::Receiver<bool>>,
 ) -> Result<(), String> {
-    ctx.db.log(dep, &format!("$ {bin} {}", args.join(" ")));
+    ctx.db.log(dep, &scrubber.scrub(&format!("$ {bin} {}", args.join(" "))));
     let mut cmd = Command::new(bin);
     cmd.args(args).envs(envs.iter().copied());
-    exec(ctx, dep, cmd, &format!("{bin} {}", args[0]), "", limit).await.map(drop)
+    exec(ctx, dep, cmd, &format!("{bin} {}", args[0]), scrubber, limit, cancel).await.map(drop)
 }
 
 /// Roda um passo do plano de git. O ambiente é zerado e só passa o que está na lista
 /// permitida: variáveis como GIT_SSL_NO_VERIFY ou GIT_CURL_VERBOSE herdadas do serviço
 /// entregariam o token a um intermediário ou ao log.
-async fn run_git(ctx: &Ctx, dep: i64, step: &crate::gitfetch::GitStep, token: &str) -> Result<String, String> {
-    ctx.db.log(dep, &format!("$ {}", step.log_line));
+async fn run_git(
+    ctx: &Ctx,
+    dep: i64,
+    step: &crate::gitfetch::GitStep,
+    token: &str,
+    scrubber: &SecretScrubber,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<String, String> {
+    ctx.db.log(dep, &scrubber.scrub(&format!("$ {}", crate::gitfetch::redact(&step.log_line, token))));
     let mut cmd = Command::new("git");
     cmd.env_clear();
     for key in crate::gitfetch::ENV_ALLOW {
@@ -407,7 +604,7 @@ async fn run_git(ctx: &Ctx, dep: i64, step: &crate::gitfetch::GitStep, token: &s
     // Mensagens em inglês: o cais reconhece alguns erros pelo texto ("couldn't find remote ref").
     cmd.env("LC_ALL", "C");
     cmd.args(&step.args).envs(step.env.iter().map(|(k, v)| (k, v)));
-    exec(ctx, dep, cmd, &format!("git {}", step.name), token, LONG).await
+    exec(ctx, dep, cmd, &format!("git {}", step.name), scrubber, LONG, cancel).await
 }
 
 /// `git_ref` de tag é sempre explícito: `refs/tags/<nome>`. Um nome simples é só branch.
@@ -415,7 +612,14 @@ pub const TAG_PREFIX: &str = "refs/tags/";
 
 /// Busca o código do app em `dir`. Sem recuo de branch para tag: um branch criado com o
 /// nome de uma tag não pode tomar o lugar dela.
-async fn fetch_source(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<(), String> {
+async fn fetch_source(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    dir: &Path,
+    scrubber: &SecretScrubber,
+    cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
     use crate::gitfetch::{Target, fetch_plan};
     let token = app.git_token.as_deref();
     let target = match app.git_ref.as_deref() {
@@ -427,9 +631,7 @@ async fn fetch_source(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<(), 
     };
     let _ = tokio::fs::remove_dir_all(dir).await;
     for step in &fetch_plan(&app.source, target, token, &dir.to_string_lossy())? {
-        match run_git(ctx, dep, step, token.unwrap_or("")).await {
-            // O commit gravado no deploy é o que o checkout resolveu (a ponta do branch), não
-            // o que o aviso do webhook citou.
+        match run_git(ctx, dep, step, token.unwrap_or(""), scrubber, Some(cancel.clone())).await {
             Ok(out) if step.name == "rev-parse" && out.len() == 40 && out.bytes().all(|b| b.is_ascii_hexdigit()) => {
                 let _ = ctx.db.set_commit(dep, &out);
             }
@@ -454,9 +656,16 @@ async fn fetch_source(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<(), 
     Ok(())
 }
 
-async fn docker(ctx: &Ctx, dep: i64, args: &[&str], limit: Duration) -> Result<(), String> {
+async fn docker(
+    ctx: &Ctx,
+    dep: i64,
+    args: &[&str],
+    scrubber: &SecretScrubber,
+    limit: Duration,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<(), String> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    run(ctx, dep, &ctx.docker, &args, &[], limit).await
+    run(ctx, dep, &ctx.docker, &args, &[], scrubber, limit, cancel).await
 }
 
 /// Roda o docker sem gravar no log e devolve o stdout, ou o motivo da falha.
@@ -495,21 +704,31 @@ async fn app_containers(ctx: &Ctx, app: &str, include_stopped: bool) -> Result<V
 // ---------- o deploy ----------
 
 /// Devolve a imagem e, quando o Dockerfile foi gerado pelo cais, a porta que ele usa.
-async fn build_image(ctx: &Ctx, dep: i64, app: &App, env_file: Option<&str>) -> Result<(String, Option<u16>), String> {
+async fn build_image(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    build_env_file: Option<&str>,
+    scrubber: &SecretScrubber,
+    cancel: watch::Receiver<bool>,
+) -> Result<(String, Option<u16>), String> {
     if app.source_kind == "image" {
-        docker(ctx, dep, &["pull", &app.source], LONG).await?;
+        docker(ctx, dep, &["pull", &app.source], scrubber, LONG, Some(cancel)).await?;
         return Ok((app.source.clone(), None));
     }
     let dir = ctx.data_dir.join("builds").join(dep.to_string());
     tokio::fs::create_dir_all(dir.parent().unwrap()).await.map_err(|e| e.to_string())?;
     let tag = format!("cais/{}:{dep}", app.name);
     let result = async {
-        fetch_source(ctx, dep, app, &dir).await?;
+        fetch_source(ctx, dep, app, &dir, scrubber, cancel.clone()).await?;
         let port = prepare_checkout(ctx, dep, app, &dir)?;
-        let args = build_args(&tag, &dir.to_string_lossy(), dep, env_file);
-        // DOCKER_BUILDKIT=1: sem BuildKit o `--secret` e o `RUN --mount` não existem; melhor
-        // falhar de forma clara do que construir sem as variáveis.
-        run(ctx, dep, &ctx.docker, &args, &[("DOCKER_BUILDKIT", "1")], LONG).await?;
+        if app.domain.is_some() && app.port.is_none() && port.is_none() {
+            return Err("app com domínio precisa de port (a porta interna do container)".into());
+        }
+        let _ = ctx.db.set_image_tag(dep, &tag);
+        let args = build_args(&tag, &dir.to_string_lossy(), dep, build_env_file);
+        // DOCKER_BUILDKIT=1: sem BuildKit o `--secret` e o `RUN --mount` não existem.
+        run(ctx, dep, &ctx.docker, &args, &[("DOCKER_BUILDKIT", "1")], scrubber, LONG, Some(cancel)).await?;
         Ok(port)
     }
     .await;
@@ -517,33 +736,100 @@ async fn build_image(ctx: &Ctx, dep: i64, app: &App, env_file: Option<&str>) -> 
     result.map(|port| (tag, port))
 }
 
-async fn write_env_file(path: &Path, content: &str) -> Result<(), String> {
+async fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     let _ = tokio::fs::remove_file(path).await;
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(path).await.map_err(|e| format!("não consegui criar o env-file: {e}"))?;
-    tokio::io::AsyncWriteExt::write_all(&mut file, content.as_bytes())
+    opts.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(path).await.map_err(|e| format!("não consegui criar arquivo {}: {e}", path.display()))?;
+    file.write_all(content).await.map_err(|e| format!("não consegui gravar arquivo {}: {e}", path.display()))?;
+    file.sync_all().await.map_err(|e| format!("não consegui sincronizar arquivo {}: {e}", path.display()))
+}
+
+async fn write_env_file(path: &Path, content: &str) -> Result<(), String> {
+    write_mode_file(path, content.as_bytes(), 0o600).await
+}
+
+async fn prepare_runtime_env(
+    data_dir: &Path,
+    dep: i64,
+    env: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, String>, Vec<(String, String)>), String> {
+    let mut single_env = BTreeMap::new();
+    let mut multiline = Vec::new();
+    for (k, v) in env {
+        if v.contains(['\n', '\r']) {
+            multiline.push((k.clone(), v.clone()));
+        } else {
+            single_env.insert(k.clone(), v.clone());
+        }
+    }
+    let mut mounts = Vec::new();
+    if multiline.is_empty() {
+        return Ok((single_env, mounts));
+    }
+
+    let secrets_root = data_dir.join("secrets");
+    let secrets_dir = secrets_root.join(dep.to_string());
+    let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+    tokio::fs::create_dir_all(&secrets_dir)
         .await
-        .map_err(|e| format!("não consegui gravar o env-file: {e}"))
+        .map_err(|e| format!("não consegui criar diretório de segredos: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&secrets_root, std::fs::Permissions::from_mode(0o700)).await;
+        let _ = tokio::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+
+    for (key, value) in multiline {
+        let host_path = secrets_dir.join(&key);
+        // 0444 permite leitura por usuários não-root no container (ex.: UID 1000/101),
+        // enquanto CAIS_DATA (0700) e secrets/{dep} (0700) isolam o acesso no host.
+        write_mode_file(&host_path, value.as_bytes(), 0o444).await?;
+        let abs = std::fs::canonicalize(&host_path)
+            .map_err(|e| format!("não consegui resolver caminho absoluto do segredo {key}: {e}"))?;
+        mounts.push((abs.to_string_lossy().into_owned(), key.clone()));
+        let file_var = format!("{key}_FILE");
+        if !env.contains_key(&file_var) && !single_env.contains_key(&file_var) {
+            single_env.insert(file_var, format!("/run/secrets/{key}"));
+        }
+    }
+    Ok((single_env, mounts))
 }
 
 /// Desfaz um deploy que não deu certo: remove o container novo, religa os que foram parados
 /// e apaga a imagem recém-construída.
-async fn rollback(ctx: &Ctx, dep: i64, app: &App, new: &str, image: &str, stopped: &[String]) {
-    let _ = docker(ctx, dep, &["logs", "--tail", "50", new], SHORT).await;
-    let _ = docker(ctx, dep, &["rm", "-f", new], SHORT).await;
+async fn rollback(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    new: &str,
+    image: &str,
+    stopped: &[String],
+    scrubber: &SecretScrubber,
+) {
+    let _ = docker(ctx, dep, &["logs", "--tail", "50", new], scrubber, SHORT, None).await;
+    let _ = docker(ctx, dep, &["rm", "-f", new], scrubber, SHORT, None).await;
     for old in stopped {
         ctx.db.log(dep, &format!("revertendo: religando {old}"));
-        let _ = docker(ctx, dep, &["start", old], SHORT).await;
+        let _ = docker(ctx, dep, &["start", old], scrubber, SHORT, None).await;
     }
     if app.source_kind == "git" {
         let _ = docker_output(ctx, &["rmi", image]).await;
     }
 }
 
-async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
+async fn deploy(
+    ctx: &Ctx,
+    dep: i64,
+    app: &App,
+    fence_token: i64,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
     // Revalida o que veio do banco: o deploy não confia que a linha passou pela API.
     validate_name(&app.name)?;
     match app.source_kind.as_str() {
@@ -558,11 +844,27 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
     for (key, value) in &app.env {
         validate_env(key, value)?;
     }
+    for (key, value) in &app.build_env {
+        validate_build_var(key, value)?;
+    }
+    for (key, value) in &app.build_secrets {
+        validate_build_var(key, value)?;
+    }
+    validate_health_path(&app.health_path)?;
+    validate_resource_limits(
+        app.health_timeout_secs,
+        app.health_status_max,
+        app.drain_secs,
+        app.memory_mb,
+        app.cpus,
+        app.pids_limit,
+    )?;
     if let Some(domain) = &app.domain {
         validate_domain(domain)?;
     }
-    // A porta pode vir depois, do Dockerfile gerado (app git, com ou sem domínio); app com
-    // domínio sempre publica uma.
+
+    let scrubber = build_scrubber(app);
+
     if app.port.is_some() || app.domain.is_some() || app.source_kind == "git" {
         let version = docker_output(ctx, &["version", "--format", "{{.Server.Version}}"])
             .await
@@ -575,49 +877,71 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
         }
     }
 
-    // Nome já em uso = container de outra instalação (banco recriado, ids reiniciados).
-    // Recusa antes de qualquer efeito: o rollback só pode apagar o que este deploy criou.
     let new = container_name(&app.name, dep);
     if docker_output(ctx, &["container", "inspect", "-f", "{{.Id}}", &new]).await.is_ok() {
         return Err(format!("já existe um container {new} que este deploy não criou; remova-o e tente de novo"));
     }
 
-    // As variáveis vão por arquivo 0600, para o build (segredo do BuildKit) e para o run.
-    let env_path = ctx.data_dir.join(format!("env-{dep}"));
-    let env_file = (!app.env.is_empty()).then(|| env_path.to_string_lossy().into_owned());
+    let _ = ctx.db.set_deploy_stage(dep, "building");
+    // Separação estrita: apenas build_env + build_secrets vão para o build, nunca app.env.
+    let mut build_vars = app.build_env.clone();
+    for (k, v) in &app.build_secrets {
+        build_vars.insert(k.clone(), v.clone());
+    }
+    let build_env_path = ctx.data_dir.join(format!("env-build-{dep}"));
+    let build_env_file = (!build_vars.is_empty()).then(|| build_env_path.to_string_lossy().into_owned());
     let built = async {
-        if env_file.is_some() {
-            write_env_file(&env_path, &env_file_content(&app.env)).await?;
+        if build_env_file.is_some() {
+            write_env_file(&build_env_path, &env_file_content(&build_vars)).await?;
         }
-        build_image(ctx, dep, app, env_file.as_deref()).await
+        build_image(ctx, dep, app, build_env_file.as_deref(), &scrubber, cancel.clone()).await
     }
     .await;
-    let (image, planned_port) = match built {
-        Ok(built) => built,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&env_path).await;
-            return Err(e);
-        }
-    };
-    // Porta do app: a configurada, ou a do Dockerfile que o cais gerou.
+    let _ = tokio::fs::remove_file(&build_env_path).await;
+    let (image, planned_port) = built?;
+
     let mut app = app.clone();
     app.port = app.port.or(planned_port);
     let app = &app;
     if app.domain.is_some() && app.port.is_none() {
-        let _ = tokio::fs::remove_file(&env_path).await;
-        let _ = docker_output(ctx, &["rmi", &image]).await;
+        if app.source_kind == "git" {
+            let _ = docker_output(ctx, &["rmi", &image]).await;
+        }
         return Err("app com domínio precisa de port (a porta interna do container)".into());
     }
 
-    // Porta fixa no host não permite dois containers ao mesmo tempo: para os atuais antes
-    // (sem apagar, para poder religar se o novo falhar).
+    let _ = ctx.db.set_deploy_stage(dep, "starting");
+    let secrets_dir = ctx.data_dir.join("secrets").join(dep.to_string());
+    let (single_env, secret_mounts) = match prepare_runtime_env(&ctx.data_dir, dep, &app.env).await {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+            if app.source_kind == "git" {
+                let _ = docker_output(ctx, &["rmi", &image]).await;
+            }
+            return Err(e);
+        }
+    };
+    let env_path = ctx.data_dir.join(format!("env-{dep}"));
+    let env_file = (!single_env.is_empty()).then(|| env_path.to_string_lossy().into_owned());
+    if env_file.is_some()
+        && let Err(e) = write_env_file(&env_path, &env_file_content(&single_env)).await
+    {
+        let _ = tokio::fs::remove_file(&env_path).await;
+        let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+        if app.source_kind == "git" {
+            let _ = docker_output(ctx, &["rmi", &image]).await;
+        }
+        return Err(e);
+    }
+
     let mut stopped = Vec::new();
     if app.host_port.is_some() {
         let running = match app_containers(ctx, &app.name, false).await {
             Ok(running) => running,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&env_path).await;
-                // Só imagem construída aqui: uma imagem puxada pode estar em uso pelo container no ar.
+                let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
                 if app.source_kind == "git" {
                     let _ = docker_output(ctx, &["rmi", &image]).await;
                 }
@@ -626,13 +950,11 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
         };
         for old in running {
             ctx.db.log(dep, &format!("porta fixa no host: parando {old} antes de subir o novo"));
-            let _ = docker(ctx, dep, &["stop", &old], SHORT).await;
+            let _ = docker(ctx, dep, &["stop", &old], &scrubber, SHORT, Some(cancel.clone())).await;
             stopped.push(old);
         }
     }
 
-    // Sem porta fixa, o cais reserva uma porta local nova a cada deploy: o container novo sobe
-    // ao lado do antigo e o proxy troca a rota só quando o novo responde (zero queda).
     let rolling = app.port.is_some() && app.host_port.is_none();
     let mut host_port = app.host_port;
 
@@ -640,14 +962,13 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
         let mut tries = 0;
         loop {
             if rolling {
-                host_port = Some(next_port(&ctx.db)?);
+                host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
             }
-            let args = run_args(app, &image, &new, env_file.as_deref(), host_port);
-            match run(ctx, dep, &ctx.docker, &args, &[], SHORT).await {
+            let args = run_args(app, &image, &new, env_file.as_deref(), &secret_mounts, host_port);
+            match run(ctx, dep, &ctx.docker, &args, &[], &scrubber, SHORT, Some(cancel.clone())).await {
                 Err(e) if rolling && tries < 20 && is_port_conflict(&e) => {
                     tries += 1;
                     ctx.db.log(dep, "porta local ocupada: tentando a próxima");
-                    // O `run -d` que falha deixa o container criado; sem remover, o nome fica preso.
                     let _ = docker_output(ctx, &["rm", "-f", &new]).await;
                 }
                 other => break other,
@@ -659,65 +980,88 @@ async fn deploy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
 
     let mut failure = started.err();
     if failure.is_none() {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if !is_healthy(ctx, &new).await {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = wait_true(&mut cancel) => {
+                failure = Some("deploy cancelado pelo usuário".into());
+            }
+        }
+        if failure.is_none() && !is_healthy(ctx, &new).await {
             failure = Some("o container novo parou ou reiniciou logo após iniciar".into());
         }
     }
-    if let (None, Some(domain), Some(port)) = (&failure, &app.domain, host_port) {
-        failure = http_ready(ctx, &new, port, domain).await.err();
+    if let (None, Some(port)) = (&failure, host_port) {
+        let host = app.domain.as_deref().unwrap_or("127.0.0.1");
+        failure = http_ready(ctx, &new, port, host, app, &mut cancel).await.err();
     }
     if failure.is_none() {
-        // Ponto de troca: a partir desta gravação o proxy manda o tráfego para o container novo.
-        let upstream = host_port.map(|p| format!("127.0.0.1:{p}"));
-        failure = ctx.db.set_app_live(app.id, &new, upstream.as_deref()).err().map(|e| format!("erro de banco: {e}"));
+        if *cancel.borrow() {
+            failure = Some("deploy cancelado pelo usuário".into());
+        } else {
+            let upstream = host_port.map(|p| format!("127.0.0.1:{p}"));
+            match ctx.db.set_app_live_fenced(app.id, &new, upstream.as_deref(), fence_token) {
+                Ok(true) => {
+                    ctx.cancellations.lock().unwrap_or_else(|e| e.into_inner()).remove(&dep);
+                    let _ = ctx.db.set_deploy_stage(dep, "live_switched");
+                }
+                Ok(false) => {
+                    failure = Some("deploy superado por um deploy mais recente (fencing token expirado)".into());
+                }
+                Err(e) => {
+                    failure = Some(format!("erro de banco: {e}"));
+                }
+            }
+        }
     }
     if let Some(error) = failure {
-        rollback(ctx, dep, app, &new, &image, &stopped).await;
+        rollback(ctx, dep, app, &new, &image, &stopped, &scrubber).await;
+        let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
         return Err(error);
     }
 
-    // Sucesso: remove todo outro container do app (o anterior e sobras de deploys
-    // interrompidos) e as imagens que ficaram sem uso. `rmi` sem -f recusa imagem em uso.
+    let _ = ctx.db.set_deploy_stage(dep, "cleaning");
     let others: Vec<String> =
         app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new).collect();
+    let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
     if rolling && !others.is_empty() {
         ctx.db.log(
             dep,
-            &format!("rota trocada; aguardando {} s os pedidos em andamento no container antigo", DRAIN.as_secs()),
+            &format!("rota trocada; aguardando {} s os pedidos em andamento no container antigo", drain.as_secs()),
         );
-        tokio::time::sleep(DRAIN).await;
+        tokio::time::sleep(drain).await;
     } else if app.domain.is_some() {
-        // Primeiro deploy: o proxy relê as rotas a cada 1 s. Esperar aqui faz "deploy
-        // concluído" significar que o domínio já responde.
         tokio::time::sleep(ROUTE_PICKUP).await;
     }
     for old in others {
         let old_image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &old]).await;
-        // `stop` antes do `rm`: SIGTERM e 10 s para o app terminar o que estiver respondendo.
         let _ = docker_output(ctx, &["stop", &old]).await;
-        let _ = docker(ctx, dep, &["rm", "-f", &old], SHORT).await;
+        let _ = docker(ctx, dep, &["rm", "-f", &old], &scrubber, SHORT, None).await;
         if let Ok(id) = old_image {
             let _ = docker_output(ctx, &["rmi", id.trim()]).await;
+        }
+        if let Some(old_dep) = container_dep_id(&app.name, &old) {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
         }
     }
     ctx.db.log(dep, &format!("deploy concluído: {new}"));
     Ok(())
 }
 
-/// Remove o app: containers (parados com SIGTERM primeiro), imagens construídas e o registro.
-/// Idempotente: pode ser repetida depois de uma interrupção.
+/// Remove o app: containers (parados com SIGTERM primeiro), imagens construídas, secrets e registro.
 async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
     validate_name(&app.name)?;
+    let scrubber = build_scrubber(app);
     for container in app_containers(ctx, &app.name, true).await? {
         let image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &container]).await;
         let _ = docker_output(ctx, &["stop", &container]).await;
-        docker(ctx, dep, &["rm", "-f", &container], SHORT).await?;
+        docker(ctx, dep, &["rm", "-f", &container], &scrubber, SHORT, None).await?;
         if let Ok(id) = image {
             let _ = docker_output(ctx, &["rmi", id.trim()]).await;
         }
+        if let Some(old_dep) = container_dep_id(&app.name, &container) {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
+        }
     }
-    // Imagens de builds anteriores que não estavam em uso por nenhum container.
     let reference = format!("reference=cais/{}", app.name);
     let built = docker_output(ctx, &["images", "--filter", &reference, "--format", "{{.Repository}}:{{.Tag}}"]).await;
     for image in built.unwrap_or_default().lines().filter(|i| i.starts_with(&format!("cais/{}:", app.name))) {
@@ -726,39 +1070,97 @@ async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
     ctx.db.delete_app(app.id).map_err(|e| format!("erro de banco: {e}"))
 }
 
-/// Ao iniciar: desfaz o que um deploy interrompido deixou pela metade. Se a troca não chegou
-/// a ser gravada, remove o container novo e religa o que o banco diz estar no ar. Sem isso,
-/// um deploy de porta fixa interrompido depois do `docker stop` deixaria o app fora do ar
-/// para sempre (o `--restart unless-stopped` não religa container parado manualmente).
-pub async fn recover_interrupted(ctx: &Ctx, interrupted: &[(i64, i64)]) {
-    for &(dep, app_id) in interrupted {
-        // Sobras em disco do deploy interrompido: as variáveis em claro e o checkout.
+/// Ao iniciar: desfaz deploys interrompidos antes da troca e finaliza limpeza dos que já estavam live.
+pub async fn recover_interrupted(ctx: &Ctx, interrupted: &InterruptedRecovery) {
+    for &(dep, app_id) in &interrupted.failed {
         let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-{dep}"))).await;
+        let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-build-{dep}"))).await;
         let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("builds").join(dep.to_string())).await;
-        let Ok(Some(app)) = ctx.db.app(app_id) else { continue };
+        let Ok(Some(app)) = ctx.db.app(app_id) else {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(dep.to_string())).await;
+            continue;
+        };
         let new = container_name(&app.name, dep);
         if validate_name(&app.name).is_err() || app.container.as_deref() == Some(new.as_str()) {
-            continue; // a troca já tinha sido gravada: o container novo é o que vale
+            continue;
         }
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(dep.to_string())).await;
         let _ = docker_output(ctx, &["rm", "-f", &new]).await;
         if let Some(live) = app.container.filter(|c| is_container_of(&app.name, c)) {
             let _ = docker_output(ctx, &["start", &live]).await;
             log!("cais: deploy {dep} interrompido: removi {new} e religuei {live}");
         }
     }
+
+    for &(dep, app_id) in &interrupted.needs_cleanup {
+        let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-{dep}"))).await;
+        let _ = tokio::fs::remove_file(ctx.data_dir.join(format!("env-build-{dep}"))).await;
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("builds").join(dep.to_string())).await;
+        let Ok(Some(app)) = ctx.db.app(app_id) else { continue };
+        if validate_name(&app.name).is_err() {
+            continue;
+        }
+        let live = app.container.as_deref().unwrap_or("");
+        let Ok(containers) = app_containers(ctx, &app.name, true).await else { continue };
+        for old in containers.into_iter().filter(|c| c != live) {
+            let old_image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &old]).await;
+            let _ = docker_output(ctx, &["stop", &old]).await;
+            let _ = docker_output(ctx, &["rm", "-f", &old]).await;
+            if let Ok(id) = old_image {
+                let _ = docker_output(ctx, &["rmi", id.trim()]).await;
+            }
+            if let Some(old_dep) = container_dep_id(&app.name, &old) {
+                let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
+            }
+        }
+        log!("cais: deploy {dep} concluído antes do reinício: limpeza de containers antigos finalizada");
+    }
 }
 
-/// Worker único: um deploy por vez, em ordem de chegada.
-// shortcut: builds em série. Evoluir para N workers (com trava por app) quando a fila acumular.
+struct CancelGuard {
+    map: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    id: i64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+async fn finalize_deployment(db: &Db, dep_id: i64, result: &Result<(), String>, cancelled: bool) {
+    if let Err(e) = result {
+        db.log(dep_id, &format!("ERRO: {e}"));
+    }
+    if result.is_err() && cancelled {
+        let msg = result.as_ref().err().map(String::as_str).unwrap_or("deploy cancelado pelo usuário");
+        while let Err(e) = db.finish_cancelled(dep_id, msg) {
+            log!("cais: não consegui gravar o cancelamento do deploy {dep_id}: {e}; tentando de novo");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    } else {
+        let error = result.as_ref().err().map(String::as_str);
+        while let Err(e) = db.finish(dep_id, error) {
+            log!("cais: não consegui gravar o resultado do deploy {dep_id}: {e}; tentando de novo");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+/// Worker da fila: múltiplos workers rodam em paralelo sem disputar o mesmo app.
 pub async fn worker(ctx: Ctx) {
     loop {
+        if *ctx.shutdown.borrow() {
+            return;
+        }
         match ctx.db.claim_next() {
             Ok(Some(d)) => {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                ctx.cancellations.lock().unwrap_or_else(|e| e.into_inner()).insert(d.id, cancel_tx);
+                let _guard = CancelGuard { map: Arc::clone(&ctx.cancellations), id: d.id };
+
                 let result = match ctx.db.app(d.app_id) {
                     Ok(Some(app)) if d.kind == "destroy" => {
-                        // Remover é idempotente e o app já saiu do proxy: uma falha passageira
-                        // do Docker não pode deixar os containers de pé sem ninguém ver.
-                        // Tentativas limitadas, para não prender a fila.
                         let mut tries = 0;
                         loop {
                             match destroy(&ctx, d.id, &app).await {
@@ -785,31 +1187,41 @@ pub async fn worker(ctx: Ctx) {
                             }
                         }
                     }
-                    Ok(Some(app)) => deploy(&ctx, d.id, &app).await,
+                    Ok(Some(app)) => deploy(&ctx, d.id, &app, d.fence_token, cancel_rx.clone()).await,
                     Ok(None) => Err("o app foi removido".to_string()),
                     Err(e) => Err(e.to_string()),
                 };
-                if let Err(e) = &result {
-                    ctx.db.log(d.id, &format!("ERRO: {e}"));
-                }
-                // Insiste até gravar: um deploy preso em 'running' travaria quem acompanha o log.
-                let error = result.as_ref().err().map(String::as_str);
-                while let Err(e) = ctx.db.finish(d.id, error) {
-                    log!("cais: não consegui gravar o resultado do deploy {}: {e}; tentando de novo", d.id);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+                let cancelled = *cancel_rx.borrow();
+                finalize_deployment(&ctx.db, d.id, &result, cancelled).await;
                 let _ = ctx.db.prune_logs(d.app_id);
             }
             Ok(None) => {
-                // O timeout cobre um aviso perdido; o normal é acordar pelo Notify.
-                let _ = tokio::time::timeout(Duration::from_secs(5), ctx.wake.notified()).await;
+                let mut shutdown = ctx.shutdown.clone();
+                tokio::select! {
+                    _ = tokio::time::timeout(Duration::from_secs(5), ctx.wake.notified()) => {}
+                    _ = wait_true(&mut shutdown) => return,
+                }
             }
             Err(e) => {
                 log!("cais: erro lendo a fila: {e}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                let mut shutdown = ctx.shutdown.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = wait_true(&mut shutdown) => return,
+                }
             }
         }
     }
+}
+
+/// Inicia `count` workers concorrentes (entre 1 e 16) até o sinal de shutdown.
+pub async fn workers(ctx: Ctx, count: usize) {
+    let n = count.clamp(1, 16);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        set.spawn(worker(ctx.clone()));
+    }
+    while set.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -831,24 +1243,32 @@ mod tests {
             upstream: None,
             git_token: None,
             auto_deploy: false,
+            build_env: BTreeMap::new(),
+            build_secrets: BTreeMap::new(),
+            health_path: "/".into(),
+            health_timeout_secs: 60,
+            health_status_max: 399,
+            drain_secs: 5,
+            memory_mb: None,
+            cpus: None,
+            pids_limit: 256,
+            live_fence: 0,
         }
     }
 
     #[test]
     fn ports_rotate_within_the_range_and_wrap() {
         let db = Db::open(":memory:").unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST);
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST + 1);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST + 1);
         db.set_setting("next_port", &PORT_LAST.to_string()).unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_LAST);
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST);
-        // Valor corrompido ou fora da faixa volta ao início em vez de publicar porta estranha.
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_LAST);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST);
         db.set_setting("next_port", "80").unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST);
-        // Porta que a rota de outro app ainda aponta é pulada, mesmo se o container parou.
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST);
         let other = db.upsert_app(&crate::db::test_spec("outro")).unwrap();
         db.set_app_live(other.id, "cais-outro-1", Some(&format!("127.0.0.1:{}", PORT_FIRST + 1))).unwrap();
-        assert_eq!(next_port(&db).unwrap(), PORT_FIRST + 2);
+        assert_eq!(db.claim_next_port(PORT_FIRST, PORT_LAST).unwrap(), PORT_FIRST + 2);
     }
 
     #[tokio::test]
@@ -856,9 +1276,9 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let app = db.upsert_app(&crate::db::test_spec("a")).unwrap();
         let dep = db.enqueue(app.id, None).unwrap();
-        // Saída real do `docker run` em conflito de porta no Docker 28+.
         let stderr = b"docker: Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint cais-a-1: Bind for 127.0.0.1:20000 failed: port is already allocated\n\nRun 'docker run --help' for more information\n";
-        assert!(is_port_conflict(&pump(stderr.as_slice(), &db, dep, "").await));
+        let scrubber = SecretScrubber::new([]);
+        assert!(is_port_conflict(&pump(stderr.as_slice(), &db, dep, &scrubber).await));
     }
 
     #[test]
@@ -910,10 +1330,23 @@ mod tests {
         for bad in ["", "1A", "A=B", "A B", "A-B"] {
             assert!(validate_env(bad, "v").is_err(), "{bad}");
         }
-        // Uma quebra de linha no valor injetaria outra variável no env-file.
+        // Runtime env permite \n e \r (vira /run/secrets/), mas ainda recusa \0.
+        validate_env("PEM_KEY", "linha1\nlinha2\r\nfim").unwrap();
+        assert!(validate_env("A", "a\0b").is_err());
         for bad in ["a\nPATH=/x", "a\rb", "a\0b"] {
-            assert!(validate_env("A", bad).is_err(), "{bad:?}");
+            assert!(validate_build_var("A", bad).is_err(), "{bad:?}");
         }
+        for bad in ["", "health", "/a b", "/a\nb", "/a\x00b"] {
+            assert!(validate_health_path(bad).is_err(), "{bad:?}");
+        }
+        validate_health_path("/healthz").unwrap();
+        assert!(validate_resource_limits(0, 399, 5, None, None, 256).is_err());
+        assert!(validate_resource_limits(60, 199, 5, None, None, 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, Some(8), None, 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, None, Some(0.0), 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, None, Some(f64::NAN), 256).is_err());
+        assert!(validate_resource_limits(60, 399, 5, None, None, 8).is_err());
+        validate_resource_limits(30, 399, 5, Some(256), Some(1.5), 128).unwrap();
     }
 
     #[test]
@@ -928,14 +1361,106 @@ mod tests {
     }
 
     #[test]
-    fn run_args_carry_no_env_keys_or_values_and_bind_loopback_only() {
-        let args = run_args(&app(Some(8080)), "nginx:1.27", "cais-site-7", Some("/d/env-7"), Some(8080));
-        assert!(!args.iter().any(|a| a.contains("segredo") || a == "-e" || a == "TOKEN"));
+    fn run_args_include_hardening_cgroups_mounts_and_loopback_only() {
+        let mut a = app(Some(8080));
+        a.memory_mb = Some(512);
+        a.cpus = Some(1.5);
+        a.pids_limit = 128;
+        let mounts = vec![("/abs/secrets/7/PEM".to_string(), "PEM".to_string())];
+        let args = run_args(&a, "nginx:1.27", "cais-site-7", Some("/d/env-7"), &mounts, Some(8080));
+        assert!(!args.iter().any(|x| x.contains("segredo") || x == "-e" || x == "TOKEN"));
+        assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--ulimit", "core=0:0"]));
+        assert!(args.windows(2).any(|w| w == ["--pids-limit", "128"]));
+        assert!(args.windows(2).any(|w| w == ["--log-opt", "max-size=20m"]));
+        assert!(args.windows(2).any(|w| w == ["--log-opt", "max-file=3"]));
+        assert!(args.windows(2).any(|w| w == ["--memory", "512m"]));
+        assert!(args.windows(2).any(|w| w == ["--cpus", "1.5"]));
         assert!(args.windows(2).any(|w| w == ["--env-file", "/d/env-7"]));
+        assert!(args.windows(2).any(|w| w == ["-v", "/abs/secrets/7/PEM:/run/secrets/PEM:ro"]));
         assert!(args.windows(2).any(|w| w == ["-p", "127.0.0.1:8080:80"]));
         assert_eq!(args.last().unwrap(), "nginx:1.27");
-        let bare = run_args(&app(None), "nginx:1.27", "c", None, None);
+
+        let bare = run_args(&app(None), "nginx:1.27", "c", None, &[], None);
         assert!(!bare.contains(&"-p".to_string()) && !bare.contains(&"--env-file".to_string()));
+        assert!(!bare.contains(&"--memory".to_string()) && !bare.contains(&"--cpus".to_string()));
+        assert!(bare.windows(2).any(|w| w == ["--pids-limit", "256"]));
+    }
+
+    #[tokio::test]
+    async fn prepare_runtime_env_splits_multiline_to_0444_files_and_injects_file_var() {
+        let dir = std::env::temp_dir().join(format!("cais-secrets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = BTreeMap::from([
+            ("PORT_APP".to_string(), "3000".to_string()),
+            ("CERT".to_string(), "-----BEGIN-----\nabc\n-----END-----".to_string()),
+            ("OTHER".to_string(), "line1\r\nline2".to_string()),
+            ("OTHER_FILE".to_string(), "/custom/other".to_string()),
+        ]);
+        let (single, mounts) = prepare_runtime_env(&dir, 42, &env).await.unwrap();
+        assert_eq!(single.get("PORT_APP").map(String::as_str), Some("3000"));
+        assert_eq!(single.get("CERT_FILE").map(String::as_str), Some("/run/secrets/CERT"));
+        assert_eq!(single.get("OTHER_FILE").map(String::as_str), Some("/custom/other"));
+        assert!(!single.contains_key("CERT") && !single.contains_key("OTHER"));
+        assert_eq!(mounts.len(), 2);
+
+        let cert_file = dir.join("secrets/42/CERT");
+        assert_eq!(std::fs::read_to_string(&cert_file).unwrap(), "-----BEGIN-----\nabc\n-----END-----");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&cert_file).unwrap().permissions().mode() & 0o777, 0o444);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_live_cutover_does_not_overwrite_succeeded_status() {
+        let db = Db::open(":memory:").unwrap();
+        let app = db.upsert_app(&crate::db::test_spec("cutover")).unwrap();
+        let d_ok = db.enqueue(app.id, None).unwrap();
+        db.claim_next().unwrap();
+        // Mesmo que o canal de cancelamento seja sinalizado durante o drain pós-troca,
+        // um resultado Ok(()) nunca deve virar 'cancelled'.
+        finalize_deployment(&db, d_ok, &Ok(()), true).await;
+        assert_eq!(db.deployment(d_ok).unwrap().unwrap().status, "succeeded");
+
+        let d_cancel = db.enqueue(app.id, None).unwrap();
+        db.claim_next().unwrap();
+        finalize_deployment(&db, d_cancel, &Err("deploy cancelado pelo usuário".into()), true).await;
+        assert_eq!(db.deployment(d_cancel).unwrap().unwrap().status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn http_ready_handles_short_keepalive_response_and_custom_health_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req.starts_with("GET /readyz HTTP/1.1\r\n"));
+            // Resposta < 64 bytes e mantém conexão aberta (keep-alive): read_line não pode travar!
+            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let db = Db::open(":memory:").unwrap();
+        let (ctx, _tx) = test_ctx(db, std::env::temp_dir());
+        let mut a = app(Some(port));
+        a.health_path = "/readyz".into();
+        a.health_timeout_secs = 2;
+        a.health_status_max = 299;
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            http_ready_addr(&ctx, "c", ("127.0.0.1", port), "127.0.0.1", &a, &mut cancel_rx, false),
+        )
+        .await
+        .expect("não deve travar em keep-alive")
+        .unwrap();
     }
 
     #[test]
@@ -975,11 +1500,13 @@ mod tests {
     #[tokio::test]
     async fn the_token_never_reaches_the_log_or_the_error() {
         let db = Db::open(":memory:").unwrap();
-        let app = db.upsert_app(&crate::db::test_spec("a")).unwrap();
-        let dep = db.enqueue(app.id, None).unwrap();
+        let mut a = db.upsert_app(&crate::db::test_spec("a")).unwrap();
+        let dep = db.enqueue(a.id, None).unwrap();
         let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        a.git_token = Some(token.into());
+        let scrubber = build_scrubber(&a);
         let stderr = format!("fatal: unable to access 'https://x-access-token:{token}@github.com/o/r/'\n");
-        let tail = pump(stderr.as_bytes(), &db, dep, token).await;
+        let tail = pump(stderr.as_bytes(), &db, dep, &scrubber).await;
         let logged: String = db.logs_after(dep, 0).unwrap().into_iter().map(|(_, l)| l).collect();
         assert!(!tail.contains(token) && !logged.contains(token), "{tail} / {logged}");
         assert!(logged.contains("unable to access"));
@@ -992,10 +1519,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         assert_eq!(read_repo_file(&dir, "package.json").as_deref(), Some("{}"));
-        // Pasta com nome de arquivo e arquivo inexistente: nada lido.
         assert_eq!(read_repo_file(&dir, "sub"), None);
         assert_eq!(read_repo_file(&dir, "nao-existe"), None);
-        // Escrever por cima do que o repositório trouxe é recusado (create_new).
         assert!(write_repo_file(&dir, "package.json", "x").is_err());
         write_repo_file(&dir, "Dockerfile", "FROM scratch\n").unwrap();
         #[cfg(unix)]
@@ -1017,7 +1542,8 @@ mod tests {
         let mut input = b"ok\n\xff\xfe ruim\r\n".to_vec();
         input.extend(std::iter::repeat_n(b'x', MAX_LINE as usize + 10));
         input.extend(b"\nfim");
-        pump(input.as_slice(), &db, dep, "").await;
+        let scrubber = SecretScrubber::new([]);
+        pump(input.as_slice(), &db, dep, &scrubber).await;
         let lines: Vec<String> = db.logs_after(dep, 0).unwrap().into_iter().map(|(_, l)| l).collect();
         assert_eq!(lines.len(), 5, "{lines:?}");
         assert_eq!(lines[0], "ok");

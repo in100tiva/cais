@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
@@ -18,7 +19,8 @@ use hyper_util::client::legacy::{Client as HyperClient, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::db::Db;
 use crate::tls;
@@ -28,11 +30,133 @@ type Client = HyperClient<HttpConnector, Body>;
 
 /// Teto de conexões abertas (HTTP + HTTPS + túneis WebSocket) do processo: sem ele, um único
 /// cliente abrindo sockets esgota os descritores de arquivo e derruba todos os sites.
-// shortcut: teto global fixo, sem limite por IP. Evoluir para limite por IP se houver abuso.
 pub static CONNS: Semaphore = Semaphore::const_new(MAX_EACH);
 /// Teto de pedidos em andamento para os apps (um socket de upstream cada).
 static UPSTREAMS: Semaphore = Semaphore::const_new(MAX_EACH);
 const MAX_EACH: usize = 4096;
+const DEFAULT_MAX_CONNS_PER_IP: usize = 256;
+pub const TRUSTED_PROXIES_KEY: &str = "trusted_proxies";
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const SUPERVISOR_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Limitador de conexões simultâneas por IP com liberação garantida via RAII (`IpConnGuard`).
+#[derive(Clone, Debug)]
+pub struct IpConnLimiter {
+    max: usize,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// Guarda RAII que decrementa o contador do IP ao sair de escopo.
+#[derive(Debug)]
+pub struct IpConnGuard {
+    ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl IpConnLimiter {
+    pub fn new(max: usize) -> Self {
+        Self { max, counts: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    pub fn from_env() -> Self {
+        let max = std::env::var("CAIS_MAX_CONNS_PER_IP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_CONNS_PER_IP);
+        Self::new(max)
+    }
+
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<IpConnGuard> {
+        let ip = ip.to_canonical();
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.get(&ip).copied().unwrap_or(0);
+        if count >= self.max {
+            return None;
+        }
+        map.insert(ip, count + 1);
+        Some(IpConnGuard { ip, counts: Arc::clone(&self.counts) })
+    }
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Faixa CIDR IPv4 ou IPv6 usada na validação de proxies confiáveis (ex.: Cloudflare).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4(u32, u32),
+    V6(u128, u128),
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (s, None),
+        };
+        match addr.parse::<IpAddr>().ok()? {
+            IpAddr::V4(v4) => {
+                let p: u32 = match prefix {
+                    Some(s) => s.parse().ok()?,
+                    None => 32,
+                };
+                if p > 32 {
+                    return None;
+                }
+                let mask = if p == 0 { 0 } else { !0u32 << (32 - p) };
+                Some(Self::V4(u32::from(v4) & mask, mask))
+            }
+            IpAddr::V6(v6) => {
+                let p: u32 = match prefix {
+                    Some(s) => s.parse().ok()?,
+                    None => 128,
+                };
+                if p > 128 {
+                    return None;
+                }
+                let mask = if p == 0 { 0 } else { !0u128 << (128 - p) };
+                Some(Self::V6(u128::from(v6) & mask, mask))
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip.to_canonical()) {
+            (Self::V4(net, mask), IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6(net, mask), IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            (Self::V6(net, mask), IpAddr::V4(_)) => matches!(ip, IpAddr::V6(v6) if (u128::from(v6) & mask) == net),
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_trusted_proxies(csv: &str) -> Vec<IpCidr> {
+    csv.split(',')
+        .filter_map(|item| {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let parsed = IpCidr::parse(trimmed);
+            if parsed.is_none() {
+                log!("proxy: CIDR invalido em trusted_proxies ignorado: {trimmed}");
+            }
+            parsed
+        })
+        .collect()
+}
 
 /// Encolhe os dois tetos para caberem no limite de descritores do processo. Sem isso, com o
 /// limite padrão de 1024, os descritores acabariam muito antes de o teto de 4096 agir.
@@ -72,9 +196,9 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
-/// Cabeçalhos que só o proxy pode afirmar. O que o cliente mandar com esses nomes é descartado,
-/// senão ele forjaria o próprio IP ou "https" para o app.
-const EDGE_ONLY: [&str; 8] = [
+/// Cabeçalhos que só o proxy pode afirmar. O que o cliente mandar com esses nomes é descartado
+/// (salvo quando o remetente está em `trusted_proxies`, após extrair IP e esquema efetivos).
+const EDGE_ONLY: [&str; 10] = [
     "forwarded",
     "x-real-ip",
     "x-forwarded-for",
@@ -83,6 +207,8 @@ const EDGE_ONLY: [&str; 8] = [
     "x-forwarded-port",
     "x-forwarded-scheme",
     "x-forwarded-ssl",
+    "cf-connecting-ip",
+    "cf-visitor",
 ];
 
 pub struct State {
@@ -96,6 +222,11 @@ pub struct State {
     /// Domínio do webhook e endereço do painel. Nesse domínio só `POST /hooks/github` é
     /// encaminhado; todo o resto é 404, então a API de administração nunca fica exposta.
     pub hook: RwLock<Option<(String, SocketAddr)>>,
+    /// Faixas CIDR confiáveis para leitura de cabeçalhos de proxy (`CF-Connecting-IP`,
+    /// `X-Forwarded-For`, `X-Forwarded-Proto`, `CF-Visitor`). Vazio = não confia em nenhum.
+    pub trusted_proxies: RwLock<Vec<IpCidr>>,
+    /// Teto simultâneo de conexões por IP compartilhado entre HTTP e HTTPS.
+    pub ip_limiter: IpConnLimiter,
 }
 
 impl State {
@@ -109,7 +240,14 @@ impl State {
             .pool_idle_timeout(Duration::from_secs(4))
             .pool_timer(TokioTimer::new())
             .build(connector);
-        Arc::new(State { client, routes: RwLock::default(), https_redirect, hook: RwLock::default() })
+        Arc::new(State {
+            client,
+            routes: RwLock::default(),
+            https_redirect,
+            hook: RwLock::default(),
+            trusted_proxies: RwLock::default(),
+            ip_limiter: IpConnLimiter::from_env(),
+        })
     }
 
     /// Para onde vai este pedido. O domínio do webhook tem precedência sobre os apps.
@@ -178,6 +316,47 @@ fn set_upgrade(headers: &mut HeaderMap, proto: HeaderValue) {
     headers.insert(header::UPGRADE, proto);
 }
 
+fn real_client_ip(headers: &HeaderMap, socket_ip: IpAddr, trusted: &[IpCidr]) -> IpAddr {
+    if let Some(cf_ip) =
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return cf_ip.to_canonical();
+    }
+    let xff: Vec<IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|p| p.trim().parse::<IpAddr>().ok())
+        .collect();
+    // Percorre da direita para a esquerda pulando hops confiáveis para impedir spoofing à esquerda.
+    let xff_ip = xff.into_iter().rev().find(|ip| !trusted.iter().any(|cidr| cidr.contains(*ip)));
+    xff_ip.unwrap_or(socket_ip).to_canonical()
+}
+
+fn real_scheme<'a>(headers: &HeaderMap, socket_scheme: &'a str) -> &'a str {
+    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).map(str::trim) {
+        if proto.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if proto.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    if let Some(visitor) = headers.get("cf-visitor").and_then(|v| v.to_str().ok())
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(visitor)
+        && let Some(s) = val.get("scheme").and_then(|v| v.as_str())
+    {
+        if s.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if s.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    socket_scheme
+}
+
 /// `sni`: nome do certificado servido nesta conexão TLS (None em HTTP puro).
 pub async fn proxy(
     mut req: Request<Incoming>,
@@ -191,8 +370,10 @@ pub async fn proxy(
         Some(v) => Some(v.clone()),
         None => req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()),
     };
-    let key = host_value.as_ref().and_then(|v| v.to_str().ok()).and_then(host_key);
-    let (Some(host_value), Some(key)) = (host_value, key) else {
+    let Some(key) = host_value.as_ref().and_then(|v| v.to_str().ok()).and_then(host_key) else {
+        return text(StatusCode::NOT_FOUND, "404 nenhum app configurado para este host\n");
+    };
+    let Ok(normalized_host) = HeaderValue::from_str(&key) else {
         return text(StatusCode::NOT_FOUND, "404 nenhum app configurado para este host\n");
     };
     // Cada certificado cobre um único domínio: um pedido para outro Host na mesma conexão
@@ -203,8 +384,16 @@ pub async fn proxy(
     let Some(upstream) = state.upstream(&key, &req) else {
         return text(StatusCode::NOT_FOUND, "404 nenhum app configurado para este host\n");
     };
+    let (effective_ip, effective_scheme) = {
+        let trusted = state.trusted_proxies.read().unwrap_or_else(|e| e.into_inner());
+        if !trusted.is_empty() && trusted.iter().any(|cidr| cidr.contains(client_ip)) {
+            (real_client_ip(req.headers(), client_ip, &trusted), real_scheme(req.headers(), scheme))
+        } else {
+            (client_ip.to_canonical(), scheme)
+        }
+    };
     let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    if scheme == "http" && state.https_redirect.as_ref().is_some_and(|certs| certs.has_cert(&key)) {
+    if effective_scheme == "http" && state.https_redirect.as_ref().is_some_and(|certs| certs.has_cert(&key)) {
         let mut res = text(StatusCode::PERMANENT_REDIRECT, "308 use https\n");
         if let Ok(v) = HeaderValue::from_str(&format!("https://{key}{path}")) {
             res.headers_mut().insert(header::LOCATION, v);
@@ -248,16 +437,15 @@ pub async fn proxy(
     if let Some(proto) = upgrade {
         set_upgrade(headers, proto);
     }
-    // Somos a borda: o IP do cliente é o do socket, não o que ele declarar.
-    if let Ok(v) = HeaderValue::from_str(&client_ip.to_string()) {
+    if let Ok(v) = HeaderValue::from_str(&effective_ip.to_string()) {
         headers.insert("x-forwarded-for", v);
     }
-    if let Ok(v) = HeaderValue::from_str(scheme) {
+    if let Ok(v) = HeaderValue::from_str(effective_scheme) {
         headers.insert("x-forwarded-proto", v);
     }
-    headers.insert("x-forwarded-host", host_value.clone());
-    // O cliente HTTP só preenche Host quando falta, então o original é preservado.
-    headers.insert(header::HOST, host_value);
+    // Normaliza Host e X-Forwarded-Host para `key` (sem porta arbitrária injetada pelo cliente).
+    headers.insert("x-forwarded-host", normalized_host.clone());
+    headers.insert(header::HOST, normalized_host);
 
     // Timeout de ociosidade, não de duração: enquanto o corpo do pedido estiver fluindo
     // (upload grande em rede lenta) o relógio reinicia. Sem progresso por 60 s vira 504.
@@ -310,8 +498,22 @@ pub async fn proxy(
     })
 }
 
-/// Atende uma conexão HTTP/1.1 já aceita.
-pub async fn serve_conn<S>(io: S, client_ip: IpAddr, state: Arc<State>)
+/// Aguarda até o sinal de shutdown ser ativado (`true`). Se o remetente cair (ex.: em testes),
+/// estaciona indefinidamente para não encerrar o serviço por engano.
+pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+/// Atende uma conexão HTTP/1.1 já aceita, encerrando keep-alive quando `shutdown` dispara.
+pub async fn serve_conn<S>(io: S, client_ip: IpAddr, state: Arc<State>, mut shutdown: watch::Receiver<bool>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -319,29 +521,72 @@ where
         let state = state.clone();
         async move { Ok::<_, Infallible>(proxy(req, &state, client_ip, "http", None).await) }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
+    let conn = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new()) // sem timer o limite de 30 s para ler cabeçalhos não vale (slowloris)
         .serve_connection(TokioIo::new(io), service)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    tokio::pin!(conn);
+    if *shutdown.borrow() {
+        conn.as_mut().graceful_shutdown();
+        let _ = conn.await;
+        return;
+    }
+    tokio::select! {
+        _ = &mut conn => {}
+        _ = wait_shutdown(&mut shutdown) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
 }
 
-pub async fn serve_http(listener: TcpListener, state: Arc<State>) {
+pub async fn serve_http(listener: TcpListener, state: Arc<State>, mut shutdown: watch::Receiver<bool>) {
+    let mut conns = JoinSet::new();
     loop {
-        let Ok(permit) = CONNS.acquire().await else { return };
-        match listener.accept().await {
+        if *shutdown.borrow() {
+            break;
+        }
+        let permit = tokio::select! {
+            p = CONNS.acquire() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            _ = conns.join_next(), if !conns.is_empty() => continue,
+            _ = wait_shutdown(&mut shutdown) => break,
+        };
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            _ = conns.join_next(), if !conns.is_empty() => {
+                drop(permit);
+                continue;
+            }
+            _ = wait_shutdown(&mut shutdown) => {
+                drop(permit);
+                break;
+            }
+        };
+        match accepted {
             Ok((stream, peer)) => {
+                let Some(ip_guard) = state.ip_limiter.try_acquire(peer.ip()) else {
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    serve_conn(stream, peer.ip(), state).await;
+                let conn_shutdown = shutdown.clone();
+                conns.spawn(async move {
+                    let (_permit, _ip_guard) = (permit, ip_guard);
+                    serve_conn(stream, peer.ip(), state, conn_shutdown).await;
                 });
             }
             // Tipicamente falta de descritores: recua em vez de girar em falso.
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(_) => tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = wait_shutdown(&mut shutdown) => break,
+            },
         }
     }
+    drop(listener);
+    while conns.join_next().await.is_some() {}
 }
 
 pub struct Config {
@@ -357,13 +602,24 @@ pub struct Config {
     pub panel: SocketAddr,
 }
 
-/// Relê as rotas quando outro processo grava no banco (`PRAGMA data_version` muda).
-async fn reload(db: Db, state: Arc<State>, certs: Option<Arc<tls::Certs>>, panel: SocketAddr) {
+/// Relê rotas e proxies confiáveis quando outro processo grava no banco (`PRAGMA data_version` muda).
+async fn reload(
+    db: Db,
+    state: Arc<State>,
+    certs: Option<Arc<tls::Certs>>,
+    panel: SocketAddr,
+    env_trusted: Vec<IpCidr>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut seen: Option<i64> = None;
     // None até a primeira leitura, para que ela sempre apareça no log (inclusive "0 domínios",
     // que é o sintoma de CAIS_DATA apontando para o diretório errado).
     let mut domains: Option<Vec<String>> = None;
+    let mut trusted_cache: Option<Vec<IpCidr>> = None;
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
         let version = db.data_version().ok();
         if (version.is_none() || version != seen)
             && let Ok(rows) = db.routes()
@@ -395,13 +651,102 @@ async fn reload(db: Db, state: Arc<State>, certs: Option<Arc<tls::Certs>>, panel
                 }
                 domains = Some(names);
             }
+            let mut merged_trusted = env_trusted.clone();
+            if let Ok(Some(csv)) = db.setting(TRUSTED_PROXIES_KEY) {
+                for cidr in parse_trusted_proxies(&csv) {
+                    if !merged_trusted.contains(&cidr) {
+                        merged_trusted.push(cidr);
+                    }
+                }
+            }
+            *state.trusted_proxies.write().unwrap_or_else(|e| e.into_inner()) = merged_trusted.clone();
+            if trusted_cache.as_ref() != Some(&merged_trusted) {
+                if !merged_trusted.is_empty() || trusted_cache.is_some() {
+                    log!("proxy: {} proxy(ies) confiavel(is) ativo(s)", merged_trusted.len());
+                }
+                trusted_cache = Some(merged_trusted);
+            }
             seen = version;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = wait_shutdown(&mut shutdown) => return,
+        }
     }
 }
 
+/// Executa uma tarefa auxiliar isolada: se encerrar ou entrar em pânico, registra e reinicia com backoff.
+async fn supervise<F, Fut>(name: &'static str, backoff: Duration, mut shutdown: watch::Receiver<bool>, mut make: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let mut handle = tokio::spawn(make());
+        let outcome = tokio::select! {
+            res = &mut handle => Some(res),
+            _ = wait_shutdown(&mut shutdown) => None,
+        };
+        let Some(res) = outcome else {
+            if tokio::time::timeout(Duration::from_secs(1), &mut handle).await.is_err() {
+                handle.abort();
+            }
+            return;
+        };
+        if *shutdown.borrow() {
+            return;
+        }
+        match res {
+            Ok(()) => log!("proxy: tarefa {name} encerrou inesperadamente; reiniciando em {}s", backoff.as_secs()),
+            Err(e) => log!("proxy: tarefa {name} falhou ({e}); reiniciando em {}s", backoff.as_secs()),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = wait_shutdown(&mut shutdown) => return,
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log!("proxy: falha ao registrar SIGTERM ({e}); seguindo apenas com SIGINT");
+            None
+        }
+    };
+    let term = async {
+        match sigterm.as_mut() {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 pub async fn run(db: Db, cfg: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_until(db, cfg, shutdown_signal()).await
+}
+
+async fn run_until(
+    db: Db,
+    cfg: Config,
+    shutdown_trigger: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Faz o bind antes de qualquer outra coisa: porta ocupada precisa ser um erro imediato.
     let http = match &cfg.http {
         Some(addr) => Some(TcpListener::bind(addr).await.map_err(|e| format!("HTTP em {addr}: {e}"))?),
@@ -425,19 +770,38 @@ pub async fn run(db: Db, cfg: Config) -> Result<(), Box<dyn std::error::Error + 
     // (testes) o redirecionamento apontaria para o lugar errado.
     let https_on_443 = https.as_ref().and_then(|l| l.local_addr().ok()).is_some_and(|a| a.port() == 443);
     let state = State::new(certs.clone().filter(|_| https_on_443));
+    let env_trusted = std::env::var("CAIS_TRUSTED_PROXIES").map(|v| parse_trusted_proxies(&v)).unwrap_or_default();
+    if !env_trusted.is_empty() {
+        *state.trusted_proxies.write().unwrap_or_else(|e| e.into_inner()) = env_trusted.clone();
+    }
 
-    // Todas as tarefas de fundo ficam no mesmo conjunto: se qualquer uma morrer, o processo
-    // sai (e o supervisor reinicia) em vez de seguir servindo rotas congeladas.
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(reload(db, state.clone(), certs.clone(), cfg.panel));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // Tarefas auxiliares (reload/ACME) são supervisionadas com backoff e nunca derrubam o proxy.
+    let mut bg_tasks = JoinSet::new();
+    {
+        let (db, state, certs, rx) = (db, state.clone(), certs.clone(), shutdown_rx.clone());
+        let panel = cfg.panel;
+        bg_tasks.spawn(supervise("reload", SUPERVISOR_BACKOFF, rx.clone(), move || {
+            reload(db.clone(), state.clone(), certs.clone(), panel, env_trusted.clone(), rx.clone())
+        }));
+    }
+
+    let mut listener_tasks = JoinSet::new();
     if let Some(listener) = http {
         println!("proxy HTTP em {}", listener.local_addr()?);
-        tasks.spawn(serve_http(listener, state.clone()));
+        listener_tasks.spawn(serve_http(listener, state.clone(), shutdown_rx.clone()));
     }
     if let (Some(listener), Some(certs)) = (https, certs) {
         println!("proxy HTTPS em {} (certificados via {})", listener.local_addr()?, cfg.acme_url);
-        tasks.spawn(tls::run_acme(certs.clone()));
-        tasks.spawn(async move {
+        {
+            let (certs, rx) = (certs.clone(), shutdown_rx.clone());
+            bg_tasks.spawn(supervise("acme", SUPERVISOR_BACKOFF, rx.clone(), move || {
+                tls::run_acme(certs.clone(), rx.clone())
+            }));
+        }
+        let limiter = state.ip_limiter.clone();
+        let rx = shutdown_rx.clone();
+        listener_tasks.spawn(async move {
             let handler = move |req: Request<Incoming>| {
                 let state = state.clone();
                 async move {
@@ -447,13 +811,37 @@ pub async fn run(db: Db, cfg: Config) -> Result<(), Box<dyn std::error::Error + 
                     proxy(req, &state, ip, "https", sni.as_deref()).await
                 }
             };
-            if let Err(e) = tls::serve(listener, certs, handler).await {
+            if let Err(e) = tls::serve(listener, certs, limiter, rx, handler).await {
                 log!("proxy: HTTPS parou: {e}");
             }
         });
     }
-    tasks.join_next().await;
-    Err("uma das tarefas do proxy parou".into())
+
+    let unexpected_stop = tokio::select! {
+        _ = shutdown_trigger => {
+            log!("proxy: sinal de encerramento recebido; drenando conexoes por ate 10s");
+            false
+        }
+        _ = listener_tasks.join_next() => {
+            log!("proxy: um listener encerrou inesperadamente; iniciando encerramento");
+            true
+        }
+    };
+    let _ = shutdown_tx.send(true);
+    let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while listener_tasks.join_next().await.is_some() {}
+        while bg_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        log!("proxy: tempo limite de drenagem (10s) atingido; encerrando tarefas restantes");
+        listener_tasks.abort_all();
+        bg_tasks.abort_all();
+    }
+    if unexpected_stop {
+        return Err("um listener do proxy parou".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -521,7 +909,8 @@ mod tests {
         *state.routes.write().unwrap() = map.iter().map(|(h, a)| (h.to_string(), *a)).collect();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_http(listener, state.clone()));
+        let (_tx, shutdown) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state.clone(), shutdown));
         (addr, state)
     }
 
@@ -676,8 +1065,9 @@ mod tests {
         let client = test_client();
 
         let (_, body) = get(&client, proxy, "A.test:8080", &[]).await;
-        assert!(body.contains("host: A.test:8080\n"), "{body}");
-        assert!(body.contains("x-forwarded-host: A.test:8080\n"), "{body}");
+        assert!(body.contains("host: a.test\n"), "{body}");
+        assert!(body.contains("x-forwarded-host: a.test\n"), "{body}");
+        assert!(!body.contains(":8080"), "{body}");
         assert!(body.contains("x-forwarded-for: 127.0.0.1\n"), "{body}");
         assert!(body.contains("x-forwarded-proto: http\n"), "{body}");
 
@@ -687,6 +1077,8 @@ mod tests {
             ("x-real-ip", "203.0.113.9"),
             ("forwarded", "for=203.0.113.9;proto=https"),
             ("x_forwarded_for", "203.0.113.9"),
+            ("cf-connecting-ip", "203.0.113.9"),
+            ("cf-visitor", "{\"scheme\":\"https\"}"),
             ("connection", "keep-alive, x-secret-hop"),
             ("x-secret-hop", "1"),
             ("keep-alive", "timeout=5"),
@@ -713,6 +1105,8 @@ mod tests {
             "x-real-ip",
             "forwarded:",
             "x_forwarded_for",
+            "cf-connecting-ip",
+            "cf-visitor",
         ] {
             assert!(!body.contains(gone), "{gone} leaked:\n{body}");
         }
@@ -914,5 +1308,331 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("x-forwarded-proto: https\n"), "{body}");
         assert_eq!(get(&test_client(), proxy, "b.test", &[]).await.0, 421);
+    }
+
+    #[tokio::test]
+    async fn host_header_strips_client_injected_port() {
+        let a = spawn_upstream("a").await;
+        let (proxy, state) = spawn_proxy(&[("app.com", a), ("a.test", a)]).await;
+        let client = test_client();
+
+        for raw in ["app.com:1337", "App.Com.:9090"] {
+            let (status, body) = get(&client, proxy, raw, &[]).await;
+            assert_eq!(status, 200);
+            assert!(body.contains("host: app.com\n"), "{raw} -> {body}");
+            assert!(body.contains("x-forwarded-host: app.com\n"), "{raw} -> {body}");
+            assert!(!body.contains(":1337") && !body.contains(":9090"), "{body}");
+        }
+
+        // HTTP/2 sem Host header usa :authority e também remove a porta injetada.
+        let front = spawn_h2_front(state).await;
+        let io = TokioIo::new(TcpStream::connect(front).await.unwrap());
+        let (mut tx, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.unwrap();
+        tokio::spawn(conn);
+        let req = Request::get("https://A.test:8443/echo").body(Full::<Bytes>::default()).unwrap();
+        let res = tx.send_request(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.contains("host: a.test\n"), "{body}");
+        assert!(body.contains("x-forwarded-host: a.test\n"), "{body}");
+        assert!(!body.contains(":8443"), "{body}");
+    }
+
+    #[test]
+    fn ip_cidr_parses_and_matches_ipv4_and_ipv6() {
+        let cf_v4 = IpCidr::parse("173.245.48.0/20").unwrap();
+        assert!(cf_v4.contains("173.245.48.1".parse().unwrap()));
+        assert!(cf_v4.contains("173.245.63.254".parse().unwrap()));
+        assert!(cf_v4.contains("::ffff:173.245.48.10".parse().unwrap()));
+        assert!(!cf_v4.contains("173.245.64.1".parse().unwrap()));
+
+        let single = IpCidr::parse("127.0.0.1").unwrap();
+        assert!(single.contains("127.0.0.1".parse().unwrap()));
+        assert!(!single.contains("127.0.0.2".parse().unwrap()));
+
+        let cf_v6 = IpCidr::parse("2400:cb00::/32").unwrap();
+        assert!(cf_v6.contains("2400:cb00::1".parse().unwrap()));
+        assert!(!cf_v6.contains("2400:cb01::1".parse().unwrap()));
+
+        assert!(IpCidr::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
+        assert!(IpCidr::parse("::/0").unwrap().contains("2001:db8::1".parse().unwrap()));
+
+        for bad in ["", "1.2.3.4/33", "::1/129", "1.2.3.4/", "not-an-ip", "1.2.3.4/1/2"] {
+            assert_eq!(IpCidr::parse(bad), None, "{bad}");
+        }
+    }
+
+    async fn spawn_http_with_peer(state: Arc<State>, peer_ip: IpAddr) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |req| {
+                        let state = state.clone();
+                        async move { Ok::<_, Infallible>(super::proxy(req, &state, peer_ip, "http", None).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn trusted_proxies_cloudflare_headers_and_untrusted_rejection() {
+        let a = spawn_upstream("a").await;
+        let certs = tls::test_store("cf-trusted", &["a.test"], &[]);
+        let state = State::new(Some(certs.clone()));
+        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), a), ("plain.test".to_string(), a)]);
+        *state.trusted_proxies.write().unwrap() = parse_trusted_proxies("173.245.48.0/20, 2400:cb00::/32");
+
+        let trusted_v4 = spawn_http_with_peer(state.clone(), "173.245.48.5".parse().unwrap()).await;
+        let trusted_v6 = spawn_http_with_peer(state.clone(), "2400:cb00::42".parse().unwrap()).await;
+        let untrusted = spawn_http_with_peer(state.clone(), "198.51.100.88".parse().unwrap()).await;
+        let client = test_client();
+
+        // Cloudflare CIDR confiável + CF-Connecting-IP + X-Forwarded-Proto: https -> 200 sem loop 308.
+        let (status, body) = get(
+            &client,
+            trusted_v4,
+            "a.test",
+            &[
+                ("cf-connecting-ip", "198.51.100.42"),
+                ("x-forwarded-for", "198.51.100.99, 10.0.0.1"),
+                ("x-forwarded-proto", "https"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("x-forwarded-for: 198.51.100.42\n"), "{body}");
+        assert!(body.contains("x-forwarded-proto: https\n"), "{body}");
+        assert!(!body.contains("198.51.100.99") && !body.contains("cf-connecting-ip:"), "{body}");
+
+        // Fallback para X-Forwarded-For + CF-Visitor {"scheme":"https"}: ignora IP forjado à esquerda
+        // e pula hops confiáveis à direita, selecionando o IP real mais à direita não confiável.
+        let (status, body) = get(
+            &client,
+            trusted_v4,
+            "a.test",
+            &[("x-forwarded-for", "1.2.3.4, 203.0.113.15, 173.245.48.9"), ("cf-visitor", "{\"scheme\":\"https\"}")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("x-forwarded-for: 203.0.113.15\n"), "{body}");
+        assert!(body.contains("x-forwarded-proto: https\n"), "{body}");
+        assert!(!body.contains("1.2.3.4") && !body.contains("173.245.48.9") && !body.contains("cf-visitor:"), "{body}");
+
+        // Se todos os IPs do XFF forem confiáveis, cai de volta para o IP do socket.
+        let (status, body) =
+            get(&client, trusted_v4, "a.test", &[("x-forwarded-for", "173.245.48.9"), ("x-forwarded-proto", "https")])
+                .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("x-forwarded-for: 173.245.48.5\n"), "{body}");
+
+        // CIDR IPv6 confiável.
+        let (status, body) =
+            get(&client, trusted_v6, "a.test", &[("cf-connecting-ip", "2001:db8::5"), ("x-forwarded-proto", "https")])
+                .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("x-forwarded-for: 2001:db8::5\n"), "{body}");
+
+        // Remetente NÃO confiável tentando forjar Cloudflare: sofre 308 em domínio com cert...
+        let (status, _) = get(
+            &client,
+            untrusted,
+            "a.test",
+            &[
+                ("cf-connecting-ip", "1.2.3.4"),
+                ("x-forwarded-for", "1.2.3.4"),
+                ("x-forwarded-proto", "https"),
+                ("cf-visitor", "{\"scheme\":\"https\"}"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 308);
+
+        // ...e em domínio HTTP sem cert, os cabeçalhos forjados são descartados e vale o socket IP.
+        let (status, body) = get(
+            &client,
+            untrusted,
+            "plain.test",
+            &[
+                ("cf-connecting-ip", "1.2.3.4"),
+                ("x-forwarded-for", "1.2.3.4"),
+                ("x-forwarded-proto", "https"),
+                ("cf-visitor", "{\"scheme\":\"https\"}"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("x-forwarded-for: 198.51.100.88\n"), "{body}");
+        assert!(body.contains("x-forwarded-proto: http\n"), "{body}");
+        assert!(
+            !body.contains("1.2.3.4") && !body.contains("cf-connecting-ip") && !body.contains("cf-visitor"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_reads_trusted_proxies_from_sqlite() {
+        let db = Db::open(":memory:").unwrap();
+        db.set_setting(TRUSTED_PROXIES_KEY, "173.245.48.0/20, 2400:cb00::/32").unwrap();
+        let state = State::new(None);
+        let (tx, rx) = watch::channel(false);
+        let env_trusted = parse_trusted_proxies("127.0.0.1");
+        let task = tokio::spawn(reload(db, state.clone(), None, "127.0.0.1:8700".parse().unwrap(), env_trusted, rx));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let loaded = state.trusted_proxies.read().unwrap().clone();
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.iter().any(|c| c.contains("127.0.0.1".parse().unwrap())));
+        assert!(loaded.iter().any(|c| c.contains("173.245.48.10".parse().unwrap())));
+        assert!(loaded.iter().any(|c| c.contains("2400:cb00::1".parse().unwrap())));
+        tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ip_conn_limiter_blocks_above_limit_and_releases_on_drop() {
+        let limiter = IpConnLimiter::new(2);
+        let ip1: IpAddr = "198.51.100.10".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.11".parse().unwrap();
+
+        let g1 = limiter.try_acquire(ip1).unwrap();
+        let g2 = limiter.try_acquire(ip1).unwrap();
+        assert!(limiter.try_acquire(ip1).is_none());
+        let g3 = limiter.try_acquire(ip2).unwrap();
+
+        drop(g1);
+        let g4 = limiter.try_acquire(ip1).unwrap();
+        assert!(limiter.try_acquire(ip1).is_none());
+        drop((g2, g3, g4));
+        assert!(limiter.counts.lock().unwrap().is_empty());
+
+        // Integração com serve_http: limite 1 por IP bloqueia a 2ª conexão simultânea até fechar a 1ª.
+        let a = spawn_upstream("a").await;
+        let state = Arc::new(State {
+            client: HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new()),
+            routes: RwLock::new(HashMap::from([("a.test".to_string(), a)])),
+            https_redirect: None,
+            hook: RwLock::default(),
+            trusted_proxies: RwLock::default(),
+            ip_limiter: IpConnLimiter::new(1),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state, rx));
+
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(b"GET /echo HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
+        let head = read_head(&mut s1).await;
+        assert!(head.starts_with("http/1.1 200 "), "{head}");
+
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let _ = s2.write_all(b"GET /echo HTTP/1.1\r\nHost: a.test\r\n\r\n").await;
+        let mut buf = Vec::new();
+        let _ = s2.read_to_end(&mut buf).await;
+        assert!(buf.is_empty(), "segunda conexao deveria ser fechada pelo limite por IP: {buf:?}");
+
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(get(&test_client(), addr, "a.test", &[]).await.0, 200);
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn supervisor_restarts_panicking_task_and_stops_on_shutdown() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = watch::channel(false);
+
+        let runs_c = runs.clone();
+        let done_c = done.clone();
+        let sup = tokio::spawn(supervise("panic-test", Duration::from_millis(15), rx.clone(), move || {
+            let runs = runs_c.clone();
+            let done = done_c.clone();
+            let mut task_rx = rx.clone();
+            async move {
+                let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    panic!("falha simulada");
+                }
+                if n == 2 {
+                    return;
+                }
+                done.notify_one();
+                wait_shutdown(&mut task_rx).await;
+            }
+        }));
+
+        tokio::time::timeout(Duration::from_secs(2), done.notified()).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sup).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_until_graceful_shutdown_drains_inflight_and_returns_ok() {
+        // 1. Verifica que serve_http fecha novas conexões imediatamente e drena a requisição ativa.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.unwrap();
+            read_head(&mut s).await;
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndrained").await.unwrap();
+        });
+
+        let state = State::new(None);
+        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), up_addr)]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_http(listener, state, rx));
+
+        let client = test_client();
+        let req_fut = tokio::spawn(async move { get(&client, addr, "a.test", &[]).await });
+        entered_rx.await.unwrap();
+        tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!srv.is_finished());
+        assert!(TcpStream::connect(addr).await.is_err());
+
+        release_tx.send(()).unwrap();
+        let (status, body) = req_fut.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "drained");
+        srv.await.unwrap();
+
+        // 2. Verifica que proxy::run_until encerra com Ok(()) quando recebe sinal de shutdown.
+        let dir = std::env::temp_dir().join(format!("cais-proxy-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("cais.db").to_string_lossy()).unwrap();
+        let cfg = Config {
+            http: Some("127.0.0.1:0".to_string()),
+            https: None,
+            acme_url: "https://pebble.invalid/dir".to_string(),
+            acme_ca: None,
+            data_dir: dir.clone(),
+            panel: "127.0.0.1:8700".parse().unwrap(),
+        };
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+        let run_fut = tokio::spawn(run_until(db, cfg, async move {
+            let _ = sig_rx.await;
+        }));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        sig_tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), run_fut).await.unwrap().unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -51,6 +51,8 @@ pub const PROBE_FILES: &[&str] = &[
     "bun.lockb",
     "package-lock.json",
     "npm-shrinkwrap.json",
+    ".npmrc",
+    ".yarnrc.yml",
     "next.config.js",
     "next.config.mjs",
     "next.config.ts",
@@ -261,7 +263,11 @@ fn package_manager(
         }
         Ok((manager == name).then(|| version.to_string()))
     };
-    let assemble = |setup: &str, mount: &str, install: &str| format!("{setup}COPY . .\nRUN {mount}{install}\n");
+    let npmrc = read(".npmrc").is_some();
+    let assemble = |setup: &str, mount: &str, install: &str, manifests: &[&str]| {
+        let copy = manifests.join(" ");
+        format!("{setup}COPY {copy} ./\nRUN {mount}{install}\nCOPY . .\n")
+    };
 
     if let Some(lock) = read("pnpm-lock.yaml") {
         let version = match pinned("pnpm")? {
@@ -278,11 +284,16 @@ fn package_manager(
                 major.into()
             }
         };
+        let mut manifests = vec!["package.json", "pnpm-lock.yaml"];
+        if npmrc {
+            manifests.push(".npmrc");
+        }
         return Ok(Pm {
             install: assemble(
                 &format!("RUN npm install -g pnpm@{version}\n"),
                 &cache("pnpm", "/var/cache/pnpm"),
                 "pnpm install --frozen-lockfile --store-dir /var/cache/pnpm",
+                &manifests,
             ),
             run: "pnpm run",
         });
@@ -298,41 +309,83 @@ fn package_manager(
             return Err("yarn.lock do Yarn 2+ sem \"packageManager\" no package.json: declare a versão (ex.: \"packageManager\": \"yarn@4.x.y\") ou adicione um Dockerfile".into());
         }
         pinned("yarn")?;
+        let mut manifests = vec!["package.json", "yarn.lock"];
+        if berry && read(".yarnrc.yml").is_some() {
+            manifests.push(".yarnrc.yml");
+        }
+        if npmrc {
+            manifests.push(".npmrc");
+        }
         let install = match berry {
             // O linker padrão do Yarn 2+ (pnp) não cria node_modules, e o CMD é um `node` puro,
             // sem o loader do PnP: o build passaria e o container morreria ao subir. A variável
             // não mexe no yarn.lock, então o --immutable continua valendo.
-            true => assemble(&format!("{setup}ENV YARN_NODE_LINKER=node-modules\n"), "", "yarn install --immutable"),
+            true => assemble(
+                &format!("{setup}ENV YARN_NODE_LINKER=node-modules\n"),
+                "",
+                "yarn install --immutable",
+                &manifests,
+            ),
             false => assemble(
                 setup,
                 &cache("yarn", "/usr/local/share/.cache/yarn"),
                 "yarn install --frozen-lockfile --production=false",
+                &manifests,
             ),
         };
         return Ok(Pm { install, run: "yarn run" });
     }
-    if read("bun.lock").or_else(|| read("bun.lockb")).is_some() {
+    let has_bun_lock = read("bun.lock").is_some();
+    let has_bun_lockb = read("bun.lockb").is_some();
+    if has_bun_lock || has_bun_lockb {
         let version = pinned("bun")?.unwrap_or_else(|| "1".into());
         notes.push("bun.lock: o bun instala as dependências, mas o app roda com node. Se o código usa APIs do Bun, adicione um Dockerfile.".into());
+        let mut manifests = vec!["package.json"];
+        if has_bun_lock {
+            manifests.push("bun.lock");
+        }
+        if has_bun_lockb {
+            manifests.push("bun.lockb");
+        }
+        if npmrc {
+            manifests.push(".npmrc");
+        }
         return Ok(Pm {
             install: assemble(
                 &format!("RUN npm install -g bun@{version}\n"),
                 &cache("bun", "/root/.bun/install/cache"),
                 "bun install --frozen-lockfile",
+                &manifests,
             ),
             run: "bun run",
         });
     }
     pinned("npm")?;
     let mount = cache("npm", "/root/.npm");
-    if read("package-lock.json").or_else(|| read("npm-shrinkwrap.json")).is_some() {
-        return Ok(Pm { install: assemble("", &mount, "npm ci --no-audit --no-fund"), run: "npm run" });
+    let has_pkg_lock = read("package-lock.json").is_some();
+    let has_shrinkwrap = read("npm-shrinkwrap.json").is_some();
+    if has_pkg_lock || has_shrinkwrap {
+        let mut manifests = vec!["package.json"];
+        if has_pkg_lock {
+            manifests.push("package-lock.json");
+        }
+        if has_shrinkwrap {
+            manifests.push("npm-shrinkwrap.json");
+        }
+        if npmrc {
+            manifests.push(".npmrc");
+        }
+        return Ok(Pm { install: assemble("", &mount, "npm ci --no-audit --no-fund", &manifests), run: "npm run" });
     }
     notes.push(
         "nenhum lockfile no repositório: usando \"npm install\", que não é reproduzível. Faça commit do lockfile."
             .into(),
     );
-    Ok(Pm { install: assemble("", &mount, "npm install --no-audit --no-fund"), run: "npm run" })
+    let mut manifests = vec!["package.json"];
+    if npmrc {
+        manifests.push(".npmrc");
+    }
+    Ok(Pm { install: assemble("", &mount, "npm install --no-audit --no-fund", &manifests), run: "npm run" })
 }
 
 /// Só o major, e como inteiro: é o que entra em `FROM node:<major>-slim`.
@@ -470,8 +523,11 @@ mod tests {
         assert_eq!((p.kind, p.port), ("vite", 8080));
         let d = &p.dockerfile;
         assert!(d.contains("FROM node:24-slim AS build\n"));
-        assert!(d.contains("RUN npm install -g pnpm@9.15.4\nCOPY . .\n") && !d.contains("sha512"));
-        assert!(d.contains("RUN --mount=type=cache,id=cais-app-pnpm,target=/var/cache/pnpm pnpm install --frozen-lockfile --store-dir /var/cache/pnpm\n"));
+        assert!(
+            d.contains("RUN npm install -g pnpm@9.15.4\nCOPY package.json pnpm-lock.yaml ./\n")
+                && !d.contains("sha512")
+        );
+        assert!(d.contains("RUN --mount=type=cache,id=cais-app-pnpm,target=/var/cache/pnpm pnpm install --frozen-lockfile --store-dir /var/cache/pnpm\nCOPY . .\n"));
         assert!(d.contains("ENV NODE_ENV=production\nARG CAIS_DEPLOY\nRUN --mount=type=secret,id=env \\\n"));
         // Logo depois do build, e antes do estágio final: falha com mensagem clara se não há dist/index.html.
         let check = d.split_once("    pnpm run build\n").unwrap().1.split_once("\n\nFROM nginx/").unwrap().0;
@@ -562,7 +618,7 @@ mod tests {
         let d = &p.dockerfile;
         assert!(!d.contains("type=secret"), "sem script build não há passo de build");
         // O /app do estágio final é do usuário node antes do USER: o app pode gravar no próprio diretório.
-        assert!(d.contains("npm ci --no-audit --no-fund\n\nFROM node:24-slim\nWORKDIR /app\nRUN chown node:node /app\nENV NODE_ENV=production PORT=3000\nCOPY --from=build --chown=node:node /app ./\n"));
+        assert!(d.contains("npm ci --no-audit --no-fund\nCOPY . .\n\nFROM node:24-slim\nWORKDIR /app\nRUN chown node:node /app\nENV NODE_ENV=production PORT=3000\nCOPY --from=build --chown=node:node /app ./\n"));
         assert!(d.ends_with("USER node\nEXPOSE 3000\nCMD [\"node\", \"server.js\"]\n"));
         assert_eq!(d.matches("RUN chown node:node /app\n").count(), 1, "só no estágio final");
         assert!(!p.notes.iter().any(|n| n.contains("SIGTERM")));
@@ -591,9 +647,9 @@ mod tests {
         };
         let p = install(&[("package.json", API), ("yarn.lock", "# yarn lockfile v1\n")]);
         assert!(p.dockerfile.contains(
-            "command -v corepack >/dev/null || npm install -g --force corepack && corepack enable yarn\nCOPY . .\n"
+            "command -v corepack >/dev/null || npm install -g --force corepack && corepack enable yarn\nCOPY package.json yarn.lock ./\n"
         ));
-        assert!(p.dockerfile.contains("yarn install --frozen-lockfile --production=false\n"));
+        assert!(p.dockerfile.contains("yarn install --frozen-lockfile --production=false\nCOPY . .\n"));
 
         let berry = API.replacen('{', r#"{"packageManager":"yarn@4.5.3","#, 1);
         let p = install(&[("package.json", &berry), ("yarn.lock", "__metadata:\n  version: 8\n")]);
@@ -601,7 +657,7 @@ mod tests {
         // node_modules o CMD com `node` puro não sobe). O Yarn 1 não recebe a variável.
         assert!(
             p.dockerfile.contains(
-                "corepack enable yarn\nENV YARN_NODE_LINKER=node-modules\nCOPY . .\nRUN yarn install --immutable\n"
+                "corepack enable yarn\nENV YARN_NODE_LINKER=node-modules\nCOPY package.json yarn.lock ./\nRUN yarn install --immutable\nCOPY . .\n"
             ) && !p.dockerfile.contains("4.5.3")
         );
         assert!(p.dockerfile.split("\nFROM ").nth(1).unwrap().contains("YARN_NODE_LINKER"));
@@ -611,8 +667,8 @@ mod tests {
 
         let p = install(&[("package.json", VITE), ("bun.lock", "{}")]);
         assert!(
-            p.dockerfile.contains("RUN npm install -g bun@1\nCOPY . .\n")
-                && p.dockerfile.contains("bun install --frozen-lockfile\n")
+            p.dockerfile.contains("RUN npm install -g bun@1\nCOPY package.json bun.lock ./\n")
+                && p.dockerfile.contains("bun install --frozen-lockfile\nCOPY . .\n")
         );
         assert!(p.dockerfile.contains("    bun run build\n") && p.notes.iter().any(|n| n.contains("bun")));
         assert!(install(&[("package.json", VITE), ("bun.lockb", "")]).dockerfile.contains("bun install"));
@@ -754,12 +810,14 @@ mod tests {
     fn detect_only_asks_for_probe_files() {
         let asked = std::cell::RefCell::new(Vec::<String>::new());
         // Cada cenário responde None ao que não é dele, o que leva o detect por todos os ramos.
-        let scenarios: [&[(&str, &str)]; 6] = [
+        let yarn_berry_pkg = r#"{"packageManager":"yarn@4.5.3","scripts":{"start":"node server.js"}}"#;
+        let scenarios: [&[(&str, &str)]; 7] = [
             &[],
             &[("package.json", NEXT)],
             &[("package.json", NEXT), ("next.config.mts", "export default {}")],
             &[("package.json", VITE)],
             &[("package.json", API), ("bun.lockb", "")],
+            &[("package.json", yarn_berry_pkg), ("yarn.lock", "__metadata:\n")],
             &[("package.json", API), (".nvmrc", "lts/*")],
         ];
         for files in scenarios {
@@ -911,5 +969,48 @@ mod tests {
                 && !ignore.contains("Dockerfile")
                 && !ignore.lines().any(|l| l == ".env" || l == ".npmrc")
         );
+    }
+
+    #[test]
+    fn copy_manifests_runs_before_install_and_copy_all_after_install_before_build() {
+        let yarn_berry = VITE.replacen('{', r#"{"packageManager":"yarn@4.5.3","#, 1);
+        for (files, copy_line, install_needle, build_needle) in [
+            (
+                vec![("package.json", VITE), ("package-lock.json", "{}"), (".npmrc", "registry=https://r.test\n")],
+                "COPY package.json package-lock.json .npmrc ./",
+                "npm ci --no-audit --no-fund",
+                "npm run build",
+            ),
+            (
+                vec![("package.json", VITE), ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")],
+                "COPY package.json pnpm-lock.yaml ./",
+                "pnpm install --frozen-lockfile",
+                "pnpm run build",
+            ),
+            (
+                vec![
+                    ("package.json", &yarn_berry),
+                    ("yarn.lock", "__metadata:\n"),
+                    (".yarnrc.yml", "nodeLinker: node-modules\n"),
+                ],
+                "COPY package.json yarn.lock .yarnrc.yml ./",
+                "yarn install --immutable",
+                "yarn run build",
+            ),
+            (
+                vec![("package.json", VITE), ("bun.lock", "{}")],
+                "COPY package.json bun.lock ./",
+                "bun install --frozen-lockfile",
+                "bun run build",
+            ),
+        ] {
+            let p = plan(&files).unwrap();
+            assert_clean(&p);
+            let i_copy_m = p.dockerfile.find(copy_line).expect(copy_line);
+            let i_inst = p.dockerfile.find(install_needle).expect(install_needle);
+            let i_copy_all = p.dockerfile.find("COPY . .\n").expect("COPY . .");
+            let i_build = p.dockerfile.find(build_needle).expect(build_needle);
+            assert!(i_copy_m < i_inst && i_inst < i_copy_all && i_copy_all < i_build, "{}", p.dockerfile);
+        }
     }
 }

@@ -1,14 +1,20 @@
-//! SQLite embutido: schema, migrations e a fila de deploys.
+//! SQLite embutido: schema, migrations, cofre de segredos e fila de deploys.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::vault::NativeVault;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use zeroize::Zeroizing;
 
-// shortcut: uma conexão atrás de Mutex, chamadas síncronas curtas dentro do runtime async.
-// Evoluir para pool + spawn_blocking quando houver mais de um worker ou consultas lentas.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    vault: NativeVault,
+}
+
+const SENSITIVE_SETTINGS: &[&str] = &["hook_secret", "cloudflare_token"];
 
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -51,6 +57,41 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE apps ADD COLUMN auto_deploy INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE deployments ADD COLUMN kind TEXT NOT NULL DEFAULT 'deploy' CHECK (kind IN ('deploy','destroy'));
      ALTER TABLE deployments ADD COLUMN commit_sha TEXT;",
+    // 4: vault DEKs por app, build vs runtime, healthcheck/cgroups, fencing tokens e estágios.
+    "CREATE TABLE vault_deks (
+        scope TEXT PRIMARY KEY,
+        encrypted_dek TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     ALTER TABLE apps ADD COLUMN build_env TEXT NOT NULL DEFAULT '{}';
+     ALTER TABLE apps ADD COLUMN build_secrets TEXT NOT NULL DEFAULT '{}';
+     ALTER TABLE apps ADD COLUMN health_path TEXT NOT NULL DEFAULT '/';
+     ALTER TABLE apps ADD COLUMN health_timeout_secs INTEGER NOT NULL DEFAULT 60;
+     ALTER TABLE apps ADD COLUMN health_status_max INTEGER NOT NULL DEFAULT 399;
+     ALTER TABLE apps ADD COLUMN drain_secs INTEGER NOT NULL DEFAULT 5;
+     ALTER TABLE apps ADD COLUMN memory_mb INTEGER;
+     ALTER TABLE apps ADD COLUMN cpus REAL;
+     ALTER TABLE apps ADD COLUMN pids_limit INTEGER NOT NULL DEFAULT 256;
+     ALTER TABLE apps ADD COLUMN live_fence INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE deployments_new (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'deploy' CHECK (kind IN ('deploy','destroy')),
+        commit_sha TEXT,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled')),
+        stage TEXT NOT NULL DEFAULT 'queued',
+        fence_token INTEGER NOT NULL DEFAULT 0,
+        image_tag TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        started_at TEXT,
+        finished_at TEXT
+     );
+     INSERT INTO deployments_new (id, app_id, kind, commit_sha, status, stage, error, created_at, started_at, finished_at)
+     SELECT id, app_id, kind, commit_sha, status, status, error, created_at, started_at, finished_at FROM deployments;
+     DROP TABLE deployments;
+     ALTER TABLE deployments_new RENAME TO deployments;
+     CREATE INDEX deployments_status ON deployments(status, id);",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,10 +116,24 @@ pub struct App {
     pub git_token: Option<String>,
     /// Faz deploy sozinho a cada push no branch do app (webhook do GitHub).
     pub auto_deploy: bool,
+    /// Variáveis não secretas disponíveis apenas no build. Nunca saem pela API.
+    #[serde(skip)]
+    pub build_env: BTreeMap<String, String>,
+    /// Segredos disponíveis apenas no build (cifrados em repouso). Nunca saem pela API.
+    #[serde(skip)]
+    pub build_secrets: BTreeMap<String, String>,
+    pub health_path: String,
+    pub health_timeout_secs: u64,
+    pub health_status_max: u16,
+    pub drain_secs: u64,
+    pub memory_mb: Option<u64>,
+    pub cpus: Option<f64>,
+    pub pids_limit: u32,
+    pub live_fence: i64,
 }
 
-/// O que a API define de um app. `env: None` mantém as variáveis já gravadas: a API nunca
-/// devolve os valores, então quem atualiza só a imagem não tem como reenviá-los.
+/// O que a API define de um app. Campos secretos com `None` mantêm os valores gravados;
+/// `Some(&empty)` apaga.
 pub struct AppSpec<'a> {
     pub name: &'a str,
     pub source_kind: &'a str,
@@ -91,6 +146,15 @@ pub struct AppSpec<'a> {
     /// Como `env`: None mantém o token gravado; Some("") apaga.
     pub git_token: Option<&'a str>,
     pub auto_deploy: bool,
+    pub build_env: Option<&'a BTreeMap<String, String>>,
+    pub build_secrets: Option<&'a BTreeMap<String, String>>,
+    pub health_path: &'a str,
+    pub health_timeout_secs: u64,
+    pub health_status_max: u16,
+    pub drain_secs: u64,
+    pub memory_mb: Option<u64>,
+    pub cpus: Option<f64>,
+    pub pids_limit: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,13 +167,32 @@ pub struct Deployment {
     /// (só uma pista); depois do fetch passa a ser o commit realmente baixado.
     pub commit_sha: Option<String>,
     pub status: String,
+    pub stage: String,
+    pub fence_token: i64,
+    pub image_tag: Option<String>,
     pub error: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InterruptedRecovery {
+    pub failed: Vec<(i64, i64)>,
+    pub needs_cleanup: Vec<(i64, i64)>,
+}
+
+impl InterruptedRecovery {
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty() && self.needs_cleanup.is_empty()
+    }
+}
+
 type R<T> = rusqlite::Result<T>;
+
+fn vault_err(msg: String) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(msg)))
+}
 
 #[cfg(test)]
 pub fn test_spec(name: &str) -> AppSpec<'_> {
@@ -124,35 +207,90 @@ pub fn test_spec(name: &str) -> AppSpec<'_> {
         env: None,
         git_token: None,
         auto_deploy: false,
+        build_env: None,
+        build_secrets: None,
+        health_path: "/",
+        health_timeout_secs: 60,
+        health_status_max: 399,
+        drain_secs: 5,
+        memory_mb: None,
+        cpus: None,
+        pids_limit: 256,
     }
 }
 
 /// Remoção na fila ou rodando (subconsulta sobre `deployments d`, a completar com o app).
-/// Enquanto existir, o app não aceita deploy nem reconfiguração: sem isso, um deploy pedido
-/// depois do DELETE rodaria em seguida e recriaria containers de um app já apagado.
 const DESTROY_PENDING: &str =
     "SELECT 1 FROM deployments d WHERE d.kind = 'destroy' AND d.status IN ('queued','running')";
 
-const APP_COLS: &str =
-    "id, name, source_kind, source, git_ref, port, host_port, env, container, domain, upstream, git_token, auto_deploy";
-const DEP_COLS: &str = "id, app_id, status, error, created_at, started_at, finished_at, kind, commit_sha";
+const APP_SELECT_COLS: &str = "a.id, a.name, a.source_kind, a.source, a.git_ref, a.port, a.host_port, a.env, a.container, a.domain, a.upstream, a.git_token, a.auto_deploy, a.build_env, a.build_secrets, a.health_path, a.health_timeout_secs, a.health_status_max, a.drain_secs, a.memory_mb, a.cpus, a.pids_limit, a.live_fence, vd.encrypted_dek";
+const DEP_COLS: &str =
+    "id, app_id, status, error, created_at, started_at, finished_at, kind, commit_sha, stage, fence_token, image_tag";
 
-fn row_app(r: &rusqlite::Row) -> R<App> {
-    let env: String = r.get(7)?;
+fn decrypt_app_field(dek: Option<&[u8; 32]>, app_name: &str, field: &str, raw: &str) -> R<String> {
+    if NativeVault::is_encrypted(raw) {
+        let dek = dek.ok_or_else(|| vault_err(format!("DEK ausente em vault_deks para app:{app_name}")))?;
+        NativeVault::decrypt_with_dek(dek, &format!("cais:v1:app:{app_name}:{field}"), raw).map_err(vault_err)
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn row_app(vault: &NativeVault, r: &rusqlite::Row) -> R<App> {
+    let name: String = r.get(1)?;
+    let raw_env: String = r.get(7)?;
+    let raw_git_token: Option<String> = r.get(11)?;
+    let raw_build_env: String = r.get(13)?;
+    let raw_build_secrets: String = r.get(14)?;
+    let wrapped_dek: Option<String> = r.get(23)?;
+
+    let needs_dek = NativeVault::is_encrypted(&raw_env)
+        || NativeVault::is_encrypted(&raw_build_secrets)
+        || raw_git_token.as_deref().is_some_and(NativeVault::is_encrypted);
+    let dek = if needs_dek {
+        let wrapped = wrapped_dek.ok_or_else(|| vault_err(format!("DEK ausente em vault_deks para app:{name}")))?;
+        Some(Zeroizing::new(vault.unwrap_dek(&format!("app:{name}"), &wrapped).map_err(vault_err)?))
+    } else {
+        None
+    };
+
+    let env_plain = Zeroizing::new(decrypt_app_field(dek.as_deref(), &name, "env", &raw_env)?);
+    let bs_plain = Zeroizing::new(decrypt_app_field(dek.as_deref(), &name, "build_secrets", &raw_build_secrets)?);
+    let git_token = match raw_git_token {
+        Some(raw) => Some(decrypt_app_field(dek.as_deref(), &name, "git_token", &raw)?),
+        None => None,
+    };
+
+    let health_timeout_secs = u64::try_from(r.get::<_, i64>(16)?).unwrap_or(60).max(1);
+    let health_status_max = u16::try_from(r.get::<_, i64>(17)?).unwrap_or(399);
+    let drain_secs = u64::try_from(r.get::<_, i64>(18)?).unwrap_or(5);
+    let memory_mb = r.get::<_, Option<i64>>(19)?.and_then(|v| u64::try_from(v).ok());
+    let pids_limit = u32::try_from(r.get::<_, i64>(21)?).unwrap_or(256).max(16);
+
     Ok(App {
         id: r.get(0)?,
-        name: r.get(1)?,
+        name,
         source_kind: r.get(2)?,
         source: r.get(3)?,
         git_ref: r.get(4)?,
         port: r.get(5)?,
         host_port: r.get(6)?,
-        env: serde_json::from_str(&env).unwrap_or_default(),
+        env: serde_json::from_str(&env_plain).unwrap_or_default(),
         container: r.get(8)?,
         domain: r.get(9)?,
         upstream: r.get(10)?,
-        git_token: r.get(11)?,
+        git_token,
         auto_deploy: r.get(12)?,
+        build_env: serde_json::from_str(&raw_build_env).unwrap_or_default(),
+        build_secrets: serde_json::from_str(&bs_plain).unwrap_or_default(),
+        health_path: r.get(15)?,
+        health_timeout_secs,
+        health_status_max,
+        drain_secs,
+        memory_mb,
+        cpus: r.get(20)?,
+        pids_limit,
+        live_fence: r.get(22)?,
     })
 }
 
@@ -167,15 +305,29 @@ fn row_dep(r: &rusqlite::Row) -> R<Deployment> {
         finished_at: r.get(6)?,
         kind: r.get(7)?,
         commit_sha: r.get(8)?,
+        stage: r.get(9)?,
+        fence_token: r.get(10)?,
+        image_tag: r.get(11)?,
     })
 }
 
 impl Db {
-    pub fn open(path: &str) -> R<Db> {
-        Db::migrate(Connection::open(path)?)
+    pub fn open_with_vault(path: &str, vault: NativeVault) -> R<Db> {
+        Db::migrate(Connection::open(path)?, vault)
     }
 
-    fn migrate(mut conn: Connection) -> R<Db> {
+    pub fn open(path: &str) -> R<Db> {
+        let vault = if path == ":memory:" {
+            NativeVault::ephemeral()
+        } else {
+            let parent =
+                Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            NativeVault::open(parent).map_err(vault_err)?
+        };
+        Self::open_with_vault(path, vault)
+    }
+
+    fn migrate(mut conn: Connection, vault: NativeVault) -> R<Db> {
         // Painel e proxy abrem o mesmo arquivo e podem iniciar no mesmo instante.
         conn.pragma_update(None, "busy_timeout", 10_000)?;
         // A troca para WAL (só no primeiro start) devolve BUSY sem consultar o busy_timeout
@@ -189,64 +341,209 @@ impl Db {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Mantém foreign_keys OFF durante migrations que reconstroem tabelas pai (ex.: deployments)
+        // para não apagar deployment_logs em cascata ou bloquear DROP TABLE.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         loop {
             // IMMEDIATE pega a trava de escrita ANTES de ler a versão: o segundo processo
             // espera e já enxerga a migration aplicada, em vez de tentar aplicá-la de novo.
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             let Some(sql) = MIGRATIONS.get(version as usize) else { break };
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", version + 1)?;
             tx.commit()?;
         }
-        Ok(Db(Arc::new(Mutex::new(conn))))
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Db { conn: Arc::new(Mutex::new(conn)), vault })
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
         // Um panic com o lock tomado não corrompe o SQLite; seguimos com a conexão.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn setting(&self, key: &str) -> R<Option<String>> {
-        self.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
+        let raw: Option<String> =
+            self.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+        match raw {
+            Some(val) if SENSITIVE_SETTINGS.contains(&key) && NativeVault::is_encrypted(&val) => {
+                self.vault.decrypt_setting(key, &val).map(Some).map_err(vault_err)
+            }
+            other => Ok(other),
+        }
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> R<()> {
+        let stored = if SENSITIVE_SETTINGS.contains(&key) {
+            self.vault.encrypt_setting(key, value).map_err(vault_err)?
+        } else {
+            value.to_string()
+        };
         self.conn().execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
+            params![key, stored],
         )?;
         Ok(())
     }
 
-    /// Cria ou atualiza (pelo nome). Container e upstream atuais são preservados: só o
-    /// deploy os troca. Domínio já usado por outro app devolve erro de UNIQUE.
+    /// Cria ou atualiza (pelo nome). Container, upstream e live_fence atuais são preservados.
+    /// Campos secretos cifrados por app (DEK em `vault_deks`).
     pub fn upsert_app(&self, s: &AppSpec) -> R<App> {
-        let env = s.env.map(|e| serde_json::to_string(e).expect("mapa de strings sempre serializa"));
-        self.conn().query_row(
-            &format!(
-                "INSERT INTO apps (name, source_kind, source, git_ref, port, host_port, domain, env, git_token, auto_deploy)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE(?8, '{{}}'), NULLIF(?9, ''), ?10)
-                 ON CONFLICT(name) DO UPDATE SET source_kind = excluded.source_kind,
-                    source = excluded.source, git_ref = excluded.git_ref, port = excluded.port,
-                    host_port = excluded.host_port, domain = excluded.domain,
-                    env = COALESCE(?8, apps.env),
-                    git_token = CASE WHEN ?9 IS NULL THEN apps.git_token ELSE NULLIF(?9, '') END,
-                    auto_deploy = excluded.auto_deploy
-                 WHERE NOT EXISTS ({DESTROY_PENDING} AND d.app_id = apps.id)
-                 RETURNING {APP_COLS}"
-            ),
-            params![s.name, s.source_kind, s.source, s.git_ref, s.port, s.host_port, s.domain, env, s.git_token, s.auto_deploy],
-            row_app,
-        )
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing = tx
+            .query_row(
+                &format!(
+                    "SELECT {APP_SELECT_COLS} FROM apps a
+                     LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+                     WHERE a.name = ?1"
+                ),
+                [s.name],
+                |r| row_app(&self.vault, r),
+            )
+            .optional()?;
+
+        if let Some(ref cur) = existing {
+            let doomed: bool =
+                tx.query_row(&format!("SELECT EXISTS ({DESTROY_PENDING} AND d.app_id = ?1)"), [cur.id], |r| r.get(0))?;
+            if doomed {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+
+        let env_map = s.env.cloned().unwrap_or_else(|| existing.as_ref().map(|a| a.env.clone()).unwrap_or_default());
+        let build_env_map =
+            s.build_env.cloned().unwrap_or_else(|| existing.as_ref().map(|a| a.build_env.clone()).unwrap_or_default());
+        let build_secrets_map = s
+            .build_secrets
+            .cloned()
+            .unwrap_or_else(|| existing.as_ref().map(|a| a.build_secrets.clone()).unwrap_or_default());
+        let git_token_plain = match s.git_token {
+            Some("") => None,
+            Some(t) => Some(t.to_string()),
+            None => existing.as_ref().and_then(|a| a.git_token.clone()),
+        };
+
+        let scope = format!("app:{}", s.name);
+        let wrapped_dek: Option<String> =
+            tx.query_row("SELECT encrypted_dek FROM vault_deks WHERE scope = ?1", [&scope], |r| r.get(0)).optional()?;
+        let dek = Zeroizing::new(match wrapped_dek {
+            Some(w) => self.vault.unwrap_dek(&scope, &w).map_err(vault_err)?,
+            None => {
+                let dek = NativeVault::generate_dek().map_err(vault_err)?;
+                let wrapped = self.vault.wrap_dek(&scope, &dek).map_err(vault_err)?;
+                tx.execute("INSERT INTO vault_deks (scope, encrypted_dek) VALUES (?1, ?2)", params![scope, wrapped])?;
+                dek
+            }
+        });
+
+        let env_json = Zeroizing::new(serde_json::to_string(&env_map).expect("mapa de strings sempre serializa"));
+        let env_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:env", s.name), &env_json)
+            .map_err(vault_err)?;
+        let build_env_json = serde_json::to_string(&build_env_map).expect("mapa de strings sempre serializa");
+        let bs_json =
+            Zeroizing::new(serde_json::to_string(&build_secrets_map).expect("mapa de strings sempre serializa"));
+        let bs_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:build_secrets", s.name), &bs_json)
+            .map_err(vault_err)?;
+        let git_token_enc = git_token_plain
+            .as_deref()
+            .map(|t| NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:git_token", s.name), t))
+            .transpose()
+            .map_err(vault_err)?;
+
+        let (id, container, upstream, live_fence): (i64, Option<String>, Option<String>, i64) = tx.query_row(
+            "INSERT INTO apps (
+                name, source_kind, source, git_ref, port, host_port, domain, env, git_token, auto_deploy,
+                build_env, build_secrets, health_path, health_timeout_secs, health_status_max, drain_secs,
+                memory_mb, cpus, pids_limit
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(name) DO UPDATE SET
+                source_kind = excluded.source_kind,
+                source = excluded.source,
+                git_ref = excluded.git_ref,
+                port = excluded.port,
+                host_port = excluded.host_port,
+                domain = excluded.domain,
+                env = excluded.env,
+                git_token = excluded.git_token,
+                auto_deploy = excluded.auto_deploy,
+                build_env = excluded.build_env,
+                build_secrets = excluded.build_secrets,
+                health_path = excluded.health_path,
+                health_timeout_secs = excluded.health_timeout_secs,
+                health_status_max = excluded.health_status_max,
+                drain_secs = excluded.drain_secs,
+                memory_mb = excluded.memory_mb,
+                cpus = excluded.cpus,
+                pids_limit = excluded.pids_limit
+             RETURNING id, container, upstream, live_fence",
+            params![
+                s.name,
+                s.source_kind,
+                s.source,
+                s.git_ref,
+                s.port,
+                s.host_port,
+                s.domain,
+                env_enc,
+                git_token_enc,
+                s.auto_deploy,
+                build_env_json,
+                bs_enc,
+                s.health_path,
+                s.health_timeout_secs as i64,
+                s.health_status_max as i64,
+                s.drain_secs as i64,
+                s.memory_mb.map(|v| v as i64),
+                s.cpus,
+                s.pids_limit as i64,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        tx.commit()?;
+
+        Ok(App {
+            id,
+            name: s.name.to_string(),
+            source_kind: s.source_kind.to_string(),
+            source: s.source.to_string(),
+            git_ref: s.git_ref.map(str::to_string),
+            port: s.port,
+            host_port: s.host_port,
+            env: env_map,
+            container,
+            domain: s.domain.map(str::to_string),
+            upstream,
+            git_token: git_token_plain,
+            auto_deploy: s.auto_deploy,
+            build_env: build_env_map,
+            build_secrets: build_secrets_map,
+            health_path: s.health_path.to_string(),
+            health_timeout_secs: s.health_timeout_secs,
+            health_status_max: s.health_status_max,
+            drain_secs: s.drain_secs,
+            memory_mb: s.memory_mb,
+            cpus: s.cpus,
+            pids_limit: s.pids_limit,
+            live_fence,
+        })
     }
 
-    /// Apaga o app e, em cascata, seus deploys e logs.
+    /// Apaga o app, sua DEK no cofre e, em cascata, seus deploys e logs.
     pub fn delete_app(&self, id: i64) -> R<()> {
-        self.conn().execute("DELETE FROM apps WHERE id = ?1", [id])?;
-        Ok(())
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if let Some(name) =
+            tx.query_row("SELECT name FROM apps WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?
+        {
+            tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("app:{name}")])?;
+            tx.execute("DELETE FROM apps WHERE id = ?1", [id])?;
+        }
+        tx.commit()
     }
 
     /// Tabela de rotas do proxy: domínio -> upstream, só de apps que estão no ar.
@@ -264,15 +561,40 @@ impl Db {
 
     pub fn apps(&self) -> R<Vec<App>> {
         let conn = self.conn();
-        let mut st = conn.prepare(&format!("SELECT {APP_COLS} FROM apps ORDER BY name"))?;
-        st.query_map([], row_app)?.collect()
+        let mut st = conn.prepare(&format!(
+            "SELECT {APP_SELECT_COLS} FROM apps a
+             LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+             ORDER BY a.name"
+        ))?;
+        st.query_map([], |r| row_app(&self.vault, r))?.collect()
     }
 
     pub fn app(&self, id: i64) -> R<Option<App>> {
-        self.conn().query_row(&format!("SELECT {APP_COLS} FROM apps WHERE id = ?1"), [id], row_app).optional()
+        self.conn()
+            .query_row(
+                &format!(
+                    "SELECT {APP_SELECT_COLS} FROM apps a
+                     LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+                     WHERE a.id = ?1"
+                ),
+                [id],
+                |r| row_app(&self.vault, r),
+            )
+            .optional()
     }
 
-    /// Ponto de troca do deploy: a partir daqui o proxy manda o tráfego para o container novo.
+    /// Ponto de troca do deploy com fencing token monotônico: impede que um worker atrasado
+    /// sobrescreva um deploy mais novo. Retorna `false` se `live_fence >= fence_token`.
+    pub fn set_app_live_fenced(&self, id: i64, container: &str, upstream: Option<&str>, fence_token: i64) -> R<bool> {
+        let changed = self.conn().execute(
+            "UPDATE apps SET container = ?2, upstream = ?3, live_fence = ?4 WHERE id = ?1 AND live_fence < ?4",
+            params![id, container, upstream, fence_token],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Helper sem fencing mantido para compatibilidade com testes de rota/config.
+    #[cfg(test)]
     pub fn set_app_live(&self, id: i64, container: &str, upstream: Option<&str>) -> R<()> {
         self.conn()
             .execute("UPDATE apps SET container = ?2, upstream = ?3 WHERE id = ?1", params![id, container, upstream])?;
@@ -281,8 +603,6 @@ impl Db {
 
     /// Enfileira um deploy. Se o app já tem um deploy esperando na fila, devolve esse
     /// (vários pushes seguidos viram um deploy só) e passa a valer o commit mais recente.
-    /// `commit: None` = ponta do branch.
-    /// App com remoção pendente devolve `QueryReturnedNoRows` (ver `DESTROY_PENDING`).
     pub fn enqueue(&self, app_id: i64, commit: Option<&str>) -> R<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -316,15 +636,13 @@ impl Db {
     }
 
     /// Enfileira a remoção do app. Deploys que ainda esperavam na fila são cancelados; um que
-    /// já esteja rodando termina antes (o worker é único), então nunca disputam containers.
-    /// Na MESMA transação o app sai do proxy e para de seguir pushes: ele nunca fica fora do ar
-    /// sem um trabalho de remoção na fila.
+    /// já esteja rodando termina antes (cada app tem no máximo 1 deploy rodando por vez).
     pub fn enqueue_destroy(&self, app_id: i64) -> R<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("UPDATE apps SET domain = NULL, upstream = NULL, auto_deploy = 0 WHERE id = ?1", [app_id])?;
         tx.execute(
-            "UPDATE deployments SET status = 'failed', finished_at = datetime('now'),
+            "UPDATE deployments SET status = 'cancelled', stage = 'cancelled', finished_at = datetime('now'),
                 error = 'cancelado: o app foi removido'
              WHERE app_id = ?1 AND status = 'queued' AND kind = 'deploy'",
             [app_id],
@@ -350,19 +668,57 @@ impl Db {
         Ok(id)
     }
 
-    /// Pega o deploy mais antigo da fila e marca como rodando, em uma única instrução atômica.
+    /// Pega o deploy queued mais antigo cujo app não tenha nenhum outro deploy running,
+    /// incrementa o fencing token monotônico e marca como running (`stage = 'claimed'`).
     pub fn claim_next(&self) -> R<Option<Deployment>> {
-        self.conn()
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next_id: Option<i64> = tx
             .query_row(
-                &format!(
-                    "UPDATE deployments SET status = 'running', started_at = datetime('now')
-                     WHERE id = (SELECT id FROM deployments WHERE status = 'queued' ORDER BY id LIMIT 1)
-                     RETURNING {DEP_COLS}"
-                ),
+                "SELECT id FROM deployments
+                 WHERE status = 'queued'
+                   AND app_id NOT IN (SELECT app_id FROM deployments WHERE status = 'running')
+                 ORDER BY id LIMIT 1",
                 [],
-                row_dep,
+                |r| r.get(0),
             )
-            .optional()
+            .optional()?;
+        let Some(dep_id) = next_id else {
+            return Ok(None);
+        };
+        let prev_seq: i64 = tx
+            .query_row("SELECT value FROM settings WHERE key = 'deploy_fence_seq'", [], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let seq = prev_seq + 1;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('deploy_fence_seq', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [seq.to_string()],
+        )?;
+        let dep = tx.query_row(
+            &format!(
+                "UPDATE deployments
+                 SET status = 'running', stage = 'claimed', fence_token = ?2, started_at = datetime('now')
+                 WHERE id = ?1
+                 RETURNING {DEP_COLS}"
+            ),
+            params![dep_id, seq],
+            row_dep,
+        )?;
+        tx.commit()?;
+        Ok(Some(dep))
+    }
+
+    pub fn set_deploy_stage(&self, id: i64, stage: &str) -> R<()> {
+        self.conn().execute("UPDATE deployments SET stage = ?2 WHERE id = ?1", params![id, stage])?;
+        Ok(())
+    }
+
+    pub fn set_image_tag(&self, id: i64, tag: &str) -> R<()> {
+        self.conn().execute("UPDATE deployments SET image_tag = ?2 WHERE id = ?1", params![id, tag])?;
+        Ok(())
     }
 
     pub fn set_commit(&self, id: i64, sha: &str) -> R<()> {
@@ -371,52 +727,129 @@ impl Db {
     }
 
     pub fn finish(&self, id: i64, error: Option<&str>) -> R<()> {
-        let status = if error.is_some() { "failed" } else { "succeeded" };
+        let (status, stage) = if error.is_some() { ("failed", "failed") } else { ("succeeded", "succeeded") };
         self.conn().execute(
-            "UPDATE deployments SET status = ?2, error = ?3, finished_at = datetime('now')
+            "UPDATE deployments SET status = ?2, stage = ?3, error = ?4, finished_at = datetime('now')
              WHERE id = ?1 AND status = 'running'",
-            params![id, status, error],
+            params![id, status, stage, error],
         )?;
         Ok(())
     }
 
-    /// Ao iniciar: um deploy 'running' significa que o processo morreu no meio dele.
-    /// Devolve (deploy, app) de cada um, para o motor desfazer o que ficou pela metade.
-    pub fn fail_interrupted(&self) -> R<Vec<(i64, i64)>> {
-        let conn = self.conn();
-        // Uma remoção interrompida volta para a fila: remover é idempotente, e marcá-la como
-        // falha deixaria o app sem rota mas com os containers de pé.
-        conn.execute(
-            "UPDATE deployments SET status = 'queued', started_at = NULL WHERE status = 'running' AND kind = 'destroy'",
-            [],
+    pub fn finish_cancelled(&self, id: i64, reason: &str) -> R<()> {
+        self.conn().execute(
+            "UPDATE deployments SET status = 'cancelled', stage = 'cancelled', error = ?2, finished_at = datetime('now')
+             WHERE id = ?1 AND status = 'running'",
+            params![id, reason],
         )?;
-        let mut st = conn.prepare(
-            "UPDATE deployments SET status = 'failed', finished_at = datetime('now'),
-                error = 'interrompido: o cais reiniciou durante o deploy'
-             WHERE status = 'running' RETURNING id, app_id",
-        )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        Ok(())
     }
 
-    /// Porta já apontada pela rota ou fixada por algum app, mesmo com o container parado:
-    /// o Docker só segura a porta enquanto o container roda.
-    pub fn port_claimed(&self, port: u16) -> R<bool> {
-        self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM apps WHERE host_port = ?1 OR upstream = '127.0.0.1:' || ?1)",
-            [port],
-            |r| r.get(0),
-        )
+    /// Cancela deploy `queued` imediatamente ou retorna status atual (`Some("running")` etc.).
+    pub fn cancel_deployment(&self, id: i64) -> R<Option<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: Option<String> =
+            tx.query_row("SELECT status FROM deployments WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let Some(current) = status else {
+            return Ok(None);
+        };
+        if current == "queued" {
+            tx.execute(
+                "UPDATE deployments
+                 SET status = 'cancelled', stage = 'cancelled', finished_at = datetime('now'),
+                     error = 'cancelado pelo usuário'
+                 WHERE id = ?1 AND status = 'queued'",
+                [id],
+            )?;
+            tx.commit()?;
+            return Ok(Some("queued".to_string()));
+        }
+        Ok(Some(current))
+    }
+
+    /// Reserva atomicamente a próxima porta local livre na faixa `[first, last]`.
+    pub fn claim_next_port(&self, first: u16, last: u16) -> R<u16> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<String> =
+            tx.query_row("SELECT value FROM settings WHERE key = 'next_port'", [], |r| r.get(0)).optional()?;
+        let mut port = stored.and_then(|s| s.parse().ok()).filter(|p| (first..=last).contains(p)).unwrap_or(first);
+        for _ in first..=last {
+            let next = if port == last { first } else { port + 1 };
+            let claimed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM apps WHERE host_port = ?1 OR upstream = '127.0.0.1:' || ?1)",
+                [port],
+                |r| r.get(0),
+            )?;
+            if !claimed {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('next_port', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [next.to_string()],
+                )?;
+                tx.commit()?;
+                return Ok(port);
+            }
+            port = next;
+        }
+        Err(vault_err(format!("nenhuma porta local livre na faixa {first}-{last}")))
+    }
+
+    /// Ao iniciar: classifica deploys `running` de um processo morto.
+    /// Deploys que já trocaram o tráfego (`live_switched` ou `cleaning`) viram `succeeded` + `needs_cleanup`.
+    pub fn fail_interrupted(&self) -> R<InterruptedRecovery> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Uma remoção interrompida volta para a fila: remover é idempotente.
+        tx.execute(
+            "UPDATE deployments SET status = 'queued', stage = 'queued', started_at = NULL
+             WHERE status = 'running' AND kind = 'destroy'",
+            [],
+        )?;
+        let needs_cleanup = {
+            let mut st = tx.prepare(
+                "UPDATE deployments
+                 SET status = 'succeeded', stage = 'succeeded', finished_at = datetime('now')
+                 WHERE status = 'running' AND kind = 'deploy' AND stage IN ('live_switched', 'cleaning')
+                 RETURNING id, app_id",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<R<Vec<_>>>()?
+        };
+        let failed = {
+            let mut st = tx.prepare(
+                "UPDATE deployments
+                 SET status = 'failed', stage = 'failed', finished_at = datetime('now'),
+                     error = 'interrompido: o cais reiniciou durante o deploy'
+                 WHERE status = 'running'
+                 RETURNING id, app_id",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<R<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(InterruptedRecovery { failed, needs_cleanup })
     }
 
     pub fn deployment(&self, id: i64) -> R<Option<Deployment>> {
         self.conn().query_row(&format!("SELECT {DEP_COLS} FROM deployments WHERE id = ?1"), [id], row_dep).optional()
     }
 
+    pub fn log_batch(&self, deployment_id: i64, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut conn = self.conn();
+        let Ok(tx) = conn.transaction() else { return };
+        if let Ok(mut st) = tx.prepare_cached("INSERT INTO deployment_logs (deployment_id, line) VALUES (?1, ?2)") {
+            for line in lines {
+                let _ = st.execute(params![deployment_id, line]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
     pub fn log(&self, deployment_id: i64, line: &str) {
-        // Falha ao gravar log não pode derrubar o deploy.
-        let _ = self
-            .conn()
-            .execute("INSERT INTO deployment_logs (deployment_id, line) VALUES (?1, ?2)", params![deployment_id, line]);
+        self.log_batch(deployment_id, &[line.to_string()]);
     }
 
     /// Mantém os logs só dos 20 deploys mais recentes do app (o histórico de status fica).
@@ -449,13 +882,21 @@ mod tests {
     }
 
     #[test]
-    fn claim_is_fifo_and_never_returns_the_same_deploy_twice() {
+    fn claim_is_fifo_and_never_returns_two_running_for_same_app() {
         let (db, apps) = db_with_apps(2);
         let d0 = db.enqueue(apps[0], None).unwrap();
         let d1 = db.enqueue(apps[1], None).unwrap();
-        assert_eq!(db.claim_next().unwrap().unwrap().id, d0);
-        assert_eq!(db.claim_next().unwrap().unwrap().id, d1);
+        let c0 = db.claim_next().unwrap().unwrap();
+        assert_eq!((c0.id, c0.stage.as_str(), c0.fence_token), (d0, "claimed", 1));
+        // Novo deploy do app[0] não pode ser claimed enquanto d0 ainda está running.
+        let d0_next = db.enqueue(apps[0], None).unwrap();
+        let c1 = db.claim_next().unwrap().unwrap();
+        assert_eq!((c1.id, c1.fence_token), (d1, 2));
         assert!(db.claim_next().unwrap().is_none());
+
+        db.finish(d0, None).unwrap();
+        let c0_next = db.claim_next().unwrap().unwrap();
+        assert_eq!((c0_next.id, c0_next.fence_token), (d0_next, 3));
     }
 
     #[test]
@@ -464,19 +905,106 @@ mod tests {
         let first = db.enqueue(apps[0], None).unwrap();
         assert_eq!(db.enqueue(apps[0], None).unwrap(), first);
         db.claim_next().unwrap();
-        // Já está rodando: um novo pedido precisa virar um novo deploy.
         assert_ne!(db.enqueue(apps[0], None).unwrap(), first);
     }
 
     #[test]
-    fn interrupted_deploys_fail_on_boot_and_queued_ones_survive() {
-        let (db, apps) = db_with_apps(2);
-        let running = db.enqueue(apps[0], None).unwrap();
-        let queued = db.enqueue(apps[1], None).unwrap();
+    fn interrupted_deploys_classify_live_switched_separately_from_failed() {
+        let (db, apps) = db_with_apps(3);
+        let failed_dep = db.enqueue(apps[0], None).unwrap();
+        let switched_dep = db.enqueue(apps[1], None).unwrap();
+        let queued_dep = db.enqueue(apps[2], None).unwrap();
         db.claim_next().unwrap();
-        assert_eq!(db.fail_interrupted().unwrap(), [(running, apps[0])]);
-        assert_eq!(db.deployment(running).unwrap().unwrap().status, "failed");
-        assert_eq!(db.deployment(queued).unwrap().unwrap().status, "queued");
+        db.claim_next().unwrap();
+        db.set_deploy_stage(switched_dep, "live_switched").unwrap();
+
+        let rec = db.fail_interrupted().unwrap();
+        assert_eq!(rec.failed, [(failed_dep, apps[0])]);
+        assert_eq!(rec.needs_cleanup, [(switched_dep, apps[1])]);
+        assert_eq!(db.deployment(failed_dep).unwrap().unwrap().status, "failed");
+        assert_eq!(db.deployment(switched_dep).unwrap().unwrap().status, "succeeded");
+        assert_eq!(db.deployment(queued_dep).unwrap().unwrap().status, "queued");
+    }
+
+    #[test]
+    fn fencing_token_rejects_stale_live_switch() {
+        let (db, apps) = db_with_apps(1);
+        assert!(db.set_app_live_fenced(apps[0], "cais-app0-1", Some("127.0.0.1:20000"), 2).unwrap());
+        assert!(!db.set_app_live_fenced(apps[0], "cais-app0-0", Some("127.0.0.1:20001"), 2).unwrap());
+        assert!(!db.set_app_live_fenced(apps[0], "cais-app0-0", Some("127.0.0.1:20001"), 1).unwrap());
+        let app = db.app(apps[0]).unwrap().unwrap();
+        assert_eq!((app.container.as_deref(), app.live_fence), (Some("cais-app0-1"), 2));
+        assert!(db.set_app_live_fenced(apps[0], "cais-app0-2", Some("127.0.0.1:20002"), 3).unwrap());
+    }
+
+    #[test]
+    fn secrets_and_sensitive_settings_are_encrypted_in_sqlite_with_legacy_upgrade() {
+        let dir = std::env::temp_dir().join(format!("cais-db-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cais.db").to_string_lossy().into_owned();
+
+        let db = Db::open(&path).unwrap();
+        let env = BTreeMap::from([("DB_PASS".to_string(), "super-secret-db-pass".to_string())]);
+        let build_secrets = BTreeMap::from([("NPM_TOKEN".to_string(), "npm_super_secret".to_string())]);
+        let app = db
+            .upsert_app(&AppSpec {
+                git_token: Some("ghp_1234567890abcdef123456"),
+                env: Some(&env),
+                build_secrets: Some(&build_secrets),
+                ..test_spec("seguro")
+            })
+            .unwrap();
+        assert_eq!(app.env, env);
+        assert_eq!(app.build_secrets, build_secrets);
+        assert_eq!(app.git_token.as_deref(), Some("ghp_1234567890abcdef123456"));
+
+        db.set_setting("hook_secret", "whsec_segredo_hook").unwrap();
+        assert_eq!(db.setting("hook_secret").unwrap().as_deref(), Some("whsec_segredo_hook"));
+
+        // Verifica via SQLite cru que nada sensível está em texto claro.
+        {
+            let raw = Connection::open(&path).unwrap();
+            let (raw_env, raw_bs, raw_tok): (String, String, String) = raw
+                .query_row("SELECT env, build_secrets, git_token FROM apps WHERE name = 'seguro'", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert!(raw_env.starts_with("enc:v1:") && !raw_env.contains("super-secret-db-pass"));
+            assert!(raw_bs.starts_with("enc:v1:") && !raw_bs.contains("npm_super_secret"));
+            assert!(raw_tok.starts_with("enc:v1:") && !raw_tok.contains("ghp_1234567890"));
+
+            let raw_hook: String =
+                raw.query_row("SELECT value FROM settings WHERE key = 'hook_secret'", [], |r| r.get(0)).unwrap();
+            assert!(raw_hook.starts_with("enc:v1:") && !raw_hook.contains("whsec_segredo_hook"));
+
+            // Simula dado legado em claro: leitura funciona e próxima gravação recifra.
+            raw.execute(
+                "INSERT INTO apps (name, source_kind, source, env, git_token)
+                 VALUES ('legado', 'image', 'nginx', '{\"OLD\":\"plain\"}', 'ghp_legado_plain')",
+                [],
+            )
+            .unwrap();
+            raw.execute("UPDATE settings SET value = 'hook_legado_plain' WHERE key = 'hook_secret'", []).unwrap();
+        }
+
+        assert_eq!(db.setting("hook_secret").unwrap().as_deref(), Some("hook_legado_plain"));
+        db.set_setting("hook_secret", "hook_legado_plain").unwrap();
+        let legacy_app = db.apps().unwrap().into_iter().find(|a| a.name == "legado").unwrap();
+        assert_eq!(legacy_app.env.get("OLD").map(String::as_str), Some("plain"));
+        assert_eq!(legacy_app.git_token.as_deref(), Some("ghp_legado_plain"));
+
+        db.upsert_app(&test_spec("legado")).unwrap();
+        let raw = Connection::open(&path).unwrap();
+        let (re_env, re_tok): (String, String) = raw
+            .query_row("SELECT env, git_token FROM apps WHERE name = 'legado'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(re_env.starts_with("enc:v1:") && re_tok.starts_with("enc:v1:"));
+        let re_hook: String =
+            raw.query_row("SELECT value FROM settings WHERE key = 'hook_secret'", [], |r| r.get(0)).unwrap();
+        assert!(re_hook.starts_with("enc:v1:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -491,7 +1019,6 @@ mod tests {
         assert_eq!(app.container.as_deref(), Some("cais-app0-1"));
         assert_eq!(app.upstream.as_deref(), Some("127.0.0.1:20000"));
         assert_eq!(app.env, env);
-        // Atualizar sem mandar env não pode apagar os segredos; mandar {} apaga.
         let kept = db.upsert_app(&AppSpec { source: "nginx:3", ..test_spec("app0") }).unwrap();
         assert_eq!((kept.env, kept.source.as_str()), (env, "nginx:3"));
         let empty = BTreeMap::new();
@@ -503,14 +1030,11 @@ mod tests {
     fn routes_list_only_live_apps_with_domain_and_domains_are_unique() {
         let (db, apps) = db_with_apps(2);
         db.upsert_app(&AppSpec { domain: Some("a.exemplo.com"), ..test_spec("app0") }).unwrap();
-        // Tem domínio mas ainda não subiu: sem rota.
         assert!(db.routes().unwrap().is_empty());
         db.set_app_live(apps[0], "cais-app0-1", Some("127.0.0.1:20000")).unwrap();
         db.set_app_live(apps[1], "cais-app1-2", Some("127.0.0.1:20001")).unwrap();
         assert_eq!(db.routes().unwrap(), [("a.exemplo.com".to_string(), "127.0.0.1:20000".to_string())]);
-        // Dois apps não podem disputar o mesmo domínio.
         assert!(db.upsert_app(&AppSpec { domain: Some("a.exemplo.com"), ..test_spec("app1") }).is_err());
-        // Tirar o domínio remove a rota na hora.
         db.upsert_app(&test_spec("app0")).unwrap();
         assert!(db.routes().unwrap().is_empty());
     }
@@ -523,15 +1047,13 @@ mod tests {
         assert_eq!(db.deployment(first).unwrap().unwrap().commit_sha.as_deref(), Some("bbb"));
         let destroy = db.enqueue_destroy(apps[0]).unwrap();
         assert_eq!(db.enqueue_destroy(apps[0]).unwrap(), destroy);
-        assert_eq!(db.deployment(first).unwrap().unwrap().status, "failed");
-        // Com a remoção pendente o app não aceita deploy nem reconfiguração, e já saiu do proxy.
+        assert_eq!(db.deployment(first).unwrap().unwrap().status, "cancelled");
         assert!(matches!(db.enqueue(apps[0], None), Err(rusqlite::Error::QueryReturnedNoRows)));
         assert!(matches!(db.upsert_app(&test_spec("app0")), Err(rusqlite::Error::QueryReturnedNoRows)));
         let doomed = db.app(apps[0]).unwrap().unwrap();
         assert_eq!((doomed.domain, doomed.upstream, doomed.auto_deploy), (None, None, false));
         let claimed = db.claim_next().unwrap().unwrap();
         assert_eq!((claimed.id, claimed.kind.as_str()), (destroy, "destroy"));
-        // Reinício no meio da remoção: ela volta para a fila em vez de virar falha.
         assert!(db.fail_interrupted().unwrap().is_empty());
         assert_eq!(db.deployment(destroy).unwrap().unwrap().status, "queued");
         db.delete_app(apps[0]).unwrap();
@@ -547,12 +1069,9 @@ mod tests {
         assert_eq!(kept.git_token.as_deref(), Some("tok"));
         let cleared = db.upsert_app(&AppSpec { git_token: Some(""), ..test_spec("app0") }).unwrap();
         assert_eq!((cleared.git_token, cleared.auto_deploy), (None, false));
-        // O token nunca aparece na serialização que a API devolve.
         assert!(!serde_json::to_string(&set).unwrap().contains("tok"));
     }
 
-    /// Painel e proxy iniciando juntos: nenhum pode morrer com "database is locked" nem
-    /// aplicar a mesma migration duas vezes ("duplicate column name").
     #[test]
     fn concurrent_first_start_on_the_same_file() {
         let dir = std::env::temp_dir().join(format!("cais-db-race-{}", std::process::id()));
@@ -560,13 +1079,14 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("cais.db").to_string_lossy().into_owned();
+            let vault = NativeVault::open(&dir).unwrap();
             let barrier = Arc::new(std::sync::Barrier::new(4));
             let handles: Vec<_> = (0..4)
                 .map(|_| {
-                    let (path, barrier) = (path.clone(), barrier.clone());
+                    let (path, vault, barrier) = (path.clone(), vault.clone(), barrier.clone());
                     std::thread::spawn(move || {
                         barrier.wait();
-                        Db::open(&path).map(|db| db.apps().map(|a| a.len()))
+                        Db::open_with_vault(&path, vault).map(|db| db.apps().map(|a| a.len()))
                     })
                 })
                 .collect();
@@ -579,29 +1099,60 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_a_database_created_before_domains_existed() {
+    fn upgrades_database_with_deployments_and_logs_from_v1_to_v4() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(MIGRATIONS[0]).unwrap();
-        conn.execute_batch("INSERT INTO apps (name, source_kind, source) VALUES ('velho', 'image', 'nginx')").unwrap();
+        conn.execute_batch(
+            "INSERT INTO apps (name, source_kind, source) VALUES ('velho', 'image', 'nginx');
+             INSERT INTO deployments (app_id, status) VALUES (1, 'succeeded');
+             INSERT INTO deployment_logs (deployment_id, line) VALUES (1, 'log antigo');",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
-        let db = Db::migrate(conn).unwrap();
+        let db = Db::migrate(conn, NativeVault::ephemeral()).unwrap();
         let app = &db.apps().unwrap()[0];
-        assert_eq!((app.name.as_str(), &app.domain, &app.upstream), ("velho", &None, &None));
+        assert_eq!((app.name.as_str(), &app.domain, &app.upstream, app.pids_limit), ("velho", &None, &None, 256));
+        let dep = db.deployment(1).unwrap().unwrap();
+        assert_eq!((dep.status.as_str(), dep.stage.as_str(), dep.fence_token), ("succeeded", "succeeded", 0));
+        assert_eq!(db.logs_after(1, 0).unwrap(), [(1, "log antigo".to_string())]);
+        // Garante que FK cascade continua ativo após reconstrução de deployments.
+        db.delete_app(app.id).unwrap();
+        assert!(db.deployment(1).unwrap().is_none());
+        assert!(db.logs_after(1, 0).unwrap().is_empty());
     }
 
     #[test]
-    fn prune_keeps_logs_of_the_20_newest_deploys() {
+    fn prune_keeps_logs_of_the_20_newest_deploys_and_batches_work() {
         let (db, apps) = db_with_apps(1);
         let mut ids = Vec::new();
         for _ in 0..22 {
             let id = db.enqueue(apps[0], None).unwrap();
             db.claim_next().unwrap();
-            db.log(id, "linha");
+            db.log_batch(id, &["l1".to_string(), "l2".to_string()]);
             db.finish(id, None).unwrap();
             ids.push(id);
         }
-        assert_eq!(db.prune_logs(apps[0]).unwrap(), 2);
+        assert_eq!(db.prune_logs(apps[0]).unwrap(), 4);
         assert!(db.logs_after(ids[1], 0).unwrap().is_empty());
-        assert_eq!(db.logs_after(ids[2], 0).unwrap().len(), 1);
+        assert_eq!(db.logs_after(ids[2], 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cancel_deployment_and_claim_next_port_behave_atomically() {
+        let (db, apps) = db_with_apps(1);
+        let q = db.enqueue(apps[0], None).unwrap();
+        assert_eq!(db.cancel_deployment(q).unwrap().as_deref(), Some("queued"));
+        assert_eq!(db.deployment(q).unwrap().unwrap().status, "cancelled");
+        assert_eq!(db.cancel_deployment(q).unwrap().as_deref(), Some("cancelled"));
+        assert!(db.cancel_deployment(9999).unwrap().is_none());
+
+        let r = db.enqueue(apps[0], None).unwrap();
+        db.claim_next().unwrap();
+        assert_eq!(db.cancel_deployment(r).unwrap().as_deref(), Some("running"));
+
+        assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20000);
+        assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20001);
+        assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20002);
+        assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20000);
     }
 }
