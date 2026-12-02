@@ -1,0 +1,358 @@
+import { useCallback, useEffect, useState } from "preact/hooks";
+import type { JSX } from "preact";
+import { apiFetch, apiJson, extractArray } from "../../api";
+import { Icon } from "../Icon";
+import { pushToast } from "../Toast";
+import { useI18n } from "../../i18n";
+import type { AppView, SharedEnv } from "../../types";
+
+type EnvCategory = "runtime" | "build_env" | "build_secrets";
+
+function parseDotEnv(raw: string): { pairs: Record<string, string>; badLine: string | null } {
+  const pairs: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const noExport = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
+    const eq = noExport.indexOf("=");
+    if (eq <= 0) return { pairs: {}, badLine: trimmed };
+    const key = noExport.slice(0, eq).trim();
+    let val = noExport.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return { pairs: {}, badLine: trimmed };
+    pairs[key] = val;
+  }
+  return { pairs, badLine: null };
+}
+
+export function TabEnv({
+  app,
+  onUpdated,
+}: {
+  app: AppView;
+  onUpdated: (app: AppView) => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  const [cat, setCat] = useState<EnvCategory>("runtime");
+  const [newKey, setNewKey] = useState("");
+  const [newVal, setNewVal] = useState("");
+  const [bulkText, setBulkText] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const [sharedEnvs, setSharedEnvs] = useState<SharedEnv[]>([]);
+  const [sharedKey, setSharedKey] = useState("");
+  const [sharedVal, setSharedVal] = useState("");
+  const [sharedScope, setSharedScope] = useState("global");
+
+  const loadShared = useCallback(async () => {
+    try {
+      const res = await apiFetch<unknown>("/api/shared-envs");
+      setSharedEnvs(extractArray<SharedEnv>(res, ["shared_envs"]));
+    } catch {
+      // ignore if empty/unimplemented
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadShared();
+  }, [loadShared]);
+
+  const currentKeys =
+    cat === "runtime"
+      ? app.env_keys
+      : cat === "build_env"
+        ? app.build_env_keys
+        : app.build_secret_keys;
+
+  const applyVars = async (pairs: Record<string, string>) => {
+    setSaving(true);
+    try {
+      let updated: AppView;
+      if (cat === "runtime") {
+        updated = await apiJson<AppView>("PATCH", `/api/apps/${app.id}/env`, { set: pairs });
+      } else {
+        updated = await apiJson<AppView>("PATCH", `/api/apps/${app.id}`, { [cat]: pairs });
+      }
+      pushToast("success", t("common.saved"));
+      onUpdated(updated);
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddSingle = async (e: Event) => {
+    e.preventDefault();
+    if (!newKey.trim()) return;
+    await applyVars({ [newKey.trim()]: newVal });
+    setNewKey("");
+    setNewVal("");
+  };
+
+  const handleBulkApply = async () => {
+    const { pairs, badLine } = parseDotEnv(bulkText);
+    if (badLine) {
+      pushToast("error", t("appEnv.bulkInvalid", { line: badLine }));
+      return;
+    }
+    if (Object.keys(pairs).length === 0) {
+      pushToast("error", t("appEnv.bulkEmpty"));
+      return;
+    }
+    await applyVars(pairs);
+    setBulkText("");
+  };
+
+  const handleUnset = async (key: string) => {
+    if (cat !== "runtime" && currentKeys.length > 1 && !window.confirm(t("common.confirmDelete", { name: key }))) {
+      return;
+    }
+    setSaving(true);
+    try {
+      let updated: AppView;
+      if (cat === "runtime") {
+        updated = await apiJson<AppView>("PATCH", `/api/apps/${app.id}/env`, { unset: [key] });
+      } else {
+        // PatchField replace clear when removing all or setting empty
+        updated = await apiJson<AppView>("PATCH", `/api/apps/${app.id}`, { [cat]: {} });
+      }
+      pushToast("success", t("common.deleted"));
+      onUpdated(updated);
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateShared = async (e: Event) => {
+    e.preventDefault();
+    if (!sharedKey.trim()) return;
+    try {
+      const normalizedScope =
+        sharedScope === "project"
+          ? "project:1"
+          : sharedScope === "environment"
+            ? app.environment_id
+              ? `env:${app.environment_id}`
+              : "env:1"
+            : sharedScope;
+      await apiJson("POST", "/api/shared-envs", {
+        key: sharedKey.trim(),
+        value: sharedVal,
+        scope: normalizedScope,
+        is_secret: true,
+      });
+      pushToast("success", t("common.created"));
+      setSharedKey("");
+      setSharedVal("");
+      void loadShared();
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    }
+  };
+
+  const handleDeleteShared = async (id: number) => {
+    try {
+      await apiJson("DELETE", `/api/shared-envs/${id}`);
+      pushToast("success", t("common.deleted"));
+      void loadShared();
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    }
+  };
+
+  return (
+    <div class="stack">
+      <div class="notice notice-warn row">
+        <Icon name="lock" size={16} />
+        <span>{t("appEnv.securityNotice")}</span>
+      </div>
+
+      <div class="tabs" style={{ marginBottom: "4px" }}>
+        <button
+          type="button"
+          class={`tab-btn${cat === "runtime" ? " active" : ""}`}
+          onClick={() => setCat("runtime")}
+        >
+          {t("appEnv.runtimeTab")} ({app.env_keys.length})
+        </button>
+        <button
+          type="button"
+          class={`tab-btn${cat === "build_env" ? " active" : ""}`}
+          onClick={() => setCat("build_env")}
+        >
+          {t("appEnv.buildPublicTab")} ({app.build_env_keys.length})
+        </button>
+        <button
+          type="button"
+          class={`tab-btn${cat === "build_secrets" ? " active" : ""}`}
+          onClick={() => setCat("build_secrets")}
+        >
+          {t("appEnv.buildSecretTab")} ({app.build_secret_keys.length})
+        </button>
+      </div>
+
+      <div class="grid-2">
+        <div class="card stack">
+          <h3 class="card-title">{t("appEnv.currentKeys", { count: currentKeys.length })}</h3>
+          <form class="row" onSubmit={handleAddSingle}>
+            <input
+              class="input mono"
+              style={{ flex: "1 1 130px" }}
+              required
+              placeholder={t("appEnv.keyPlaceholder")}
+              value={newKey}
+              onInput={(e) => setNewKey((e.target as HTMLInputElement).value)}
+            />
+            <input
+              class="input mono"
+              style={{ flex: "1.4 1 150px" }}
+              type="password"
+              placeholder={t("appEnv.valuePlaceholder")}
+              value={newVal}
+              onInput={(e) => setNewVal((e.target as HTMLInputElement).value)}
+            />
+            <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
+              {t("appEnv.addVar")}
+            </button>
+          </form>
+
+          {currentKeys.length === 0 ? (
+            <p class="muted" style={{ margin: 0 }}>
+              {t("appEnv.noKeys")}
+            </p>
+          ) : (
+            <div class="table-wrap">
+              <table class="table">
+                <tbody>
+                  {currentKeys.map((k) => (
+                    <tr key={k}>
+                      <td class="mono" style={{ fontWeight: 600 }}>
+                        {k}
+                      </td>
+                      <td class="muted mono" style={{ fontSize: "12px" }}>
+                        {t("appEnv.valueHidden")}
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon btn-sm"
+                          disabled={saving}
+                          aria-label={t("common.delete")}
+                          onClick={() => void handleUnset(k)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div class="card stack">
+          <h3 class="card-title">{t("appEnv.bulkTitle")}</h3>
+          <textarea
+            class="textarea mono"
+            style={{ minHeight: "170px" }}
+            placeholder={t("appEnv.bulkPlaceholder")}
+            value={bulkText}
+            onInput={(e) => setBulkText((e.target as HTMLTextAreaElement).value)}
+          />
+          <div class="row" style={{ justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={saving || !bulkText.trim()}
+              onClick={() => void handleBulkApply()}
+            >
+              {t("appEnv.bulkApply")}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <h3 class="card-title">{t("appEnv.sharedTitle")}</h3>
+        <form class="row" onSubmit={handleCreateShared}>
+          <input
+            class="input mono"
+            style={{ flex: "1 1 160px" }}
+            required
+            placeholder={t("appEnv.keyPlaceholder")}
+            value={sharedKey}
+            onInput={(e) => setSharedKey((e.target as HTMLInputElement).value)}
+          />
+          <input
+            class="input mono"
+            style={{ flex: "1.4 1 180px" }}
+            type="password"
+            required
+            placeholder={t("appEnv.valuePlaceholder")}
+            value={sharedVal}
+            onInput={(e) => setSharedVal((e.target as HTMLInputElement).value)}
+          />
+          <select
+            class="select"
+            style={{ flex: "0 1 150px" }}
+            value={sharedScope}
+            onChange={(e) => setSharedScope((e.target as HTMLSelectElement).value)}
+          >
+            <option value="global">{t("appEnv.scopeGlobal")}</option>
+            <option value="project">{t("appEnv.scopeProject")}</option>
+            <option value="environment">{t("appEnv.scopeEnv")}</option>
+          </select>
+          <button type="submit" class="btn btn-sm">
+            <Icon name="plus" size={14} />
+            <span>{t("appEnv.addShared")}</span>
+          </button>
+        </form>
+
+        {sharedEnvs.length === 0 ? (
+          <p class="muted" style={{ margin: 0 }}>
+            {t("appEnv.noShared")}
+          </p>
+        ) : (
+          <div class="table-wrap">
+            <table class="table">
+              <tbody>
+                {sharedEnvs.map((item) => (
+                  <tr key={item.id}>
+                    <td class="mono" style={{ fontWeight: 600 }}>
+                      {item.key}
+                    </td>
+                    <td>
+                      <span class="badge">{item.scope || "global"}</span>
+                    </td>
+                    <td class="muted mono" style={{ fontSize: "12px" }}>
+                      {t("appEnv.valueHidden")}
+                    </td>
+                    <td style={{ textAlign: "right" }}>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-icon btn-sm"
+                        aria-label={t("common.delete")}
+                        onClick={() => void handleDeleteShared(item.id)}
+                      >
+                        <Icon name="trash" size={14} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

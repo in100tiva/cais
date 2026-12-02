@@ -12,8 +12,9 @@ publish = false
 [dependencies]
 aes-gcm = "0.10"
 aho-corasick = "1.1"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.22"
+flate2 = "1"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 http-body-util = "0.1.5"
@@ -21,11 +22,13 @@ hyper = { version = "1.13.0", features = ["http1", "http2", "server", "client"] 
 hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "server-auto", "http1", "http2"] }
 # default-features = false nestas quatro mantém o aws-lc-rs fora (exigiria cmake/nasm): só ring.
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+mime_guess = "2"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+rust-embed = "8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"

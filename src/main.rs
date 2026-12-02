@@ -16,14 +16,23 @@ macro_rules! log {
 }
 
 mod api;
+mod backups;
 mod buildplan;
 mod cli;
+mod compose;
+mod cron;
+mod databases;
 mod db;
 mod deploy;
 mod gitfetch;
 mod hook;
+mod notify;
 mod proxy;
+mod s3;
+mod scheduler;
+mod templates;
 mod tls;
+mod totp;
 mod vault;
 
 use std::collections::HashMap;
@@ -221,6 +230,7 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
     let admin_token_hash = Arc::new(RwLock::new(db.setting(api::TOKEN_HASH_KEY)?));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_count: usize = env_or("CAIS_WORKERS", "3").parse().unwrap_or(3).clamp(1, 16);
+    let notify_throttle = notify::NotifyThrottle::new(std::time::Duration::from_secs(120));
 
     let ctx = deploy::Ctx {
         db,
@@ -230,12 +240,17 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
         cancellations: Arc::new(Mutex::new(HashMap::new())),
         shutdown: shutdown_rx,
         admin_token_hash,
+        notify_throttle: notify_throttle.clone(),
     };
     // A recuperação termina antes de os workers pegarem o próximo deploy da fila.
     let worker_ctx = ctx.clone();
     let workers_handle = tokio::spawn(async move {
         deploy::recover_interrupted(&worker_ctx, &interrupted).await;
         deploy::workers(worker_ctx, worker_count).await;
+    });
+    let sched_ctx = ctx.clone();
+    let scheduler_handle = tokio::spawn(async move {
+        scheduler::run(sched_ctx, notify_throttle).await;
     });
 
     if !addr.ip().is_loopback() {
@@ -247,7 +262,10 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
     axum::serve(listener, api::router(ctx).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))
         .await?;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), workers_handle).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let _ = tokio::join!(workers_handle, scheduler_handle);
+    })
+    .await;
     Ok(())
 }
 

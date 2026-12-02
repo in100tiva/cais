@@ -60,9 +60,49 @@ pub const PROBE_FILES: &[&str] = &[
     "next.config.mts",
 ];
 
+#[derive(Debug, Default, Clone)]
+pub struct DetectOpts<'a> {
+    pub build_pack: &'a str,
+    pub publish_directory: Option<&'a str>,
+}
+
+/// Decide se o build deve usar o `railpack` CLI + `docker buildx` conforme `build_pack` e disponibilidade.
+pub fn should_use_railpack(build_pack: &str, auto_err: Option<&str>, railpack_available: bool) -> Result<bool, String> {
+    match build_pack {
+        "railpack" => {
+            if railpack_available {
+                Ok(true)
+            } else {
+                Err("build_pack 'railpack' selecionado, mas o binário 'railpack' não está instalado no servidor".into())
+            }
+        }
+        "auto" if auto_err.is_some() && railpack_available => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// Normaliza e valida um subdiretório relativo seguro (`base_directory` / `publish_directory`).
+/// String vazia ou `"."` retorna `Ok("")` (raiz do repositório).
+pub fn safe_subpath(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 128 || trimmed.starts_with('/') || trimmed.contains("..") {
+        return Err("caminho relativo inválido (não pode começar com '/' nem conter '..')".into());
+    }
+    let ok = trimmed.split('/').all(|seg| {
+        !seg.is_empty() && seg != "." && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    if !ok {
+        return Err("caminho relativo inválido (use apenas letras, números, '-', '_', '.' e '/')".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug)]
 pub struct Plan {
-    /// "next" | "vite" | "node"
+    /// "next" | "next-export" | "vite" | "node" | "static"
     pub kind: &'static str,
     pub dockerfile: String,
     /// (caminho relativo à raiz do clone, conteúdo)
@@ -79,7 +119,16 @@ pub struct Plan {
 /// `cache_scope` identifica o app e entra no id de todo cache mount do BuildKit. Os ids são
 /// globais no host e o install roda os scripts do repositório como root com o cache montado
 /// para escrita: com um id só, quem faz push no app A envenenaria as dependências do app B.
+#[cfg(test)]
 pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Result<Plan, String> {
+    detect_with_opts(read, cache_scope, &DetectOpts::default())
+}
+
+pub fn detect_with_opts(
+    read: &dyn Fn(&str) -> Option<String>,
+    cache_scope: &str,
+    opts: &DetectOpts<'_>,
+) -> Result<Plan, String> {
     // O escopo vira texto de uma linha RUN: só o alfabeto que não significa nada para o
     // Dockerfile nem para o shell, mesmo que quem chama já tenha validado o nome do app.
     let scope_ok = (1..=64).contains(&cache_scope.len())
@@ -89,7 +138,7 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     }
     let unsupported = |why: &str| {
         format!(
-            "{why}. O cais só gera Dockerfile para Next.js, Vite (site estático) e API Node com script \"start\"; \
+            "{why}. O cais só gera Dockerfile para Next.js, Vite (site estático), sites estáticos e API Node com script \"start\"; \
              para qualquer outra stack, adicione um Dockerfile na raiz do repositório."
         )
     };
@@ -98,7 +147,28 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     if read("Dockerfile.dockerignore").is_some() {
         return Err(unsupported("o repositório tem Dockerfile.dockerignore mas não tem Dockerfile"));
     }
-    let raw = read("package.json").ok_or_else(|| unsupported("o repositório não tem Dockerfile nem package.json"))?;
+
+    let pub_dir = match opts.publish_directory {
+        Some(p) => safe_subpath(p)?,
+        None => String::new(),
+    };
+    let pub_copy_src = if pub_dir.is_empty() { ".".to_string() } else { pub_dir.clone() };
+
+    let raw_pkg = read("package.json");
+    if opts.build_pack == "static" && raw_pkg.is_none() {
+        let d = format!(
+            "# syntax=docker/dockerfile:1\n# Gerado pelo cais: site estatico puro.\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --chown=101:101 {pub_copy_src} /usr/share/nginx/html\nEXPOSE 8080\n"
+        );
+        return Ok(Plan {
+            kind: "static",
+            dockerfile: d,
+            extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+            port: 8080,
+            notes: vec![format!("Site estático puro: servindo '{pub_copy_src}' via nginx sem root.")],
+        });
+    }
+
+    let raw = raw_pkg.ok_or_else(|| unsupported("o repositório não tem Dockerfile nem package.json"))?;
     let pkg: Value = serde_json::from_str(&raw).map_err(|e| format!("package.json inválido: {e}"))?;
     let has = |dep: &str| ["dependencies", "devDependencies"].iter().any(|k| pkg[*k].get(dep).is_some());
     let script = |name: &str| pkg["scripts"][name].as_str().filter(|s| !s.trim().is_empty());
@@ -107,6 +177,19 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     };
 
     let mut notes = Vec::new();
+    if opts.build_pack == "static" && script("build").is_none() {
+        let d = format!(
+            "# syntax=docker/dockerfile:1\n# Gerado pelo cais: site estatico puro.\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --chown=101:101 {pub_copy_src} /usr/share/nginx/html\nEXPOSE 8080\n"
+        );
+        return Ok(Plan {
+            kind: "static",
+            dockerfile: d,
+            extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+            port: 8080,
+            notes: vec![format!("Site estático puro: servindo '{pub_copy_src}' via nginx sem root.")],
+        });
+    }
+
     let node = node_major(&pkg, read, &mut notes);
     let pm = package_manager(&pkg, read, cache_scope, &mut notes)?;
 
@@ -115,16 +198,44 @@ pub fn detect(read: &dyn Fn(&str) -> Option<String>, cache_scope: &str) -> Resul
     );
     let build = format!("ENV NODE_ENV=production\n{BUILD_ENV}    {} build\n", pm.run);
 
+    if opts.build_pack == "static" {
+        let out_dir = if pub_dir.is_empty() { "dist" } else { pub_dir.as_str() };
+        d += &pm.install;
+        d += &build;
+        d += &format!(
+            "RUN test -d {out_dir} || {{ echo 'cais: o build estatico nao gerou o diretorio esperado'; exit 1; }}\n\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --from=build --chown=101:101 /app/{out_dir} /usr/share/nginx/html\nEXPOSE 8080\n"
+        );
+        return Ok(Plan {
+            kind: "static",
+            dockerfile: d,
+            extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+            port: 8080,
+            notes: vec![format!("Build estático: servindo '/app/{out_dir}' via nginx sem root.")],
+        });
+    }
+
     if has("next") {
         need_build("Next.js")?;
         let config = NEXT_CONFIGS.iter().find_map(|f| read(f));
         let output = next_output(config.as_deref().unwrap_or(""));
-        if output == Some("export") {
-            return Err(unsupported("Next.js com output: 'export' (site estático)"));
-        }
         d += "ENV NEXT_TELEMETRY_DISABLED=1\n";
         d += &pm.install;
         d += &build;
+        if output == Some("export") {
+            let out_dir = if pub_dir.is_empty() { "out" } else { pub_dir.as_str() };
+            d += &format!(
+                "RUN test -f {out_dir}/index.html || {{ echo 'cais: next export nao gerou {out_dir}/index.html (verifique output: export ou adicione um Dockerfile)'; exit 1; }}\n\nFROM nginx/nginx-unprivileged:stable-alpine\nCOPY --chmod=644 {NGINX_CONF} /etc/nginx/conf.d/default.conf\nCOPY --from=build --chown=101:101 /app/{out_dir} /usr/share/nginx/html\nEXPOSE 8080\n"
+            );
+            notes.push("Next.js com output: \"export\": servido como site estático pelo nginx sem root.".into());
+            notes.push("variáveis NEXT_PUBLIC_* são lidas no build e ficam gravadas no JavaScript público: mudou o valor, refaça o deploy; nunca ponha segredo nelas.".into());
+            return Ok(Plan {
+                kind: "next-export",
+                dockerfile: d,
+                extra_files: vec![(NGINX_CONF.to_string(), NGINX.to_string())],
+                port: 8080,
+                notes,
+            });
+        }
         if output == Some("standalone") {
             // O `cp` é o da documentação do Next: o server.js mínimo não leva public/ nem .next/static.
             d += "RUN test -f .next/standalone/server.js || { echo 'cais: .next/standalone/server.js nao foi gerado (monorepo ou outputFileTracingRoot?): adicione um Dockerfile'; exit 1; }; \\\n    cp -r .next/static .next/standalone/.next/ && if [ -d public ]; then cp -r public .next/standalone/; fi\n";
@@ -512,7 +623,8 @@ mod tests {
             assert!(line.is_ascii() && !line.contains("curl") && !line.contains("evil"), "{line:?}");
         }
         assert!(p.dockerfile.starts_with("# syntax=docker/dockerfile:1\n"));
-        assert_eq!(p.dockerfile.matches("\nFROM ").count(), 2);
+        let stages = p.dockerfile.matches("\nFROM ").count();
+        assert!(stages == 2 || (p.kind == "static" && stages == 1), "estágios inesperados: {stages}");
     }
 
     #[test]
@@ -607,7 +719,11 @@ mod tests {
         assert_eq!(next_output("/*\n * output: 'standalone'\n */\nexport default {}"), None);
         assert_eq!(next_output("export default { output: process.env.X }"), None);
         let export = [("package.json", NEXT), ("next.config.js", "module.exports = { output: 'export' }")];
-        assert!(plan(&export).unwrap_err().contains("adicione um Dockerfile"));
+        let p = plan(&export).unwrap();
+        assert_clean(&p);
+        assert_eq!((p.kind, p.port), ("next-export", 8080));
+        assert!(p.dockerfile.contains("COPY --from=build --chown=101:101 /app/out /usr/share/nginx/html\n"));
+        assert!(p.dockerfile.contains("FROM nginx/nginx-unprivileged:stable-alpine\n"));
     }
 
     #[test]
@@ -1012,5 +1128,39 @@ mod tests {
             let i_build = p.dockerfile.find(build_needle).expect(build_needle);
             assert!(i_copy_m < i_inst && i_inst < i_copy_all && i_copy_all < i_build, "{}", p.dockerfile);
         }
+    }
+
+    #[test]
+    fn static_pure_and_static_with_build_and_railpack_and_subpath() {
+        let pure = detect_with_opts(
+            &|_| None,
+            "site",
+            &DetectOpts { build_pack: "static", publish_directory: Some("public/") },
+        )
+        .unwrap();
+        assert_clean(&pure);
+        assert_eq!((pure.kind, pure.port), ("static", 8080));
+        assert!(pure.dockerfile.contains("COPY --chown=101:101 public /usr/share/nginx/html\n"));
+
+        let built = detect_with_opts(
+            &|p| (p == "package.json").then(|| VITE.to_string()),
+            "site",
+            &DetectOpts { build_pack: "static", publish_directory: Some("build") },
+        )
+        .unwrap();
+        assert_clean(&built);
+        assert_eq!((built.kind, built.port), ("static", 8080));
+        assert!(built.dockerfile.contains("COPY --from=build --chown=101:101 /app/build /usr/share/nginx/html\n"));
+
+        assert_eq!(safe_subpath("./apps/web/").unwrap(), "apps/web");
+        assert_eq!(safe_subpath(".").unwrap(), "");
+        assert!(safe_subpath("../etc").is_err());
+        assert!(safe_subpath("/etc/passwd").is_err());
+        assert!(safe_subpath("apps;rm -rf").is_err());
+
+        assert!(should_use_railpack("railpack", None, true).unwrap());
+        assert!(should_use_railpack("railpack", None, false).is_err());
+        assert!(should_use_railpack("auto", Some("err"), true).unwrap());
+        assert!(!should_use_railpack("auto", None, true).unwrap());
     }
 }

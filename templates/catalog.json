@@ -1,0 +1,178 @@
+[
+  {
+    "slug": "postgres-pgvector",
+    "name": "PostgreSQL + pgvector",
+    "description": "Banco relacional PostgreSQL 17 com extensão vetorial pgvector pré-instalada.",
+    "category": "database",
+    "image": "pgvector/pgvector:pg17",
+    "compose_yaml": null,
+    "port": 5432,
+    "volumes": ["pgdata:/var/lib/postgresql/data"],
+    "env": {
+      "POSTGRES_USER": "postgres",
+      "POSTGRES_PASSWORD": "{{SECRET_HEX_32}}",
+      "POSTGRES_DB": "app"
+    },
+    "wires": {
+      "DATABASE_URL": "postgres://postgres:{{ENV:POSTGRES_PASSWORD}}@{{APP_NAME}}:5432/app"
+    }
+  },
+  {
+    "slug": "redis",
+    "name": "Redis 7",
+    "description": "Cache, filas e pub/sub em memória com persistência AOF ativada.",
+    "category": "database",
+    "image": "redis:7-alpine",
+    "compose_yaml": null,
+    "port": 6379,
+    "volumes": ["redisdata:/data"],
+    "env": {
+      "REDIS_PASSWORD": "{{SECRET_HEX_32}}"
+    },
+    "wires": {
+      "REDIS_URL": "redis://:{{ENV:REDIS_PASSWORD}}@{{APP_NAME}}:6379"
+    }
+  },
+  {
+    "slug": "n8n",
+    "name": "n8n Automação",
+    "description": "Motor de workflows e automações self-hosted com chave de criptografia dedicada.",
+    "category": "automation",
+    "image": "n8nio/n8n:latest",
+    "compose_yaml": null,
+    "port": 5678,
+    "volumes": ["n8n_data:/home/node/.n8n"],
+    "env": {
+      "N8N_ENCRYPTION_KEY": "{{SECRET_HEX_32}}",
+      "N8N_HOST": "{{DOMAIN}}",
+      "N8N_PROTOCOL": "https",
+      "WEBHOOK_URL": "https://{{DOMAIN}}/"
+    },
+    "wires": {
+      "N8N_URL": "http://{{APP_NAME}}:5678"
+    }
+  },
+  {
+    "slug": "evolution-api",
+    "name": "Evolution API",
+    "description": "API REST/WebSocket para automação WhatsApp com autenticação global.",
+    "category": "messaging",
+    "image": "atendai/evolution-api:latest",
+    "compose_yaml": null,
+    "port": 8080,
+    "volumes": ["evo_instances:/evolution/instances"],
+    "env": {
+      "AUTHENTICATION_API_KEY": "{{SECRET_HEX_32}}",
+      "SERVER_URL": "https://{{DOMAIN}}"
+    },
+    "wires": {
+      "EVOLUTION_API_URL": "http://{{APP_NAME}}:8080",
+      "EVOLUTION_API_KEY": "{{ENV:AUTHENTICATION_API_KEY}}"
+    }
+  },
+  {
+    "slug": "pocketbase",
+    "name": "PocketBase",
+    "description": "Backend em binário único com SQLite embutido, Auth, Storage e Realtime.",
+    "category": "backend",
+    "image": "ghcr.io/muchobien/pocketbase:latest",
+    "compose_yaml": null,
+    "port": 8090,
+    "volumes": ["pb_data:/pb_data"],
+    "env": {
+      "PB_ENCRYPTION_KEY": "{{SECRET_HEX_32}}"
+    },
+    "wires": {
+      "POCKETBASE_URL": "http://{{APP_NAME}}:8090"
+    }
+  },
+  {
+    "slug": "keyhybrid",
+    "name": "KeyHybrid",
+    "description": "Cofre de segredos e proxy zero-exposure de chaves de API para seus apps.",
+    "category": "security",
+    "image": "ghcr.io/in100tiva/keyhybrid:latest",
+    "compose_yaml": null,
+    "port": 8090,
+    "volumes": ["kh_data:/data"],
+    "env": {
+      "KEYHYBRID_MASTER_KEY": "{{SECRET_BASE64_32}}",
+      "KEYHYBRID_PUBLIC_URL": "https://{{DOMAIN}}"
+    },
+    "wires": {
+      "KEYHYBRID_URL": "http://{{APP_NAME}}:8090"
+    }
+  },
+  {
+    "slug": "umami",
+    "name": "Umami Analytics",
+    "description": "Web analytics leve e focado em privacidade compatível com PostgreSQL.",
+    "category": "analytics",
+    "image": null,
+    "compose_yaml": "services:\n  db:\n    image: postgres:16-alpine\n    environment:\n      POSTGRES_DB: umami\n      POSTGRES_USER: umami\n      POSTGRES_PASSWORD: ${UMAMI_DB_PASS}\n    volumes:\n      - umami_db:/var/lib/postgresql/data\n  umami:\n    image: ghcr.io/umami-software/umami:postgresql-latest\n    depends_on:\n      - db\n    ports:\n      - \"3000\"\n    environment:\n      DATABASE_URL: postgres://umami:${UMAMI_DB_PASS}@db:5432/umami\n      APP_SECRET: ${APP_SECRET}\nvolumes:\n  umami_db:\n",
+    "port": 3000,
+    "volumes": [],
+    "env": {
+      "UMAMI_DB_PASS": "{{SECRET_HEX_32}}",
+      "APP_SECRET": "{{SECRET_HEX_32}}"
+    },
+    "wires": {
+      "UMAMI_URL": "http://{{APP_NAME}}:3000"
+    }
+  },
+  {
+    "slug": "seaweedfs",
+    "name": "SeaweedFS S3",
+    "description": "Armazenamento de objetos compatível com S3 leve em container único.",
+    "category": "storage",
+    "image": "chrislusf/seaweedfs:latest",
+    "compose_yaml": null,
+    "port": 8333,
+    "volumes": ["seaweed_data:/data"],
+    "env": {
+      "S3_ACCESS_KEY": "cais",
+      "S3_SECRET_KEY": "{{SECRET_HEX_32}}"
+    },
+    "wires": {
+      "S3_ENDPOINT": "http://{{APP_NAME}}:8333",
+      "S3_ACCESS_KEY": "{{ENV:S3_ACCESS_KEY}}",
+      "S3_SECRET_KEY": "{{ENV:S3_SECRET_KEY}}"
+    }
+  },
+  {
+    "slug": "ntfy",
+    "name": "ntfy",
+    "description": "Servidor de notificações push via HTTP simples e WebSocket.",
+    "category": "notifications",
+    "image": "binwiederhier/ntfy:latest",
+    "compose_yaml": null,
+    "port": 80,
+    "volumes": ["ntfy_cache:/var/cache/ntfy"],
+    "env": {
+      "NTFY_BASE_URL": "https://{{DOMAIN}}",
+      "NTFY_AUTH_DEFAULT_ACCESS": "deny-all"
+    },
+    "wires": {
+      "NTFY_URL": "http://{{APP_NAME}}:80"
+    }
+  },
+  {
+    "slug": "supabase-minimal",
+    "name": "Supabase Minimal",
+    "description": "Stack enxuta com PostgreSQL, PostgREST e GoTrue para apps com auth e API REST.",
+    "category": "backend",
+    "image": null,
+    "compose_yaml": "services:\n  db:\n    image: pgvector/pgvector:pg17\n    environment:\n      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}\n    volumes:\n      - supa_db:/var/lib/postgresql/data\n  rest:\n    image: postgrest/postgrest:latest\n    depends_on:\n      - db\n    ports:\n      - \"3000\"\n    environment:\n      PGRST_DB_URI: postgres://postgres:${POSTGRES_PASSWORD}@db:5432/postgres\n      PGRST_JWT_SECRET: ${JWT_SECRET}\n  auth:\n    image: supabase/gotrue:latest\n    depends_on:\n      - db\n    ports:\n      - \"9999\"\n    environment:\n      GOTRUE_DB_DRIVER: postgres\n      GOTRUE_DB_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db:5432/postgres\n      GOTRUE_JWT_SECRET: ${JWT_SECRET}\n      API_EXTERNAL_URL: https://{{DOMAIN}}\nvolumes:\n  supa_db:\n",
+    "port": 3000,
+    "volumes": [],
+    "env": {
+      "POSTGRES_PASSWORD": "{{SECRET_HEX_32}}",
+      "JWT_SECRET": "{{SECRET_BASE64_32}}"
+    },
+    "wires": {
+      "SUPABASE_URL": "https://{{DOMAIN}}",
+      "SUPABASE_JWT_SECRET": "{{ENV:JWT_SECRET}}",
+      "DATABASE_URL": "postgres://postgres:{{ENV:POSTGRES_PASSWORD}}@{{APP_NAME}}-db:5432/postgres"
+    }
+  }
+]

@@ -3,7 +3,8 @@
 use crate::vault::NativeVault;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -15,6 +16,11 @@ pub struct Db {
 }
 
 const SENSITIVE_SETTINGS: &[&str] = &["hook_secret", "cloudflare_token"];
+pub const ALLOWED_LANGUAGES: &[&str] = &["pt-BR", "en", "zh-CN", "hi", "es", "fr"];
+
+pub fn is_valid_language(lang: &str) -> bool {
+    ALLOWED_LANGUAGES.contains(&lang)
+}
 
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -92,6 +98,297 @@ const MIGRATIONS: &[&str] = &[
      DROP TABLE deployments;
      ALTER TABLE deployments_new RENAME TO deployments;
      CREATE INDEX deployments_status ON deployments(status, id);",
+    // 5: PaaS completo — projetos, ambientes, múltiplos domínios, TLS custom, volumes,
+    // arquivos inline, env compartilhada, registries, bancos gerenciados, backups S3/R2,
+    // cron tasks, notificações, uptime checks, multiusuário/RBAC/TOTP/tokens e auditoria.
+    "CREATE TABLE projects (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        slug TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     CREATE TABLE environments (
+        id INTEGER PRIMARY KEY,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(project_id, name),
+        UNIQUE(project_id, slug)
+     );
+     INSERT OR IGNORE INTO projects (id, name, slug, description) VALUES (1, 'Default', 'default', 'Projeto padrão');
+     INSERT OR IGNORE INTO environments (id, project_id, name, slug) VALUES (1, 1, 'production', 'production');
+     INSERT OR IGNORE INTO settings (key, value) VALUES ('language', 'pt-BR');
+
+     CREATE TABLE registries (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        url TEXT NOT NULL,
+        username TEXT NOT NULL,
+        password_enc TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE apps_new (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        source_kind TEXT NOT NULL CHECK (source_kind IN ('image','git','compose')),
+        source TEXT NOT NULL,
+        git_ref TEXT,
+        port INTEGER,
+        host_port INTEGER,
+        env TEXT NOT NULL DEFAULT '{}',
+        container TEXT,
+        domain TEXT,
+        upstream TEXT,
+        git_token TEXT,
+        auto_deploy INTEGER NOT NULL DEFAULT 0,
+        build_env TEXT NOT NULL DEFAULT '{}',
+        build_secrets TEXT NOT NULL DEFAULT '{}',
+        health_path TEXT NOT NULL DEFAULT '/',
+        health_timeout_secs INTEGER NOT NULL DEFAULT 60,
+        health_status_max INTEGER NOT NULL DEFAULT 399,
+        drain_secs INTEGER NOT NULL DEFAULT 5,
+        memory_mb INTEGER,
+        cpus REAL,
+        pids_limit INTEGER NOT NULL DEFAULT 256,
+        live_fence INTEGER NOT NULL DEFAULT 0,
+        environment_id INTEGER REFERENCES environments(id) ON DELETE SET NULL,
+        build_pack TEXT NOT NULL DEFAULT 'auto' CHECK (build_pack IN ('auto','dockerfile','compose','railpack','static','image')),
+        base_directory TEXT,
+        publish_directory TEXT,
+        watch_paths TEXT NOT NULL DEFAULT '[]',
+        pre_deploy_cmd TEXT,
+        post_deploy_cmd TEXT,
+        disable_build_cache INTEGER NOT NULL DEFAULT 0,
+        images_to_keep INTEGER NOT NULL DEFAULT 5,
+        compose_yaml TEXT,
+        registry_id INTEGER REFERENCES registries(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     INSERT INTO apps_new (
+        id, name, source_kind, source, git_ref, port, host_port, env, container, domain, upstream,
+        git_token, auto_deploy, build_env, build_secrets, health_path, health_timeout_secs,
+        health_status_max, drain_secs, memory_mb, cpus, pids_limit, live_fence, environment_id, created_at
+     )
+     SELECT
+        id, name, source_kind, source, git_ref, port, host_port, env, container, domain, upstream,
+        git_token, auto_deploy, build_env, build_secrets, health_path, health_timeout_secs,
+        health_status_max, drain_secs, memory_mb, cpus, pids_limit, live_fence, 1, created_at
+     FROM apps;
+     DROP TABLE apps;
+     ALTER TABLE apps_new RENAME TO apps;
+     CREATE UNIQUE INDEX apps_domain ON apps(domain) WHERE domain IS NOT NULL;
+
+     CREATE TABLE app_domains (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        domain TEXT NOT NULL UNIQUE,
+        is_primary INTEGER NOT NULL DEFAULT 0,
+        redirect_www TEXT CHECK (redirect_www IS NULL OR redirect_www IN ('to_www','to_apex')),
+        basic_auth_hash TEXT,
+        maintenance_mode INTEGER NOT NULL DEFAULT 0,
+        port_override INTEGER,
+        gzip INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     CREATE INDEX app_domains_app ON app_domains(app_id, id);
+
+     CREATE TABLE ssl_certificates (
+        id INTEGER PRIMARY KEY,
+        domain TEXT NOT NULL UNIQUE,
+        pem_enc TEXT NOT NULL,
+        not_after INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE volumes (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        container_path TEXT NOT NULL,
+        read_only INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(app_id, container_path)
+     );
+
+     CREATE TABLE inline_files (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        container_path TEXT NOT NULL,
+        content_enc TEXT NOT NULL,
+        mode INTEGER NOT NULL DEFAULT 420,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(app_id, container_path)
+     );
+
+     CREATE TABLE shared_envs (
+        id INTEGER PRIMARY KEY,
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_enc TEXT NOT NULL,
+        is_secret INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(scope, key)
+     );
+
+     CREATE TABLE databases (
+        id INTEGER PRIMARY KEY,
+        environment_id INTEGER REFERENCES environments(id) ON DELETE SET NULL,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('postgres','redis','mysql','mariadb','mongodb')),
+        version TEXT NOT NULL DEFAULT 'latest',
+        pgvector INTEGER NOT NULL DEFAULT 0,
+        container TEXT,
+        volume_name TEXT NOT NULL,
+        network_name TEXT NOT NULL,
+        public_port INTEGER,
+        credentials_enc TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'stopped' CHECK (status IN ('stopped','running','error')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE backup_targets (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('s3','r2','local')),
+        endpoint TEXT,
+        region TEXT NOT NULL DEFAULT 'auto',
+        bucket TEXT NOT NULL,
+        prefix TEXT NOT NULL DEFAULT '',
+        access_key_enc TEXT NOT NULL,
+        secret_key_enc TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE backup_schedules (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        source_kind TEXT NOT NULL CHECK (source_kind IN ('database','volume','cais_db')),
+        source_id INTEGER,
+        target_id INTEGER NOT NULL REFERENCES backup_targets(id) ON DELETE CASCADE,
+        cron_expr TEXT NOT NULL,
+        retain_count INTEGER NOT NULL DEFAULT 7,
+        retain_days INTEGER NOT NULL DEFAULT 30,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at INTEGER,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE backup_runs (
+        id INTEGER PRIMARY KEY,
+        schedule_id INTEGER REFERENCES backup_schedules(id) ON DELETE SET NULL,
+        target_id INTEGER REFERENCES backup_targets(id) ON DELETE SET NULL,
+        source_kind TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        checksum TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed')),
+        error TEXT,
+        started_at TEXT NOT NULL DEFAULT (datetime('now')),
+        finished_at TEXT
+     );
+     CREATE INDEX backup_runs_started ON backup_runs(id DESC);
+
+     CREATE TABLE scheduled_tasks (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        cron_expr TEXT NOT NULL,
+        timeout_secs INTEGER NOT NULL DEFAULT 300,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        first_failure_at INTEGER,
+        last_run_at INTEGER,
+        last_status TEXT,
+        last_output TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(app_id, name)
+     );
+
+     CREATE TABLE notification_channels (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('telegram','discord','slack','ntfy','resend','smtp','webhook')),
+        config_enc TEXT NOT NULL,
+        events TEXT NOT NULL DEFAULT '[\"deploy_failed\",\"uptime_down\",\"backup_failed\",\"disk_high\"]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE uptime_checks (
+        id INTEGER PRIMARY KEY,
+        app_id INTEGER REFERENCES apps(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('http','tcp')),
+        target TEXT NOT NULL,
+        expected_status INTEGER NOT NULL DEFAULT 200,
+        interval_secs INTEGER NOT NULL DEFAULT 60,
+        timeout_secs INTEGER NOT NULL DEFAULT 10,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_status TEXT NOT NULL DEFAULT 'unknown',
+        last_latency_ms INTEGER,
+        last_checked_at INTEGER,
+        last_error TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE uptime_history (
+        id INTEGER PRIMARY KEY,
+        check_id INTEGER NOT NULL REFERENCES uptime_checks(id) ON DELETE CASCADE,
+        ok INTEGER NOT NULL,
+        status_code INTEGER,
+        latency_ms INTEGER NOT NULL,
+        error TEXT,
+        checked_at INTEGER NOT NULL
+     );
+     CREATE INDEX uptime_history_check ON uptime_history(check_id, checked_at DESC);
+
+     CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('owner','admin','member')),
+        totp_secret_enc TEXT,
+        totp_enabled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE sessions (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     CREATE INDEX sessions_expires ON sessions(expires_at);
+
+     CREATE TABLE api_tokens (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        prefix TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('read','deploy','write','admin')),
+        last_used_at TEXT,
+        expires_at INTEGER,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE audit_logs (
+        id INTEGER PRIMARY KEY,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        ip TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     CREATE INDEX audit_logs_created ON audit_logs(id DESC);",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +427,281 @@ pub struct App {
     pub cpus: Option<f64>,
     pub pids_limit: u32,
     pub live_fence: i64,
+    pub environment_id: Option<i64>,
+    pub build_pack: String,
+    pub base_directory: Option<String>,
+    pub publish_directory: Option<String>,
+    pub watch_paths: Vec<String>,
+    pub pre_deploy_cmd: Option<String>,
+    pub post_deploy_cmd: Option<String>,
+    pub disable_build_cache: bool,
+    pub images_to_keep: u32,
+    pub compose_yaml: Option<String>,
+    pub registry_id: Option<i64>,
+}
+
+/// Rota rica exposta pelo DB para o proxy (`proxy.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyRoute {
+    pub domain: String,
+    pub upstream: String,
+    pub redirect_www: Option<String>,
+    pub basic_auth_hash: Option<String>,
+    pub maintenance_mode: bool,
+    pub gzip: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Environment {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+    pub slug: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppDomain {
+    pub id: i64,
+    pub app_id: i64,
+    pub domain: String,
+    pub is_primary: bool,
+    pub redirect_www: Option<String>,
+    pub has_basic_auth: bool,
+    pub maintenance_mode: bool,
+    pub port_override: Option<u16>,
+    pub gzip: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SslCertificateInfo {
+    pub id: i64,
+    pub domain: String,
+    pub not_after: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppVolume {
+    pub id: i64,
+    pub app_id: i64,
+    pub name: String,
+    pub container_path: String,
+    pub read_only: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InlineFile {
+    pub id: i64,
+    pub app_id: i64,
+    pub container_path: String,
+    #[serde(skip)]
+    pub content: String,
+    pub mode: u32,
+    pub size_bytes: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedEnv {
+    pub id: i64,
+    pub scope: String,
+    pub key: String,
+    #[serde(skip)]
+    pub value: String,
+    pub is_secret: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Registry {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub username: String,
+    #[serde(skip)]
+    pub password: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DatabaseCredentials {
+    pub username: String,
+    pub password: String,
+    pub database: String,
+    pub internal_host: String,
+    pub internal_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManagedDatabase {
+    pub id: i64,
+    pub environment_id: Option<i64>,
+    pub name: String,
+    pub kind: String,
+    pub version: String,
+    pub pgvector: bool,
+    pub container: Option<String>,
+    pub volume_name: String,
+    pub network_name: String,
+    pub public_port: Option<u16>,
+    pub status: String,
+    #[serde(skip)]
+    pub credentials: DatabaseCredentials,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupTarget {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    #[serde(skip)]
+    pub access_key: String,
+    #[serde(skip)]
+    pub secret_key: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupSchedule {
+    pub id: i64,
+    pub name: String,
+    pub source_kind: String,
+    pub source_id: Option<i64>,
+    pub target_id: i64,
+    pub cron_expr: String,
+    pub retain_count: u32,
+    pub retain_days: u32,
+    pub enabled: bool,
+    pub last_run_at: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupRun {
+    pub id: i64,
+    pub schedule_id: Option<i64>,
+    pub target_id: Option<i64>,
+    pub source_kind: String,
+    pub source_name: String,
+    pub object_key: String,
+    pub size_bytes: u64,
+    pub checksum: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduledTask {
+    pub id: i64,
+    pub app_id: i64,
+    pub name: String,
+    pub command: String,
+    pub cron_expr: String,
+    pub timeout_secs: u64,
+    pub enabled: bool,
+    pub consecutive_failures: u32,
+    pub first_failure_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub last_status: Option<String>,
+    pub last_output: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotificationChannel {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    #[serde(skip)]
+    pub config_json: String,
+    pub events: Vec<String>,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UptimeCheck {
+    pub id: i64,
+    pub app_id: Option<i64>,
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+    pub expected_status: u16,
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub enabled: bool,
+    pub last_status: String,
+    pub last_latency_ms: Option<i64>,
+    pub last_checked_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UptimeSample {
+    pub id: i64,
+    pub check_id: i64,
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: i64,
+    pub error: Option<String>,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    #[serde(skip)]
+    pub password_hash: String,
+    pub role: String,
+    #[serde(skip)]
+    pub totp_secret: Option<String>,
+    pub totp_enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub prefix: String,
+    pub scope: String,
+    pub last_used_at: Option<String>,
+    pub expires_at: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditLog {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+    pub ip: Option<String>,
+    pub created_at: String,
 }
 
 /// Campo tri-estado para updates parciais não-destrutivos (`POST` existente e `PATCH`).
@@ -228,6 +800,7 @@ pub struct AppSpec<'a> {
 }
 
 /// Patch parcial por ID (`PATCH /api/apps/{id}`).
+#[derive(Default)]
 pub struct AppPatch<'a> {
     pub name: Option<&'a str>,
     pub source_kind: Option<&'a str>,
@@ -248,6 +821,17 @@ pub struct AppPatch<'a> {
     pub memory_mb: PatchField<u64>,
     pub cpus: PatchField<f64>,
     pub pids_limit: PatchField<u32>,
+    pub environment_id: PatchField<i64>,
+    pub build_pack: PatchField<&'a str>,
+    pub base_directory: PatchField<&'a str>,
+    pub publish_directory: PatchField<&'a str>,
+    pub watch_paths: PatchField<&'a [String]>,
+    pub pre_deploy_cmd: PatchField<&'a str>,
+    pub post_deploy_cmd: PatchField<&'a str>,
+    pub disable_build_cache: PatchField<bool>,
+    pub images_to_keep: PatchField<u32>,
+    pub compose_yaml: PatchField<&'a str>,
+    pub registry_id: PatchField<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -363,9 +947,44 @@ pub fn test_spec(name: &str) -> AppSpec<'_> {
 const DESTROY_PENDING: &str =
     "SELECT 1 FROM deployments d WHERE d.kind = 'destroy' AND d.status IN ('queued','running')";
 
-const APP_SELECT_COLS: &str = "a.id, a.name, a.source_kind, a.source, a.git_ref, a.port, a.host_port, a.env, a.container, a.domain, a.upstream, a.git_token, a.auto_deploy, a.build_env, a.build_secrets, a.health_path, a.health_timeout_secs, a.health_status_max, a.drain_secs, a.memory_mb, a.cpus, a.pids_limit, a.live_fence, vd.encrypted_dek";
+const APP_SELECT_COLS: &str = "a.id, a.name, a.source_kind, a.source, a.git_ref, a.port, a.host_port, a.env, a.container, a.domain, a.upstream, a.git_token, a.auto_deploy, a.build_env, a.build_secrets, a.health_path, a.health_timeout_secs, a.health_status_max, a.drain_secs, a.memory_mb, a.cpus, a.pids_limit, a.live_fence, a.environment_id, a.build_pack, a.base_directory, a.publish_directory, a.watch_paths, a.pre_deploy_cmd, a.post_deploy_cmd, a.disable_build_cache, a.images_to_keep, a.compose_yaml, a.registry_id, vd.encrypted_dek";
 const DEP_COLS: &str =
     "id, app_id, status, error, created_at, started_at, finished_at, kind, commit_sha, stage, fence_token, image_tag";
+
+fn ensure_dek(tx: &rusqlite::Transaction<'_>, vault: &NativeVault, scope: &str) -> R<Zeroizing<[u8; 32]>> {
+    let wrapped: Option<String> =
+        tx.query_row("SELECT encrypted_dek FROM vault_deks WHERE scope = ?1", [scope], |r| r.get(0)).optional()?;
+    Ok(Zeroizing::new(match wrapped {
+        Some(w) => vault.unwrap_dek(scope, &w).map_err(vault_err)?,
+        None => {
+            let dek = NativeVault::generate_dek().map_err(vault_err)?;
+            let w = vault.wrap_dek(scope, &dek).map_err(vault_err)?;
+            tx.execute("INSERT INTO vault_deks (scope, encrypted_dek) VALUES (?1, ?2)", params![scope, w])?;
+            dek
+        }
+    }))
+}
+
+fn encrypt_tx(
+    tx: &rusqlite::Transaction<'_>,
+    vault: &NativeVault,
+    scope: &str,
+    aad: &str,
+    plaintext: &str,
+) -> R<String> {
+    let dek = ensure_dek(tx, vault, scope)?;
+    NativeVault::encrypt_with_dek(&dek, aad, plaintext).map_err(vault_err)
+}
+
+fn decrypt_scoped(vault: &NativeVault, scope: &str, wrapped_dek: Option<&str>, aad: &str, raw: &str) -> R<String> {
+    if NativeVault::is_encrypted(raw) {
+        let wrapped = wrapped_dek.ok_or_else(|| vault_err(format!("DEK ausente em vault_deks para {scope}")))?;
+        let dek = Zeroizing::new(vault.unwrap_dek(scope, wrapped).map_err(vault_err)?);
+        NativeVault::decrypt_with_dek(&dek, aad, raw).map_err(vault_err)
+    } else {
+        Ok(raw.to_string())
+    }
+}
 
 fn decrypt_app_field(dek: Option<&[u8; 32]>, app_name: &str, field: &str, raw: &str) -> R<String> {
     if NativeVault::is_encrypted(raw) {
@@ -376,13 +995,27 @@ fn decrypt_app_field(dek: Option<&[u8; 32]>, app_name: &str, field: &str, raw: &
     }
 }
 
+fn resolve_upstream_port(upstream: &str, port_override: Option<u16>) -> String {
+    let Some(po) = port_override else {
+        return upstream.to_string();
+    };
+    if let Ok(mut addr) = upstream.parse::<SocketAddr>() {
+        addr.set_port(po);
+        return addr.to_string();
+    }
+    if let Some((host, _)) = upstream.rsplit_once(':') {
+        return format!("{host}:{po}");
+    }
+    upstream.to_string()
+}
+
 fn row_app(vault: &NativeVault, r: &rusqlite::Row) -> R<App> {
     let name: String = r.get(1)?;
     let raw_env: String = r.get(7)?;
     let raw_git_token: Option<String> = r.get(11)?;
     let raw_build_env: String = r.get(13)?;
     let raw_build_secrets: String = r.get(14)?;
-    let wrapped_dek: Option<String> = r.get(23)?;
+    let wrapped_dek: Option<String> = r.get(34)?;
 
     let needs_dek = NativeVault::is_encrypted(&raw_env)
         || NativeVault::is_encrypted(&raw_build_secrets)
@@ -406,6 +1039,10 @@ fn row_app(vault: &NativeVault, r: &rusqlite::Row) -> R<App> {
     let drain_secs = u64::try_from(r.get::<_, i64>(18)?).unwrap_or(5);
     let memory_mb = r.get::<_, Option<i64>>(19)?.and_then(|v| u64::try_from(v).ok());
     let pids_limit = u32::try_from(r.get::<_, i64>(21)?).unwrap_or(256).max(16);
+    let raw_watch_paths: String = r.get(27)?;
+    let watch_paths: Vec<String> = serde_json::from_str(&raw_watch_paths).unwrap_or_default();
+    let disable_build_cache: bool = r.get::<_, i64>(30)? != 0;
+    let images_to_keep = u32::try_from(r.get::<_, i64>(31)?).unwrap_or(5).max(1);
 
     Ok(App {
         id: r.get(0)?,
@@ -431,6 +1068,17 @@ fn row_app(vault: &NativeVault, r: &rusqlite::Row) -> R<App> {
         cpus: r.get(20)?,
         pids_limit,
         live_fence: r.get(22)?,
+        environment_id: r.get(23)?,
+        build_pack: r.get(24)?,
+        base_directory: r.get(25)?,
+        publish_directory: r.get(26)?,
+        watch_paths,
+        pre_deploy_cmd: r.get(28)?,
+        post_deploy_cmd: r.get(29)?,
+        disable_build_cache,
+        images_to_keep,
+        compose_yaml: r.get(32)?,
+        registry_id: r.get(33)?,
     })
 }
 
@@ -515,6 +1163,11 @@ impl Db {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> R<()> {
+        if key == "language" && !is_valid_language(value) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "idioma não suportado: {value} (use pt-BR, en, zh-CN, hi, es ou fr)"
+            )));
+        }
         let stored = if SENSITIVE_SETTINGS.contains(&key) {
             self.vault.encrypt_setting(key, value).map_err(vault_err)?
         } else {
@@ -534,7 +1187,12 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let clean = domain.filter(|d| !d.is_empty());
         if let Some(d) = clean {
-            let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE domain = ?1)", [d], |r| r.get(0))?;
+            let used: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM apps WHERE domain = ?1)
+                     OR EXISTS(SELECT 1 FROM app_domains WHERE domain = ?1)",
+                [d],
+                |r| r.get(0),
+            )?;
             if used {
                 return Ok(false);
             }
@@ -571,6 +1229,7 @@ impl Db {
             memory_mb: PatchField::from_nullable(s.memory_mb),
             cpus: PatchField::from_nullable(s.cpus),
             pids_limit: PatchField::Value(s.pids_limit),
+            ..Default::default()
         };
         self.upsert_patch_checked(s.name, &patch, |_| Ok(()))
     }
@@ -684,6 +1343,35 @@ impl Db {
         let memory_mb = resolve_opt(p.memory_mb, existing.as_ref().and_then(|a| a.memory_mb));
         let cpus = resolve_opt(p.cpus, existing.as_ref().and_then(|a| a.cpus));
         let pids_limit = resolve_default(p.pids_limit, existing.as_ref().map(|a| a.pids_limit), 256);
+        let environment_id = match p.environment_id {
+            PatchField::Absent => existing.as_ref().map_or(Some(1), |a| a.environment_id),
+            PatchField::Null => None,
+            PatchField::Value(id) => Some(id),
+        };
+        let build_pack = resolve_default(
+            p.build_pack.map(str::to_string),
+            existing.as_ref().map(|a| a.build_pack.clone()),
+            "auto".to_string(),
+        );
+        let base_directory =
+            resolve_clearable_str(p.base_directory, existing.as_ref().and_then(|a| a.base_directory.clone()));
+        let publish_directory =
+            resolve_clearable_str(p.publish_directory, existing.as_ref().and_then(|a| a.publish_directory.clone()));
+        let watch_paths = match p.watch_paths {
+            PatchField::Absent => existing.as_ref().map(|a| a.watch_paths.clone()).unwrap_or_default(),
+            PatchField::Null => Vec::new(),
+            PatchField::Value(v) => v.to_vec(),
+        };
+        let pre_deploy_cmd =
+            resolve_clearable_str(p.pre_deploy_cmd, existing.as_ref().and_then(|a| a.pre_deploy_cmd.clone()));
+        let post_deploy_cmd =
+            resolve_clearable_str(p.post_deploy_cmd, existing.as_ref().and_then(|a| a.post_deploy_cmd.clone()));
+        let disable_build_cache =
+            resolve_default(p.disable_build_cache, existing.as_ref().map(|a| a.disable_build_cache), false);
+        let images_to_keep = resolve_default(p.images_to_keep, existing.as_ref().map(|a| a.images_to_keep), 5).max(1);
+        let compose_yaml =
+            resolve_clearable_str(p.compose_yaml, existing.as_ref().and_then(|a| a.compose_yaml.clone()));
+        let registry_id = resolve_opt(p.registry_id, existing.as_ref().and_then(|a| a.registry_id));
 
         let mut candidate = App {
             id: existing.as_ref().map(|a| a.id).unwrap_or(0),
@@ -709,9 +1397,35 @@ impl Db {
             cpus,
             pids_limit,
             live_fence: existing.as_ref().map(|a| a.live_fence).unwrap_or(0),
+            environment_id,
+            build_pack,
+            base_directory,
+            publish_directory,
+            watch_paths,
+            pre_deploy_cmd,
+            post_deploy_cmd,
+            disable_build_cache,
+            images_to_keep,
+            compose_yaml,
+            registry_id,
         };
 
         validate(&candidate).map_err(rusqlite::Error::InvalidParameterName)?;
+
+        if let Some(env_id) = candidate.environment_id {
+            let exists: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM environments WHERE id = ?1)", [env_id], |r| r.get(0))?;
+            if !exists {
+                return Err(rusqlite::Error::InvalidParameterName("ambiente não encontrado".into()));
+            }
+        }
+        if let Some(reg_id) = candidate.registry_id {
+            let exists: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM registries WHERE id = ?1)", [reg_id], |r| r.get(0))?;
+            if !exists {
+                return Err(rusqlite::Error::InvalidParameterName("registry não encontrado".into()));
+            }
+        }
 
         if let Some(ref d) = candidate.domain {
             let hook_domain: Option<String> = tx
@@ -721,20 +1435,21 @@ impl Db {
             if hook_domain.as_deref() == Some(d.as_str()) {
                 return Err(hook_domain_conflict_err());
             }
+            let used_elsewhere: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM app_domains WHERE domain = ?1 AND app_id != ?2)",
+                params![d, candidate.id],
+                |r| r.get(0),
+            )?;
+            if used_elsewhere {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error { code: rusqlite::ErrorCode::ConstraintViolation, extended_code: 2067 },
+                    Some("app_domains.domain".to_string()),
+                ));
+            }
         }
 
         let scope = format!("app:{}", candidate.name);
-        let wrapped_dek: Option<String> =
-            tx.query_row("SELECT encrypted_dek FROM vault_deks WHERE scope = ?1", [&scope], |r| r.get(0)).optional()?;
-        let dek = Zeroizing::new(match wrapped_dek {
-            Some(w) => self.vault.unwrap_dek(&scope, &w).map_err(vault_err)?,
-            None => {
-                let dek = NativeVault::generate_dek().map_err(vault_err)?;
-                let wrapped = self.vault.wrap_dek(&scope, &dek).map_err(vault_err)?;
-                tx.execute("INSERT INTO vault_deks (scope, encrypted_dek) VALUES (?1, ?2)", params![scope, wrapped])?;
-                dek
-            }
-        });
+        let dek = ensure_dek(&tx, &self.vault, &scope)?;
 
         let env_json = Zeroizing::new(serde_json::to_string(&candidate.env).expect("mapa de strings sempre serializa"));
         let env_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:env", candidate.name), &env_json)
@@ -751,14 +1466,21 @@ impl Db {
             .map(|t| NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:git_token", candidate.name), t))
             .transpose()
             .map_err(vault_err)?;
+        let watch_paths_json =
+            serde_json::to_string(&candidate.watch_paths).expect("vetor de strings sempre serializa");
 
         let (id, container, upstream, live_fence): (i64, Option<String>, Option<String>, i64) = tx.query_row(
             "INSERT INTO apps (
                 name, source_kind, source, git_ref, port, host_port, domain, env, git_token, auto_deploy,
                 build_env, build_secrets, health_path, health_timeout_secs, health_status_max, drain_secs,
-                memory_mb, cpus, pids_limit
+                memory_mb, cpus, pids_limit, environment_id, build_pack, base_directory, publish_directory,
+                watch_paths, pre_deploy_cmd, post_deploy_cmd, disable_build_cache, images_to_keep,
+                compose_yaml, registry_id
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
+             )
              ON CONFLICT(name) DO UPDATE SET
                 source_kind = excluded.source_kind,
                 source = excluded.source,
@@ -777,7 +1499,18 @@ impl Db {
                 drain_secs = excluded.drain_secs,
                 memory_mb = excluded.memory_mb,
                 cpus = excluded.cpus,
-                pids_limit = excluded.pids_limit
+                pids_limit = excluded.pids_limit,
+                environment_id = excluded.environment_id,
+                build_pack = excluded.build_pack,
+                base_directory = excluded.base_directory,
+                publish_directory = excluded.publish_directory,
+                watch_paths = excluded.watch_paths,
+                pre_deploy_cmd = excluded.pre_deploy_cmd,
+                post_deploy_cmd = excluded.post_deploy_cmd,
+                disable_build_cache = excluded.disable_build_cache,
+                images_to_keep = excluded.images_to_keep,
+                compose_yaml = excluded.compose_yaml,
+                registry_id = excluded.registry_id
              RETURNING id, container, upstream, live_fence",
             params![
                 candidate.name,
@@ -799,6 +1532,17 @@ impl Db {
                 candidate.memory_mb.map(|v| v as i64),
                 candidate.cpus,
                 candidate.pids_limit as i64,
+                candidate.environment_id,
+                candidate.build_pack,
+                candidate.base_directory,
+                candidate.publish_directory,
+                watch_paths_json,
+                candidate.pre_deploy_cmd,
+                candidate.post_deploy_cmd,
+                i64::from(candidate.disable_build_cache),
+                candidate.images_to_keep as i64,
+                candidate.compose_yaml,
+                candidate.registry_id,
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
@@ -842,21 +1586,14 @@ impl Db {
             app.env.insert(k.clone(), v.clone());
         }
 
-        let scope = format!("app:{}", app.name);
-        let wrapped_dek: Option<String> =
-            tx.query_row("SELECT encrypted_dek FROM vault_deks WHERE scope = ?1", [&scope], |r| r.get(0)).optional()?;
-        let dek = Zeroizing::new(match wrapped_dek {
-            Some(w) => self.vault.unwrap_dek(&scope, &w).map_err(vault_err)?,
-            None => {
-                let dek = NativeVault::generate_dek().map_err(vault_err)?;
-                let wrapped = self.vault.wrap_dek(&scope, &dek).map_err(vault_err)?;
-                tx.execute("INSERT INTO vault_deks (scope, encrypted_dek) VALUES (?1, ?2)", params![scope, wrapped])?;
-                dek
-            }
-        });
         let env_json = Zeroizing::new(serde_json::to_string(&app.env).expect("mapa de strings sempre serializa"));
-        let env_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:env", app.name), &env_json)
-            .map_err(vault_err)?;
+        let env_enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("app:{}", app.name),
+            &format!("cais:v1:app:{}:env", app.name),
+            &env_json,
+        )?;
         tx.execute("UPDATE apps SET env = ?2 WHERE id = ?1", params![id, env_enc])?;
         tx.commit()?;
         Ok(Some(app))
@@ -875,12 +1612,106 @@ impl Db {
         tx.commit()
     }
 
-    /// Tabela de rotas do proxy: domínio -> upstream, só de apps que estão no ar.
-    pub fn routes(&self) -> R<Vec<(String, String)>> {
+    /// Rotas ricas do proxy (combinando `app_domains` e fallback legado `apps.domain`).
+    pub fn proxy_routes(&self) -> R<Vec<ProxyRoute>> {
         let conn = self.conn();
-        let mut st =
-            conn.prepare("SELECT domain, upstream FROM apps WHERE domain IS NOT NULL AND upstream IS NOT NULL")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        let mut routes = Vec::new();
+        let mut seen = HashSet::new();
+
+        {
+            let mut st = conn.prepare(
+                "SELECT d.domain, a.upstream, d.redirect_www, d.basic_auth_hash, d.maintenance_mode, d.port_override, d.gzip
+                 FROM app_domains d
+                 JOIN apps a ON a.id = d.app_id
+                 WHERE a.upstream IS NOT NULL OR d.maintenance_mode != 0
+                 ORDER BY d.is_primary DESC, d.id ASC",
+            )?;
+            let rows = st.query_map([], |r| {
+                let domain: String = r.get(0)?;
+                let base_upstream: Option<String> = r.get(1)?;
+                let redirect_www: Option<String> = r.get(2)?;
+                let basic_auth_hash: Option<String> = r.get(3)?;
+                let maintenance_mode: bool = r.get::<_, i64>(4)? != 0;
+                let port_override = r.get::<_, Option<i64>>(5)?.and_then(|v| u16::try_from(v).ok());
+                let gzip: bool = r.get::<_, i64>(6)? != 0;
+                Ok(ProxyRoute {
+                    domain,
+                    upstream: base_upstream
+                        .as_deref()
+                        .map(|u| resolve_upstream_port(u, port_override))
+                        .unwrap_or_default(),
+                    redirect_www,
+                    basic_auth_hash,
+                    maintenance_mode,
+                    gzip,
+                })
+            })?;
+            for item in rows {
+                let r = item?;
+                seen.insert(r.domain.to_ascii_lowercase());
+                routes.push(r);
+            }
+        }
+
+        {
+            let mut st = conn.prepare(
+                "SELECT domain, upstream FROM apps WHERE domain IS NOT NULL AND upstream IS NOT NULL ORDER BY id ASC",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for item in rows {
+                let (domain, upstream) = item?;
+                if seen.insert(domain.to_ascii_lowercase()) {
+                    routes.push(ProxyRoute {
+                        domain,
+                        upstream,
+                        redirect_www: None,
+                        basic_auth_hash: None,
+                        maintenance_mode: false,
+                        gzip: true,
+                    });
+                }
+            }
+        }
+
+        Ok(routes)
+    }
+
+    /// Tabela de rotas do proxy: domínio -> upstream, só de apps que estão no ar.
+    #[cfg(test)]
+    pub fn routes(&self) -> R<Vec<(String, String)>> {
+        Ok(self
+            .proxy_routes()?
+            .into_iter()
+            .filter(|r| !r.upstream.is_empty())
+            .map(|r| (r.domain, r.upstream))
+            .collect())
+    }
+
+    /// Certificados TLS customizados decifrados para o `tls.rs`: `(domain, pem, not_after)`.
+    pub fn custom_certificates(&self) -> R<Vec<(String, String, u64)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT s.id, s.domain, s.pem_enc, s.not_after, vd.encrypted_dek
+             FROM ssl_certificates s
+             LEFT JOIN vault_deks vd ON vd.scope = 'ssl:' || s.id
+             ORDER BY s.domain ASC",
+        )?;
+        st.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let domain: String = r.get(1)?;
+            let pem_enc: String = r.get(2)?;
+            let not_after = u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
+            let wrapped: Option<String> = r.get(4)?;
+            let pem = decrypt_scoped(
+                &self.vault,
+                &format!("ssl:{id}"),
+                wrapped.as_deref(),
+                &format!("cais:v1:ssl:{id}:pem"),
+                &pem_enc,
+            )?;
+            Ok((domain, pem, not_after))
+        })?
+        .collect()
     }
 
     /// Muda a cada escrita de OUTRA conexão no arquivo: o proxy usa para saber quando reler.
@@ -1143,7 +1974,8 @@ impl Db {
         for _ in first..=last {
             let next = if port == last { first } else { port + 1 };
             let claimed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM apps WHERE host_port = ?1 OR upstream = '127.0.0.1:' || ?1)",
+                "SELECT EXISTS(SELECT 1 FROM apps WHERE host_port = ?1 OR upstream = '127.0.0.1:' || ?1)
+                     OR EXISTS(SELECT 1 FROM databases WHERE public_port = ?1)",
                 [port],
                 |r| r.get(0),
             )?;
@@ -1234,6 +2066,1575 @@ impl Db {
         )?;
         st.query_map(params![deployment_id, cursor], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
+
+    /// Backup online consistente da base SQLite (seguro com WAL ativo).
+    pub fn online_backup(&self, dest: &Path) -> R<()> {
+        let conn = self.conn();
+        let mut dst = Connection::open(dest)?;
+        let backup = rusqlite::backup::Backup::new(&conn, &mut dst)?;
+        backup.run_to_completion(128, std::time::Duration::from_millis(5), None)
+    }
+
+    /// Tags de imagem antigas de deploys concluídos além do limite `keep` (preservando `exclude_tag`).
+    pub fn succeeded_images_to_prune(&self, app_id: i64, keep: u32, exclude_tag: Option<&str>) -> R<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT image_tag FROM deployments
+             WHERE app_id = ?1 AND kind = 'deploy' AND status = 'succeeded' AND image_tag IS NOT NULL
+             ORDER BY id DESC LIMIT -1 OFFSET ?2",
+        )?;
+        let rows = st.query_map(params![app_id, i64::from(keep.max(1))], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let tag = item?;
+            if exclude_tag != Some(tag.as_str()) {
+                out.push(tag);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Incrementa `deploy_fence_seq` atomicamente e promove um novo container em `apps`.
+    pub fn bump_fence_and_set_live(&self, app_id: i64, container: &str, upstream: Option<&str>) -> R<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev_seq: i64 = tx
+            .query_row("SELECT value FROM settings WHERE key = 'deploy_fence_seq'", [], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let seq = prev_seq + 1;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('deploy_fence_seq', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [seq.to_string()],
+        )?;
+        let updated = tx.execute(
+            "UPDATE apps SET container = ?2, upstream = ?3, live_fence = ?4 WHERE id = ?1 AND live_fence < ?4",
+            params![app_id, container, upstream, seq],
+        )?;
+        if updated == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    // ---- Projetos & Ambientes ----
+
+    pub fn projects(&self) -> R<Vec<Project>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT id, name, slug, description, created_at FROM projects ORDER BY id ASC")?;
+        st.query_map([], |r| {
+            Ok(Project {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                slug: r.get(2)?,
+                description: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn project(&self, id: i64) -> R<Option<Project>> {
+        self.conn()
+            .query_row("SELECT id, name, slug, description, created_at FROM projects WHERE id = ?1", [id], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    slug: r.get(2)?,
+                    description: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .optional()
+    }
+
+    pub fn create_project(&self, name: &str, slug: &str, description: &str) -> R<Project> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let proj = tx.query_row(
+            "INSERT INTO projects (name, slug, description) VALUES (?1, ?2, ?3)
+             RETURNING id, name, slug, description, created_at",
+            params![name, slug, description],
+            |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    slug: r.get(2)?,
+                    description: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO environments (project_id, name, slug) VALUES (?1, 'production', 'production')",
+            [proj.id],
+        )?;
+        tx.commit()?;
+        Ok(proj)
+    }
+
+    pub fn project_environments(&self, project_id: i64) -> R<Vec<Environment>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, project_id, name, slug, created_at FROM environments WHERE project_id = ?1 ORDER BY id ASC",
+        )?;
+        st.query_map([project_id], |r| {
+            Ok(Environment {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                name: r.get(2)?,
+                slug: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn create_environment(&self, project_id: i64, name: &str, slug: &str) -> R<Environment> {
+        self.conn().query_row(
+            "INSERT INTO environments (project_id, name, slug) VALUES (?1, ?2, ?3)
+             RETURNING id, project_id, name, slug, created_at",
+            params![project_id, name, slug],
+            |r| {
+                Ok(Environment {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    name: r.get(2)?,
+                    slug: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            },
+        )
+    }
+
+    pub fn environment_project_slug(&self, environment_id: Option<i64>) -> R<String> {
+        let Some(env_id) = environment_id else {
+            return Ok("default".to_string());
+        };
+        let slug: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT p.slug FROM environments e JOIN projects p ON p.id = e.project_id WHERE e.id = ?1",
+                [env_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(slug.unwrap_or_else(|| "default".to_string()))
+    }
+
+    // ---- Múltiplos Domínios & Certificados Custom ----
+
+    pub fn app_domains(&self, app_id: i64) -> R<Vec<AppDomain>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, app_id, domain, is_primary, redirect_www, basic_auth_hash IS NOT NULL,
+                    maintenance_mode, port_override, gzip, created_at
+             FROM app_domains WHERE app_id = ?1 ORDER BY is_primary DESC, id ASC",
+        )?;
+        st.query_map([app_id], |r| {
+            Ok(AppDomain {
+                id: r.get(0)?,
+                app_id: r.get(1)?,
+                domain: r.get(2)?,
+                is_primary: r.get::<_, i64>(3)? != 0,
+                redirect_www: r.get(4)?,
+                has_basic_auth: r.get::<_, i64>(5)? != 0,
+                maintenance_mode: r.get::<_, i64>(6)? != 0,
+                port_override: r.get::<_, Option<i64>>(7)?.and_then(|v| u16::try_from(v).ok()),
+                gzip: r.get::<_, i64>(8)? != 0,
+                created_at: r.get(9)?,
+            })
+        })?
+        .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_app_domain(
+        &self,
+        app_id: i64,
+        domain: &str,
+        is_primary: bool,
+        redirect_www: Option<&str>,
+        basic_auth_hash: Option<&str>,
+        maintenance_mode: bool,
+        port_override: Option<u16>,
+        gzip: bool,
+    ) -> R<AppDomain> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE id = ?1)", [app_id], |r| r.get(0))?;
+        if !exists {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let hook_domain: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = 'hook_domain'", [], |r| r.get(0))
+            .optional()?
+            .filter(|s: &String| !s.is_empty());
+        if hook_domain.as_deref() == Some(domain) {
+            return Err(hook_domain_conflict_err());
+        }
+        let conflict: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM apps WHERE domain = ?1 AND id != ?2)
+                 OR EXISTS(SELECT 1 FROM app_domains WHERE domain = ?1 AND app_id != ?2)",
+            params![domain, app_id],
+            |r| r.get(0),
+        )?;
+        if conflict {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error { code: rusqlite::ErrorCode::ConstraintViolation, extended_code: 2067 },
+                Some("domain".to_string()),
+            ));
+        }
+        if is_primary {
+            tx.execute("UPDATE app_domains SET is_primary = 0 WHERE app_id = ?1", [app_id])?;
+        }
+        let row = tx.query_row(
+            "INSERT INTO app_domains (app_id, domain, is_primary, redirect_www, basic_auth_hash, maintenance_mode, port_override, gzip)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(domain) DO UPDATE SET
+                is_primary = excluded.is_primary,
+                redirect_www = excluded.redirect_www,
+                basic_auth_hash = COALESCE(excluded.basic_auth_hash, app_domains.basic_auth_hash),
+                maintenance_mode = excluded.maintenance_mode,
+                port_override = excluded.port_override,
+                gzip = excluded.gzip
+             RETURNING id, app_id, domain, is_primary, redirect_www, basic_auth_hash IS NOT NULL,
+                       maintenance_mode, port_override, gzip, created_at",
+            params![
+                app_id,
+                domain,
+                i64::from(is_primary),
+                redirect_www,
+                basic_auth_hash,
+                i64::from(maintenance_mode),
+                port_override.map(i64::from),
+                i64::from(gzip),
+            ],
+            |r| {
+                Ok(AppDomain {
+                    id: r.get(0)?,
+                    app_id: r.get(1)?,
+                    domain: r.get(2)?,
+                    is_primary: r.get::<_, i64>(3)? != 0,
+                    redirect_www: r.get(4)?,
+                    has_basic_auth: r.get::<_, i64>(5)? != 0,
+                    maintenance_mode: r.get::<_, i64>(6)? != 0,
+                    port_override: r.get::<_, Option<i64>>(7)?.and_then(|v| u16::try_from(v).ok()),
+                    gzip: r.get::<_, i64>(8)? != 0,
+                    created_at: r.get(9)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn delete_app_domain(&self, app_id: i64, domain_id: i64) -> R<bool> {
+        let changed =
+            self.conn().execute("DELETE FROM app_domains WHERE id = ?1 AND app_id = ?2", params![domain_id, app_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn ssl_certificates(&self) -> R<Vec<SslCertificateInfo>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT id, domain, not_after, created_at FROM ssl_certificates ORDER BY domain")?;
+        st.query_map([], |r| {
+            Ok(SslCertificateInfo {
+                id: r.get(0)?,
+                domain: r.get(1)?,
+                not_after: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                created_at: r.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn upsert_ssl_certificate(&self, domain: &str, pem: &str, not_after: u64) -> R<SslCertificateInfo> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO ssl_certificates (domain, pem_enc, not_after) VALUES (?1, '', ?2)
+             ON CONFLICT(domain) DO UPDATE SET not_after = excluded.not_after
+             RETURNING id, created_at",
+            params![domain, not_after as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let enc = encrypt_tx(&tx, &self.vault, &format!("ssl:{id}"), &format!("cais:v1:ssl:{id}:pem"), pem)?;
+        tx.execute("UPDATE ssl_certificates SET pem_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(SslCertificateInfo { id, domain: domain.to_string(), not_after, created_at })
+    }
+
+    // ---- Volumes & Arquivos Inline ----
+
+    pub fn app_volumes(&self, app_id: i64) -> R<Vec<AppVolume>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, app_id, name, container_path, read_only, created_at FROM volumes WHERE app_id = ?1 ORDER BY id",
+        )?;
+        st.query_map([app_id], |r| {
+            Ok(AppVolume {
+                id: r.get(0)?,
+                app_id: r.get(1)?,
+                name: r.get(2)?,
+                container_path: r.get(3)?,
+                read_only: r.get::<_, i64>(4)? != 0,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn volume(&self, id: i64) -> R<Option<AppVolume>> {
+        self.conn()
+            .query_row(
+                "SELECT id, app_id, name, container_path, read_only, created_at FROM volumes WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(AppVolume {
+                        id: r.get(0)?,
+                        app_id: r.get(1)?,
+                        name: r.get(2)?,
+                        container_path: r.get(3)?,
+                        read_only: r.get::<_, i64>(4)? != 0,
+                        created_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn create_volume(&self, app_id: i64, name: &str, container_path: &str, read_only: bool) -> R<AppVolume> {
+        self.conn().query_row(
+            "INSERT INTO volumes (app_id, name, container_path, read_only) VALUES (?1, ?2, ?3, ?4)
+             RETURNING id, app_id, name, container_path, read_only, created_at",
+            params![app_id, name, container_path, i64::from(read_only)],
+            |r| {
+                Ok(AppVolume {
+                    id: r.get(0)?,
+                    app_id: r.get(1)?,
+                    name: r.get(2)?,
+                    container_path: r.get(3)?,
+                    read_only: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                })
+            },
+        )
+    }
+
+    pub fn delete_volume(&self, app_id: i64, vol_id: i64) -> R<bool> {
+        let changed =
+            self.conn().execute("DELETE FROM volumes WHERE id = ?1 AND app_id = ?2", params![vol_id, app_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn app_inline_files(&self, app_id: i64) -> R<Vec<InlineFile>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT f.id, f.app_id, f.container_path, f.content_enc, f.mode, f.created_at, a.name, vd.encrypted_dek
+             FROM inline_files f
+             JOIN apps a ON a.id = f.app_id
+             LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+             WHERE f.app_id = ?1 ORDER BY f.id",
+        )?;
+        st.query_map([app_id], |r| {
+            let container_path: String = r.get(2)?;
+            let raw: String = r.get(3)?;
+            let app_name: String = r.get(6)?;
+            let wrapped: Option<String> = r.get(7)?;
+            let content = decrypt_scoped(
+                &self.vault,
+                &format!("app:{app_name}"),
+                wrapped.as_deref(),
+                &format!("cais:v1:app:{app_name}:inline_file:{container_path}"),
+                &raw,
+            )?;
+            let size_bytes = content.len();
+            Ok(InlineFile {
+                id: r.get(0)?,
+                app_id: r.get(1)?,
+                container_path,
+                content,
+                mode: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0o644),
+                size_bytes,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn upsert_inline_file(&self, app_id: i64, container_path: &str, content: &str, mode: u32) -> R<InlineFile> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let app_name: Option<String> =
+            tx.query_row("SELECT name FROM apps WHERE id = ?1", [app_id], |r| r.get(0)).optional()?;
+        let Some(app_name) = app_name else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("app:{app_name}"),
+            &format!("cais:v1:app:{app_name}:inline_file:{container_path}"),
+            content,
+        )?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO inline_files (app_id, container_path, content_enc, mode) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(app_id, container_path) DO UPDATE SET content_enc = excluded.content_enc, mode = excluded.mode
+             RETURNING id, created_at",
+            params![app_id, container_path, enc, i64::from(mode)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok(InlineFile {
+            id,
+            app_id,
+            container_path: container_path.to_string(),
+            content: content.to_string(),
+            mode,
+            size_bytes: content.len(),
+            created_at,
+        })
+    }
+
+    pub fn delete_inline_file(&self, app_id: i64, file_id: i64) -> R<bool> {
+        let changed =
+            self.conn().execute("DELETE FROM inline_files WHERE id = ?1 AND app_id = ?2", params![file_id, app_id])?;
+        Ok(changed > 0)
+    }
+
+    // ---- Shared Envs & Registries ----
+
+    pub fn shared_envs(&self, scope: Option<&str>) -> R<Vec<SharedEnv>> {
+        let conn = self.conn();
+        let sql = if scope.is_some() {
+            "SELECT s.id, s.scope, s.key, s.value_enc, s.is_secret, s.created_at, vd.encrypted_dek
+             FROM shared_envs s LEFT JOIN vault_deks vd ON vd.scope = 'shared_env:' || s.id
+             WHERE s.scope = ?1 ORDER BY s.key"
+        } else {
+            "SELECT s.id, s.scope, s.key, s.value_enc, s.is_secret, s.created_at, vd.encrypted_dek
+             FROM shared_envs s LEFT JOIN vault_deks vd ON vd.scope = 'shared_env:' || s.id
+             ORDER BY s.scope, s.key"
+        };
+        let mut st = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row| {
+            let id: i64 = r.get(0)?;
+            let raw: String = r.get(3)?;
+            let wrapped: Option<String> = r.get(6)?;
+            let value = decrypt_scoped(
+                &self.vault,
+                &format!("shared_env:{id}"),
+                wrapped.as_deref(),
+                &format!("cais:v1:shared_env:{id}:value"),
+                &raw,
+            )?;
+            Ok(SharedEnv {
+                id,
+                scope: r.get(1)?,
+                key: r.get(2)?,
+                value,
+                is_secret: r.get::<_, i64>(4)? != 0,
+                created_at: r.get(5)?,
+            })
+        };
+        if let Some(sc) = scope { st.query_map([sc], map_row)?.collect() } else { st.query_map([], map_row)?.collect() }
+    }
+
+    /// Resolve variáveis compartilhadas aplicáveis ao app em ordem de precedência:
+    /// `global` < `project:{project_id}` < `env:{environment_id}`.
+    pub fn shared_env_map_for_app(&self, environment_id: Option<i64>) -> R<BTreeMap<String, String>> {
+        let mut scopes = vec!["global".to_string()];
+        if let Some(env_id) = environment_id {
+            if let Ok(Some(proj_id)) = self
+                .conn()
+                .query_row("SELECT project_id FROM environments WHERE id = ?1", [env_id], |r| r.get::<_, i64>(0))
+                .optional()
+            {
+                scopes.push(format!("project:{proj_id}"));
+            }
+            scopes.push(format!("env:{env_id}"));
+        }
+        let mut merged = BTreeMap::new();
+        for sc in scopes {
+            for item in self.shared_envs(Some(&sc))? {
+                merged.insert(item.key, item.value);
+            }
+        }
+        Ok(merged)
+    }
+
+    pub fn upsert_shared_env(&self, scope: &str, key: &str, value: &str, is_secret: bool) -> R<SharedEnv> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO shared_envs (scope, key, value_enc, is_secret) VALUES (?1, ?2, '', ?3)
+             ON CONFLICT(scope, key) DO UPDATE SET is_secret = excluded.is_secret
+             RETURNING id, created_at",
+            params![scope, key, i64::from(is_secret)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("shared_env:{id}"),
+            &format!("cais:v1:shared_env:{id}:value"),
+            value,
+        )?;
+        tx.execute("UPDATE shared_envs SET value_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(SharedEnv {
+            id,
+            scope: scope.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+            is_secret,
+            created_at,
+        })
+    }
+
+    pub fn delete_shared_env(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("shared_env:{id}")])?;
+        let changed = tx.execute("DELETE FROM shared_envs WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn registries(&self) -> R<Vec<Registry>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT r.id, r.name, r.url, r.username, r.password_enc, r.created_at, vd.encrypted_dek
+             FROM registries r LEFT JOIN vault_deks vd ON vd.scope = 'registry:' || r.id
+             ORDER BY r.name",
+        )?;
+        st.query_map([], |r| self.row_registry(r))?.collect()
+    }
+
+    pub fn registry(&self, id: i64) -> R<Option<Registry>> {
+        self.conn()
+            .query_row(
+                "SELECT r.id, r.name, r.url, r.username, r.password_enc, r.created_at, vd.encrypted_dek
+                 FROM registries r LEFT JOIN vault_deks vd ON vd.scope = 'registry:' || r.id
+                 WHERE r.id = ?1",
+                [id],
+                |r| self.row_registry(r),
+            )
+            .optional()
+    }
+
+    fn row_registry(&self, r: &rusqlite::Row) -> R<Registry> {
+        let id: i64 = r.get(0)?;
+        let raw: String = r.get(4)?;
+        let wrapped: Option<String> = r.get(6)?;
+        let password = decrypt_scoped(
+            &self.vault,
+            &format!("registry:{id}"),
+            wrapped.as_deref(),
+            &format!("cais:v1:registry:{id}:password"),
+            &raw,
+        )?;
+        Ok(Registry { id, name: r.get(1)?, url: r.get(2)?, username: r.get(3)?, password, created_at: r.get(5)? })
+    }
+
+    pub fn create_registry(&self, name: &str, url: &str, username: &str, password: &str) -> R<Registry> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO registries (name, url, username, password_enc) VALUES (?1, ?2, ?3, '')
+             RETURNING id, created_at",
+            params![name, url, username],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("registry:{id}"),
+            &format!("cais:v1:registry:{id}:password"),
+            password,
+        )?;
+        tx.execute("UPDATE registries SET password_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(Registry {
+            id,
+            name: name.to_string(),
+            url: url.to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn delete_registry(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("registry:{id}")])?;
+        let changed = tx.execute("DELETE FROM registries WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    // ---- Bancos Gerenciados ----
+
+    pub fn databases(&self) -> R<Vec<ManagedDatabase>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT d.id, d.environment_id, d.name, d.kind, d.version, d.pgvector, d.container,
+                    d.volume_name, d.network_name, d.public_port, d.credentials_enc, d.status,
+                    d.created_at, vd.encrypted_dek
+             FROM databases d LEFT JOIN vault_deks vd ON vd.scope = 'database:' || d.id
+             ORDER BY d.id DESC",
+        )?;
+        st.query_map([], |r| self.row_database(r))?.collect()
+    }
+
+    pub fn database(&self, id: i64) -> R<Option<ManagedDatabase>> {
+        self.conn()
+            .query_row(
+                "SELECT d.id, d.environment_id, d.name, d.kind, d.version, d.pgvector, d.container,
+                        d.volume_name, d.network_name, d.public_port, d.credentials_enc, d.status,
+                        d.created_at, vd.encrypted_dek
+                 FROM databases d LEFT JOIN vault_deks vd ON vd.scope = 'database:' || d.id
+                 WHERE d.id = ?1",
+                [id],
+                |r| self.row_database(r),
+            )
+            .optional()
+    }
+
+    fn row_database(&self, r: &rusqlite::Row) -> R<ManagedDatabase> {
+        let id: i64 = r.get(0)?;
+        let raw_creds: String = r.get(10)?;
+        let wrapped: Option<String> = r.get(13)?;
+        let plain = Zeroizing::new(decrypt_scoped(
+            &self.vault,
+            &format!("database:{id}"),
+            wrapped.as_deref(),
+            &format!("cais:v1:database:{id}:credentials"),
+            &raw_creds,
+        )?);
+        let credentials: DatabaseCredentials = serde_json::from_str(&plain).unwrap_or_default();
+        Ok(ManagedDatabase {
+            id,
+            environment_id: r.get(1)?,
+            name: r.get(2)?,
+            kind: r.get(3)?,
+            version: r.get(4)?,
+            pgvector: r.get::<_, i64>(5)? != 0,
+            container: r.get(6)?,
+            volume_name: r.get(7)?,
+            network_name: r.get(8)?,
+            public_port: r.get::<_, Option<i64>>(9)?.and_then(|v| u16::try_from(v).ok()),
+            status: r.get(11)?,
+            credentials,
+            created_at: r.get(12)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_database(
+        &self,
+        environment_id: Option<i64>,
+        name: &str,
+        kind: &str,
+        version: &str,
+        pgvector: bool,
+        volume_name: &str,
+        network_name: &str,
+        public_port: Option<u16>,
+        creds: &DatabaseCredentials,
+    ) -> R<ManagedDatabase> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO databases (environment_id, name, kind, version, pgvector, volume_name, network_name, public_port, credentials_enc, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', 'stopped')
+             RETURNING id, created_at",
+            params![
+                environment_id,
+                name,
+                kind,
+                version,
+                i64::from(pgvector),
+                volume_name,
+                network_name,
+                public_port.map(i64::from),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let creds_json = Zeroizing::new(serde_json::to_string(creds).expect("DatabaseCredentials sempre serializa"));
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("database:{id}"),
+            &format!("cais:v1:database:{id}:credentials"),
+            &creds_json,
+        )?;
+        tx.execute("UPDATE databases SET credentials_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(ManagedDatabase {
+            id,
+            environment_id,
+            name: name.to_string(),
+            kind: kind.to_string(),
+            version: version.to_string(),
+            pgvector,
+            container: None,
+            volume_name: volume_name.to_string(),
+            network_name: network_name.to_string(),
+            public_port,
+            status: "stopped".to_string(),
+            credentials: creds.clone(),
+            created_at,
+        })
+    }
+
+    pub fn set_database_runtime(
+        &self,
+        id: i64,
+        container: Option<&str>,
+        status: &str,
+        public_port: Option<u16>,
+    ) -> R<()> {
+        self.conn().execute(
+            "UPDATE databases SET container = ?2, status = ?3, public_port = ?4 WHERE id = ?1",
+            params![id, container, status, public_port.map(i64::from)],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_database(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("database:{id}")])?;
+        let changed = tx.execute("DELETE FROM databases WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    // ---- Backups (Targets, Schedules, Runs) ----
+
+    pub fn backup_targets(&self) -> R<Vec<BackupTarget>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT b.id, b.name, b.kind, b.endpoint, b.region, b.bucket, b.prefix,
+                    b.access_key_enc, b.secret_key_enc, b.created_at, vd.encrypted_dek
+             FROM backup_targets b LEFT JOIN vault_deks vd ON vd.scope = 'backup_target:' || b.id
+             ORDER BY b.name",
+        )?;
+        st.query_map([], |r| self.row_backup_target(r))?.collect()
+    }
+
+    pub fn backup_target(&self, id: i64) -> R<Option<BackupTarget>> {
+        self.conn()
+            .query_row(
+                "SELECT b.id, b.name, b.kind, b.endpoint, b.region, b.bucket, b.prefix,
+                        b.access_key_enc, b.secret_key_enc, b.created_at, vd.encrypted_dek
+                 FROM backup_targets b LEFT JOIN vault_deks vd ON vd.scope = 'backup_target:' || b.id
+                 WHERE b.id = ?1",
+                [id],
+                |r| self.row_backup_target(r),
+            )
+            .optional()
+    }
+
+    fn row_backup_target(&self, r: &rusqlite::Row) -> R<BackupTarget> {
+        let id: i64 = r.get(0)?;
+        let ak_raw: String = r.get(7)?;
+        let sk_raw: String = r.get(8)?;
+        let wrapped: Option<String> = r.get(10)?;
+        let scope = format!("backup_target:{id}");
+        let access_key =
+            decrypt_scoped(&self.vault, &scope, wrapped.as_deref(), &format!("cais:v1:{scope}:access_key"), &ak_raw)?;
+        let secret_key =
+            decrypt_scoped(&self.vault, &scope, wrapped.as_deref(), &format!("cais:v1:{scope}:secret_key"), &sk_raw)?;
+        Ok(BackupTarget {
+            id,
+            name: r.get(1)?,
+            kind: r.get(2)?,
+            endpoint: r.get(3)?,
+            region: r.get(4)?,
+            bucket: r.get(5)?,
+            prefix: r.get(6)?,
+            access_key,
+            secret_key,
+            created_at: r.get(9)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_backup_target(
+        &self,
+        name: &str,
+        kind: &str,
+        endpoint: Option<&str>,
+        region: &str,
+        bucket: &str,
+        prefix: &str,
+        access_key: &str,
+        secret_key: &str,
+    ) -> R<BackupTarget> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO backup_targets (name, kind, endpoint, region, bucket, prefix, access_key_enc, secret_key_enc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '')
+             RETURNING id, created_at",
+            params![name, kind, endpoint, region, bucket, prefix],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let scope = format!("backup_target:{id}");
+        let ak_enc = encrypt_tx(&tx, &self.vault, &scope, &format!("cais:v1:{scope}:access_key"), access_key)?;
+        let sk_enc = encrypt_tx(&tx, &self.vault, &scope, &format!("cais:v1:{scope}:secret_key"), secret_key)?;
+        tx.execute(
+            "UPDATE backup_targets SET access_key_enc = ?2, secret_key_enc = ?3 WHERE id = ?1",
+            params![id, ak_enc, sk_enc],
+        )?;
+        tx.commit()?;
+        Ok(BackupTarget {
+            id,
+            name: name.to_string(),
+            kind: kind.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            region: region.to_string(),
+            bucket: bucket.to_string(),
+            prefix: prefix.to_string(),
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn delete_backup_target(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("backup_target:{id}")])?;
+        let changed = tx.execute("DELETE FROM backup_targets WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn backup_schedules(&self) -> R<Vec<BackupSchedule>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, name, source_kind, source_id, target_id, cron_expr, retain_count, retain_days,
+                    enabled, last_run_at, created_at
+             FROM backup_schedules ORDER BY id DESC",
+        )?;
+        st.query_map([], row_backup_schedule)?.collect()
+    }
+
+    pub fn backup_schedule(&self, id: i64) -> R<Option<BackupSchedule>> {
+        self.conn()
+            .query_row(
+                "SELECT id, name, source_kind, source_id, target_id, cron_expr, retain_count, retain_days,
+                        enabled, last_run_at, created_at
+                 FROM backup_schedules WHERE id = ?1",
+                [id],
+                row_backup_schedule,
+            )
+            .optional()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_backup_schedule(
+        &self,
+        name: &str,
+        source_kind: &str,
+        source_id: Option<i64>,
+        target_id: i64,
+        cron_expr: &str,
+        retain_count: u32,
+        retain_days: u32,
+        enabled: bool,
+    ) -> R<BackupSchedule> {
+        self.conn().query_row(
+            "INSERT INTO backup_schedules (name, source_kind, source_id, target_id, cron_expr, retain_count, retain_days, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             RETURNING id, name, source_kind, source_id, target_id, cron_expr, retain_count, retain_days,
+                       enabled, last_run_at, created_at",
+            params![
+                name,
+                source_kind,
+                source_id,
+                target_id,
+                cron_expr,
+                i64::from(retain_count),
+                i64::from(retain_days),
+                i64::from(enabled),
+            ],
+            row_backup_schedule,
+        )
+    }
+
+    pub fn mark_backup_schedule_ran(&self, id: i64, unix_secs: i64) -> R<()> {
+        self.conn().execute("UPDATE backup_schedules SET last_run_at = ?2 WHERE id = ?1", params![id, unix_secs])?;
+        Ok(())
+    }
+
+    pub fn delete_backup_schedule(&self, id: i64) -> R<bool> {
+        let changed = self.conn().execute("DELETE FROM backup_schedules WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn backup_runs(&self, limit: usize) -> R<Vec<BackupRun>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, schedule_id, target_id, source_kind, source_name, object_key, size_bytes,
+                    checksum, status, error, started_at, finished_at
+             FROM backup_runs ORDER BY id DESC LIMIT ?1",
+        )?;
+        st.query_map([limit as i64], row_backup_run)?.collect()
+    }
+
+    pub fn backup_run(&self, id: i64) -> R<Option<BackupRun>> {
+        self.conn()
+            .query_row(
+                "SELECT id, schedule_id, target_id, source_kind, source_name, object_key, size_bytes,
+                        checksum, status, error, started_at, finished_at
+                 FROM backup_runs WHERE id = ?1",
+                [id],
+                row_backup_run,
+            )
+            .optional()
+    }
+
+    pub fn start_backup_run(
+        &self,
+        schedule_id: Option<i64>,
+        target_id: Option<i64>,
+        source_kind: &str,
+        source_name: &str,
+        object_key: &str,
+    ) -> R<BackupRun> {
+        self.conn().query_row(
+            "INSERT INTO backup_runs (schedule_id, target_id, source_kind, source_name, object_key, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running')
+             RETURNING id, schedule_id, target_id, source_kind, source_name, object_key, size_bytes,
+                       checksum, status, error, started_at, finished_at",
+            params![schedule_id, target_id, source_kind, source_name, object_key],
+            row_backup_run,
+        )
+    }
+
+    pub fn finish_backup_run(&self, id: i64, size_bytes: u64, checksum: &str, error: Option<&str>) -> R<()> {
+        let status = if error.is_some() { "failed" } else { "succeeded" };
+        self.conn().execute(
+            "UPDATE backup_runs SET size_bytes = ?2, checksum = ?3, status = ?4, error = ?5, finished_at = datetime('now')
+             WHERE id = ?1",
+            params![id, size_bytes as i64, checksum, status, error],
+        )?;
+        Ok(())
+    }
+
+    /// Retorna runs bem-sucedidos excedentes à política de retenção (`retain_count` ou `retain_days`) e os remove da tabela.
+    pub fn prune_backup_runs_for_schedule(
+        &self,
+        schedule_id: i64,
+        retain_count: u32,
+        retain_days: u32,
+    ) -> R<Vec<(Option<i64>, String)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut to_delete = Vec::new();
+        {
+            let mut st = tx.prepare(
+                "SELECT id, target_id, object_key,
+                        (julianday('now') - julianday(started_at)) AS age_days
+                 FROM backup_runs
+                 WHERE schedule_id = ?1 AND status = 'succeeded'
+                 ORDER BY id DESC",
+            )?;
+            let rows = st.query_map([schedule_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?))
+            })?;
+            for (idx, item) in rows.enumerate() {
+                let (run_id, target_id, key, age_days) = item?;
+                let over_count = idx >= retain_count as usize;
+                let over_days = retain_days > 0 && age_days > f64::from(retain_days);
+                if over_count || over_days {
+                    to_delete.push((run_id, target_id, key));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(to_delete.len());
+        for (run_id, target_id, key) in to_delete {
+            tx.execute("DELETE FROM backup_runs WHERE id = ?1", [run_id])?;
+            out.push((target_id, key));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    // ---- Scheduled Tasks ----
+
+    pub fn app_tasks(&self, app_id: i64) -> R<Vec<ScheduledTask>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, app_id, name, command, cron_expr, timeout_secs, enabled, consecutive_failures,
+                    first_failure_at, last_run_at, last_status, last_output, created_at
+             FROM scheduled_tasks WHERE app_id = ?1 ORDER BY id",
+        )?;
+        st.query_map([app_id], row_task)?.collect()
+    }
+
+    pub fn enabled_tasks(&self) -> R<Vec<ScheduledTask>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, app_id, name, command, cron_expr, timeout_secs, enabled, consecutive_failures,
+                    first_failure_at, last_run_at, last_status, last_output, created_at
+             FROM scheduled_tasks WHERE enabled = 1 ORDER BY id",
+        )?;
+        st.query_map([], row_task)?.collect()
+    }
+
+    pub fn create_task(
+        &self,
+        app_id: i64,
+        name: &str,
+        command: &str,
+        cron_expr: &str,
+        timeout_secs: u64,
+    ) -> R<ScheduledTask> {
+        self.conn().query_row(
+            "INSERT INTO scheduled_tasks (app_id, name, command, cron_expr, timeout_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id, app_id, name, command, cron_expr, timeout_secs, enabled, consecutive_failures,
+                       first_failure_at, last_run_at, last_status, last_output, created_at",
+            params![app_id, name, command, cron_expr, timeout_secs as i64],
+            row_task,
+        )
+    }
+
+    pub fn delete_task(&self, app_id: i64, task_id: i64) -> R<bool> {
+        let changed = self
+            .conn()
+            .execute("DELETE FROM scheduled_tasks WHERE id = ?1 AND app_id = ?2", params![task_id, app_id])?;
+        Ok(changed > 0)
+    }
+
+    /// Registra execução de task agendada e aplica auto-disable após 10 falhas seguidas em 24h.
+    /// Retorna `true` se a task acabou de ser desativada automaticamente.
+    pub fn record_task_run(&self, id: i64, now_unix: i64, ok: bool, output: &str) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some((prev_fails, first_fail)): Option<(u32, Option<i64>)> = tx
+            .query_row("SELECT consecutive_failures, first_failure_at FROM scheduled_tasks WHERE id = ?1", [id], |r| {
+                Ok((u32::try_from(r.get::<_, i64>(0)?).unwrap_or(0), r.get(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let (fails, new_first, enabled, status, auto_disabled) = if ok {
+            (0, None, true, "ok", false)
+        } else {
+            let within_24h = first_fail.is_some_and(|t| now_unix.saturating_sub(t) <= 86_400);
+            let fails = if within_24h { prev_fails + 1 } else { 1 };
+            let new_first = if within_24h { first_fail } else { Some(now_unix) };
+            let auto_disabled = fails >= 10;
+            (fails, new_first, !auto_disabled, "failed", auto_disabled)
+        };
+        tx.execute(
+            "UPDATE scheduled_tasks
+             SET consecutive_failures = ?2, first_failure_at = ?3, enabled = ?4,
+                 last_run_at = ?5, last_status = ?6, last_output = ?7
+             WHERE id = ?1",
+            params![id, i64::from(fails), new_first, i64::from(enabled), now_unix, status, output],
+        )?;
+        tx.commit()?;
+        Ok(auto_disabled)
+    }
+
+    // ---- Notification Channels ----
+
+    pub fn notification_channels(&self) -> R<Vec<NotificationChannel>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT n.id, n.name, n.kind, n.config_enc, n.events, n.enabled, n.created_at, vd.encrypted_dek
+             FROM notification_channels n LEFT JOIN vault_deks vd ON vd.scope = 'notify:' || n.id
+             ORDER BY n.id",
+        )?;
+        st.query_map([], |r| self.row_notification(r))?.collect()
+    }
+
+    pub fn notification_channel(&self, id: i64) -> R<Option<NotificationChannel>> {
+        self.conn()
+            .query_row(
+                "SELECT n.id, n.name, n.kind, n.config_enc, n.events, n.enabled, n.created_at, vd.encrypted_dek
+                 FROM notification_channels n LEFT JOIN vault_deks vd ON vd.scope = 'notify:' || n.id
+                 WHERE n.id = ?1",
+                [id],
+                |r| self.row_notification(r),
+            )
+            .optional()
+    }
+
+    fn row_notification(&self, r: &rusqlite::Row) -> R<NotificationChannel> {
+        let id: i64 = r.get(0)?;
+        let raw_cfg: String = r.get(3)?;
+        let raw_events: String = r.get(4)?;
+        let wrapped: Option<String> = r.get(7)?;
+        let config_json = decrypt_scoped(
+            &self.vault,
+            &format!("notify:{id}"),
+            wrapped.as_deref(),
+            &format!("cais:v1:notify:{id}:config"),
+            &raw_cfg,
+        )?;
+        Ok(NotificationChannel {
+            id,
+            name: r.get(1)?,
+            kind: r.get(2)?,
+            config_json,
+            events: serde_json::from_str(&raw_events).unwrap_or_default(),
+            enabled: r.get::<_, i64>(5)? != 0,
+            created_at: r.get(6)?,
+        })
+    }
+
+    pub fn create_notification_channel(
+        &self,
+        name: &str,
+        kind: &str,
+        config_json: &str,
+        events: &[String],
+        enabled: bool,
+    ) -> R<NotificationChannel> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let events_json = serde_json::to_string(events).expect("vetor sempre serializa");
+        let (id, created_at): (i64, String) = tx.query_row(
+            "INSERT INTO notification_channels (name, kind, config_enc, events, enabled)
+             VALUES (?1, ?2, '', ?3, ?4)
+             RETURNING id, created_at",
+            params![name, kind, events_json, i64::from(enabled)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let enc =
+            encrypt_tx(&tx, &self.vault, &format!("notify:{id}"), &format!("cais:v1:notify:{id}:config"), config_json)?;
+        tx.execute("UPDATE notification_channels SET config_enc = ?2 WHERE id = ?1", params![id, enc])?;
+        tx.commit()?;
+        Ok(NotificationChannel {
+            id,
+            name: name.to_string(),
+            kind: kind.to_string(),
+            config_json: config_json.to_string(),
+            events: events.to_vec(),
+            enabled,
+            created_at,
+        })
+    }
+
+    pub fn delete_notification_channel(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("notify:{id}")])?;
+        let changed = tx.execute("DELETE FROM notification_channels WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    // ---- Uptime Checks & Ring-Buffer (7 dias) ----
+
+    pub fn uptime_checks(&self) -> R<Vec<UptimeCheck>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, app_id, name, kind, target, expected_status, interval_secs, timeout_secs,
+                    enabled, last_status, last_latency_ms, last_checked_at, last_error, created_at
+             FROM uptime_checks ORDER BY id",
+        )?;
+        st.query_map([], row_uptime)?.collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_uptime_check(
+        &self,
+        app_id: Option<i64>,
+        name: &str,
+        kind: &str,
+        target: &str,
+        expected_status: u16,
+        interval_secs: u64,
+        timeout_secs: u64,
+    ) -> R<UptimeCheck> {
+        self.conn().query_row(
+            "INSERT INTO uptime_checks (app_id, name, kind, target, expected_status, interval_secs, timeout_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             RETURNING id, app_id, name, kind, target, expected_status, interval_secs, timeout_secs,
+                       enabled, last_status, last_latency_ms, last_checked_at, last_error, created_at",
+            params![app_id, name, kind, target, i64::from(expected_status), interval_secs as i64, timeout_secs as i64],
+            row_uptime,
+        )
+    }
+
+    pub fn delete_uptime_check(&self, id: i64) -> R<bool> {
+        let changed = self.conn().execute("DELETE FROM uptime_checks WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    /// Grava resultado de check e mantém janela de 7 dias no `uptime_history`.
+    /// Retorna `(prev_status, new_status)` para detecção de transição UP <-> DOWN.
+    pub fn record_uptime_sample(
+        &self,
+        check_id: i64,
+        ok: bool,
+        status_code: Option<u16>,
+        latency_ms: i64,
+        error: Option<&str>,
+        checked_at: i64,
+    ) -> R<Option<(String, String)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev: Option<String> =
+            tx.query_row("SELECT last_status FROM uptime_checks WHERE id = ?1", [check_id], |r| r.get(0)).optional()?;
+        let Some(prev_status) = prev else {
+            return Ok(None);
+        };
+        let new_status = if ok { "up" } else { "down" };
+        tx.execute(
+            "UPDATE uptime_checks
+             SET last_status = ?2, last_latency_ms = ?3, last_checked_at = ?4, last_error = ?5
+             WHERE id = ?1",
+            params![check_id, new_status, latency_ms, checked_at, error],
+        )?;
+        tx.execute(
+            "INSERT INTO uptime_history (check_id, ok, status_code, latency_ms, error, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![check_id, i64::from(ok), status_code.map(i64::from), latency_ms, error, checked_at],
+        )?;
+        let cutoff = checked_at.saturating_sub(7 * 86_400);
+        tx.execute("DELETE FROM uptime_history WHERE check_id = ?1 AND checked_at < ?2", params![check_id, cutoff])?;
+        tx.commit()?;
+        Ok(Some((prev_status, new_status.to_string())))
+    }
+
+    pub fn uptime_history(&self, check_id: i64, limit: usize) -> R<Vec<UptimeSample>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, check_id, ok, status_code, latency_ms, error, checked_at
+             FROM uptime_history WHERE check_id = ?1 ORDER BY checked_at DESC, id DESC LIMIT ?2",
+        )?;
+        st.query_map(params![check_id, limit as i64], |r| {
+            Ok(UptimeSample {
+                id: r.get(0)?,
+                check_id: r.get(1)?,
+                ok: r.get::<_, i64>(2)? != 0,
+                status_code: r.get::<_, Option<i64>>(3)?.and_then(|v| u16::try_from(v).ok()),
+                latency_ms: r.get(4)?,
+                error: r.get(5)?,
+                checked_at: r.get(6)?,
+            })
+        })?
+        .collect()
+    }
+
+    // ---- Users, Sessions, API Tokens & Audit Log ----
+
+    pub fn users(&self) -> R<Vec<User>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at, vd.encrypted_dek
+             FROM users u LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
+             ORDER BY u.id",
+        )?;
+        st.query_map([], |r| self.row_user(r))?.collect()
+    }
+
+    pub fn user_by_email(&self, email: &str) -> R<Option<User>> {
+        self.conn()
+            .query_row(
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at, vd.encrypted_dek
+                 FROM users u LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
+                 WHERE lower(u.email) = lower(?1)",
+                [email],
+                |r| self.row_user(r),
+            )
+            .optional()
+    }
+
+    fn row_user(&self, r: &rusqlite::Row) -> R<User> {
+        let id: i64 = r.get(0)?;
+        let raw_totp: Option<String> = r.get(5)?;
+        let wrapped: Option<String> = r.get(8)?;
+        let totp_secret = match raw_totp {
+            Some(raw) if !raw.is_empty() => Some(decrypt_scoped(
+                &self.vault,
+                &format!("user:{id}"),
+                wrapped.as_deref(),
+                &format!("cais:v1:user:{id}:totp_secret"),
+                &raw,
+            )?),
+            _ => None,
+        };
+        Ok(User {
+            id,
+            email: r.get(1)?,
+            name: r.get(2)?,
+            password_hash: r.get(3)?,
+            role: r.get(4)?,
+            totp_secret,
+            totp_enabled: r.get::<_, i64>(6)? != 0,
+            created_at: r.get(7)?,
+        })
+    }
+
+    pub fn create_user(&self, email: &str, name: &str, password_hash: &str, role: &str) -> R<User> {
+        self.conn().query_row(
+            "INSERT INTO users (email, name, password_hash, role) VALUES (?1, ?2, ?3, ?4)
+             RETURNING id, email, name, password_hash, role, totp_enabled, created_at",
+            params![email, name, password_hash, role],
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    email: r.get(1)?,
+                    name: r.get(2)?,
+                    password_hash: r.get(3)?,
+                    role: r.get(4)?,
+                    totp_secret: None,
+                    totp_enabled: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            },
+        )
+    }
+
+    pub fn set_user_totp_secret(&self, user_id: i64, secret_b32: &str) -> R<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)", [user_id], |r| r.get(0))?;
+        if !exists {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let enc = encrypt_tx(
+            &tx,
+            &self.vault,
+            &format!("user:{user_id}"),
+            &format!("cais:v1:user:{user_id}:totp_secret"),
+            secret_b32,
+        )?;
+        tx.execute("UPDATE users SET totp_secret_enc = ?2, totp_enabled = 0 WHERE id = ?1", params![user_id, enc])?;
+        tx.commit()
+    }
+
+    pub fn enable_user_totp(&self, user_id: i64) -> R<bool> {
+        let changed = self
+            .conn()
+            .execute("UPDATE users SET totp_enabled = 1 WHERE id = ?1 AND totp_secret_enc IS NOT NULL", [user_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn create_session(&self, user_id: i64, token_hash: &str, expires_at: i64) -> R<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?1, ?2, ?3)",
+            params![user_id, token_hash, expires_at],
+        )?;
+        tx.commit()
+    }
+
+    pub fn lookup_session(&self, token_hash: &str, now_unix: i64) -> R<Option<User>> {
+        self.conn()
+            .query_row(
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at, vd.encrypted_dek
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2",
+                params![token_hash, now_unix],
+                |r| self.row_user(r),
+            )
+            .optional()
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> R<()> {
+        self.conn().execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
+    }
+
+    pub fn create_api_token(
+        &self,
+        user_id: i64,
+        name: &str,
+        token_hash: &str,
+        prefix: &str,
+        scope: &str,
+        expires_at: Option<i64>,
+    ) -> R<ApiToken> {
+        self.conn().query_row(
+            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, scope, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             RETURNING id, user_id, name, prefix, scope, last_used_at, expires_at, created_at",
+            params![user_id, name, token_hash, prefix, scope, expires_at],
+            |r| {
+                Ok(ApiToken {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    name: r.get(2)?,
+                    prefix: r.get(3)?,
+                    scope: r.get(4)?,
+                    last_used_at: r.get(5)?,
+                    expires_at: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            },
+        )
+    }
+
+    pub fn api_tokens(&self, user_id: Option<i64>) -> R<Vec<ApiToken>> {
+        let conn = self.conn();
+        let sql = if user_id.is_some() {
+            "SELECT id, user_id, name, prefix, scope, last_used_at, expires_at, created_at
+             FROM api_tokens WHERE user_id = ?1 ORDER BY id DESC"
+        } else {
+            "SELECT id, user_id, name, prefix, scope, last_used_at, expires_at, created_at
+             FROM api_tokens ORDER BY id DESC"
+        };
+        let mut st = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row| {
+            Ok(ApiToken {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                name: r.get(2)?,
+                prefix: r.get(3)?,
+                scope: r.get(4)?,
+                last_used_at: r.get(5)?,
+                expires_at: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        };
+        if let Some(uid) = user_id {
+            st.query_map([uid], map_row)?.collect()
+        } else {
+            st.query_map([], map_row)?.collect()
+        }
+    }
+
+    pub fn lookup_api_token(&self, token_hash: &str, now_unix: i64) -> R<Option<(User, String, i64)>> {
+        let conn = self.conn();
+        let found: Option<(User, String, i64)> = conn
+            .query_row(
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at,
+                        vd.encrypted_dek, t.scope, t.id
+                 FROM api_tokens t
+                 JOIN users u ON u.id = t.user_id
+                 LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
+                 WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2)",
+                params![token_hash, now_unix],
+                |r| Ok((self.row_user(r)?, r.get(9)?, r.get(10)?)),
+            )
+            .optional()?;
+        if let Some((_, _, tid)) = &found {
+            let _ = conn.execute("UPDATE api_tokens SET last_used_at = datetime('now') WHERE id = ?1", [tid]);
+        }
+        Ok(found)
+    }
+
+    pub fn delete_api_token(&self, id: i64) -> R<bool> {
+        let changed = self.conn().execute("DELETE FROM api_tokens WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn record_audit(&self, actor: &str, action: &str, target: &str, detail: &str, ip: Option<&str>) -> R<()> {
+        self.conn().execute(
+            "INSERT INTO audit_logs (actor, action, target, detail, ip) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![actor, action, target, detail, ip],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_logs(&self, limit: usize) -> R<Vec<AuditLog>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, actor, action, target, detail, ip, created_at FROM audit_logs ORDER BY id DESC LIMIT ?1",
+        )?;
+        st.query_map([limit as i64], |r| {
+            Ok(AuditLog {
+                id: r.get(0)?,
+                actor: r.get(1)?,
+                action: r.get(2)?,
+                target: r.get(3)?,
+                detail: r.get(4)?,
+                ip: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?
+        .collect()
+    }
+}
+
+fn row_backup_schedule(r: &rusqlite::Row) -> R<BackupSchedule> {
+    Ok(BackupSchedule {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        source_kind: r.get(2)?,
+        source_id: r.get(3)?,
+        target_id: r.get(4)?,
+        cron_expr: r.get(5)?,
+        retain_count: u32::try_from(r.get::<_, i64>(6)?).unwrap_or(7),
+        retain_days: u32::try_from(r.get::<_, i64>(7)?).unwrap_or(30),
+        enabled: r.get::<_, i64>(8)? != 0,
+        last_run_at: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+fn row_backup_run(r: &rusqlite::Row) -> R<BackupRun> {
+    Ok(BackupRun {
+        id: r.get(0)?,
+        schedule_id: r.get(1)?,
+        target_id: r.get(2)?,
+        source_kind: r.get(3)?,
+        source_name: r.get(4)?,
+        object_key: r.get(5)?,
+        size_bytes: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+        checksum: r.get(7)?,
+        status: r.get(8)?,
+        error: r.get(9)?,
+        started_at: r.get(10)?,
+        finished_at: r.get(11)?,
+    })
+}
+
+fn row_task(r: &rusqlite::Row) -> R<ScheduledTask> {
+    Ok(ScheduledTask {
+        id: r.get(0)?,
+        app_id: r.get(1)?,
+        name: r.get(2)?,
+        command: r.get(3)?,
+        cron_expr: r.get(4)?,
+        timeout_secs: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(300).max(1),
+        enabled: r.get::<_, i64>(6)? != 0,
+        consecutive_failures: u32::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+        first_failure_at: r.get(8)?,
+        last_run_at: r.get(9)?,
+        last_status: r.get(10)?,
+        last_output: r.get(11)?,
+        created_at: r.get(12)?,
+    })
+}
+
+fn row_uptime(r: &rusqlite::Row) -> R<UptimeCheck> {
+    Ok(UptimeCheck {
+        id: r.get(0)?,
+        app_id: r.get(1)?,
+        name: r.get(2)?,
+        kind: r.get(3)?,
+        target: r.get(4)?,
+        expected_status: u16::try_from(r.get::<_, i64>(5)?).unwrap_or(200),
+        interval_secs: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(60).max(5),
+        timeout_secs: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(10).max(1),
+        enabled: r.get::<_, i64>(8)? != 0,
+        last_status: r.get(9)?,
+        last_latency_ms: r.get(10)?,
+        last_checked_at: r.get(11)?,
+        last_error: r.get(12)?,
+        created_at: r.get(13)?,
+    })
 }
 
 #[cfg(test)]
@@ -1487,7 +3888,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_database_with_deployments_and_logs_from_v1_to_v4() {
+    fn upgrades_database_with_deployments_and_logs_from_v1_to_v5() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(MIGRATIONS[0]).unwrap();
         conn.execute_batch(
@@ -1499,11 +3900,15 @@ mod tests {
         conn.pragma_update(None, "user_version", 1).unwrap();
         let db = Db::migrate(conn, NativeVault::ephemeral()).unwrap();
         let app = &db.apps().unwrap()[0];
-        assert_eq!((app.name.as_str(), &app.domain, &app.upstream, app.pids_limit), ("velho", &None, &None, 256));
+        assert_eq!(
+            (app.name.as_str(), &app.domain, &app.upstream, app.pids_limit, app.environment_id, app.images_to_keep),
+            ("velho", &None, &None, 256, Some(1), 5)
+        );
+        assert_eq!(db.setting("language").unwrap().as_deref(), Some("pt-BR"));
         let dep = db.deployment(1).unwrap().unwrap();
         assert_eq!((dep.status.as_str(), dep.stage.as_str(), dep.fence_token), ("succeeded", "succeeded", 0));
         assert_eq!(db.logs_after(1, 0).unwrap(), [(1, "log antigo".to_string())]);
-        // Garante que FK cascade continua ativo após reconstrução de deployments.
+        // Garante que FK cascade continua ativo após reconstrução de deployments e apps.
         db.delete_app(app.id).unwrap();
         assert!(db.deployment(1).unwrap().is_none());
         assert!(db.logs_after(1, 0).unwrap().is_empty());
@@ -1542,5 +3947,150 @@ mod tests {
         assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20001);
         assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20002);
         assert_eq!(db.claim_next_port(20000, 20002).unwrap(), 20000);
+    }
+
+    #[test]
+    fn paas_tables_encrypt_all_secrets_and_proxy_routes_and_certs_work() {
+        let dir = std::env::temp_dir().join(format!("cais-db-r3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cais.db").to_string_lossy().into_owned();
+        let db = Db::open(&path).unwrap();
+
+        let proj = db.create_project("Core", "core", "desc").unwrap();
+        let envs = db.project_environments(proj.id).unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(db.environment_project_slug(Some(envs[0].id)).unwrap(), "core");
+
+        let app = db
+            .upsert_patch_checked(
+                "web",
+                &AppPatch {
+                    name: Some("web"),
+                    source_kind: Some("image"),
+                    source: Some("nginx"),
+                    environment_id: PatchField::Value(envs[0].id),
+                    domain: PatchField::Value("legacy.exemplo.com"),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        db.set_app_live_fenced(app.id, "cais-web-1", Some("127.0.0.1:20010"), 1).unwrap();
+
+        db.upsert_shared_env("global", "G_KEY", "segredo_global", true).unwrap();
+        db.upsert_shared_env(&format!("project:{}", proj.id), "P_KEY", "segredo_proj", true).unwrap();
+        db.upsert_shared_env(&format!("env:{}", envs[0].id), "G_KEY", "override_env", true).unwrap();
+        let merged = db.shared_env_map_for_app(Some(envs[0].id)).unwrap();
+        assert_eq!(merged.get("G_KEY").map(String::as_str), Some("override_env"));
+        assert_eq!(merged.get("P_KEY").map(String::as_str), Some("segredo_proj"));
+
+        db.create_registry("ghcr", "ghcr.io", "bot", "ghp_reg_secret").unwrap();
+        let creds = DatabaseCredentials {
+            username: "app".into(),
+            password: "pg_super_secret_pw".into(),
+            database: "appdb".into(),
+            internal_host: "pg".into(),
+            internal_port: 5432,
+        };
+        db.create_database(
+            Some(envs[0].id),
+            "pg1",
+            "postgres",
+            "17",
+            true,
+            "vol",
+            "cais-proj-core",
+            Some(20000),
+            &creds,
+        )
+        .unwrap();
+        db.create_backup_target("r2", "r2", Some("https://r2.invalid"), "auto", "bk", "", "ak_secret", "sk_secret")
+            .unwrap();
+        db.create_notification_channel("ops", "webhook", r#"{"url":"https://hook.invalid/sec"}"#, &[], true).unwrap();
+        db.upsert_inline_file(app.id, "/app/cfg.json", r#"{"api":"secret_inline"}"#, 0o600).unwrap();
+        db.upsert_ssl_certificate("app.exemplo.com", "PEM-SECRET-BODY", 1_999_999_999).unwrap();
+
+        let u = db.create_user("owner@cais.local", "Owner", "hash", "owner").unwrap();
+        db.set_user_totp_secret(u.id, "JBSWY3DPEHPK3PXP").unwrap();
+        assert!(db.enable_user_totp(u.id).unwrap());
+
+        db.upsert_app_domain(app.id, "app.exemplo.com", true, Some("to_www"), Some("u:h"), false, Some(8080), true)
+            .unwrap();
+        let routes = db.proxy_routes().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].domain, "app.exemplo.com");
+        assert_eq!(routes[0].upstream, "127.0.0.1:8080");
+        assert_eq!(routes[0].redirect_www.as_deref(), Some("to_www"));
+        assert_eq!(routes[0].basic_auth_hash.as_deref(), Some("u:h"));
+        assert_eq!(routes[1].domain, "legacy.exemplo.com");
+
+        let certs = db.custom_certificates().unwrap();
+        assert_eq!(certs, [("app.exemplo.com".to_string(), "PEM-SECRET-BODY".to_string(), 1_999_999_999)]);
+
+        // Confirma via SQLite cru que nenhum segredo novo ficou em claro no disco.
+        let raw = Connection::open(&path).unwrap();
+        for (sql, forbidden) in [
+            ("SELECT value_enc FROM shared_envs WHERE key = 'P_KEY'", "segredo_proj"),
+            ("SELECT password_enc FROM registries WHERE name = 'ghcr'", "ghp_reg_secret"),
+            ("SELECT credentials_enc FROM databases WHERE name = 'pg1'", "pg_super_secret_pw"),
+            ("SELECT access_key_enc FROM backup_targets WHERE name = 'r2'", "ak_secret"),
+            ("SELECT secret_key_enc FROM backup_targets WHERE name = 'r2'", "sk_secret"),
+            ("SELECT config_enc FROM notification_channels WHERE name = 'ops'", "hook.invalid"),
+            ("SELECT totp_secret_enc FROM users WHERE email = 'owner@cais.local'", "JBSWY3DPEHPK3PXP"),
+            ("SELECT pem_enc FROM ssl_certificates WHERE domain = 'app.exemplo.com'", "PEM-SECRET-BODY"),
+            ("SELECT content_enc FROM inline_files WHERE container_path = '/app/cfg.json'", "secret_inline"),
+        ] {
+            let v: String = raw.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert!(v.starts_with("enc:v1:") && !v.contains(forbidden), "{sql}: vazou {v}");
+        }
+
+        // Online backup seguro em WAL.
+        let bak_path = dir.join("online.bak");
+        db.online_backup(&bak_path).unwrap();
+        let bak_conn = Connection::open(&bak_path).unwrap();
+        let check: String = bak_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_tasks_auto_disable_and_uptime_ring_buffer_and_languages() {
+        let (db, apps) = db_with_apps(1);
+        assert!(db.set_setting("language", "zh-CN").is_ok());
+        assert!(db.set_setting("language", "de").is_err());
+
+        let t = db.create_task(apps[0], "sync", "echo hi", "* * * * *", 30).unwrap();
+        for i in 0..9 {
+            assert!(!db.record_task_run(t.id, 10_000 + i * 60, false, "err").unwrap());
+        }
+        assert!(db.record_task_run(t.id, 10_600, false, "err10").unwrap());
+        let after = db.app_tasks(apps[0]).unwrap();
+        assert!(!after[0].enabled);
+        assert_eq!(after[0].consecutive_failures, 10);
+
+        let chk = db.create_uptime_check(Some(apps[0]), "web", "http", "http://127.0.0.1:8080/", 200, 60, 5).unwrap();
+        db.record_uptime_sample(chk.id, true, Some(200), 12, None, 1_000_000).unwrap();
+        db.record_uptime_sample(chk.id, false, Some(503), 50, Some("503"), 1_000_000 + 8 * 86_400).unwrap();
+        let hist = db.uptime_history(chk.id, 10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert!(!hist[0].ok);
+    }
+
+    #[test]
+    fn proxy_routes_keeps_maintenance_domain_when_app_stopped() {
+        let db = Db::open(":memory:").unwrap();
+        let app = db.upsert_app(&AppSpec { ..test_spec("maint-stopped") }).unwrap();
+        db.upsert_app_domain(app.id, "maint-off.example.com", true, None, None, true, None, true).unwrap();
+        db.upsert_app_domain(app.id, "normal-off.example.com", false, None, None, false, None, true).unwrap();
+
+        let routes = db.proxy_routes().unwrap();
+        let maint =
+            routes.iter().find(|r| r.domain == "maint-off.example.com").expect("rota em manutenção deve persistir");
+        assert!(maint.maintenance_mode);
+        assert_eq!(maint.upstream, "");
+        assert!(!routes.iter().any(|r| r.domain == "normal-off.example.com"));
+        assert!(db.routes().unwrap().is_empty());
     }
 }

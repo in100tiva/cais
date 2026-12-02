@@ -33,6 +33,23 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const ACME_ALPN: &[u8] = b"acme-tls/1";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeChallengeMode {
+    Auto,
+    TlsAlpn01,
+    Http01,
+}
+
+impl AcmeChallengeMode {
+    fn from_env() -> Self {
+        match std::env::var("CAIS_ACME_CHALLENGE").ok().as_deref().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("tls-alpn-01") => Self::TlsAlpn01,
+            Some(s) if s.eq_ignore_ascii_case("http-01") => Self::Http01,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Name of the certificate served on a connection; inserted in the request extensions so the
 /// handler can refuse a Host that differs from it.
 #[derive(Clone)]
@@ -53,7 +70,11 @@ pub struct Certs {
     directory_url: String,
     root_ca: Option<PathBuf>,
     domains: RwLock<HashMap<String, Entry>>,
+    custom_domains: RwLock<HashMap<String, (Arc<CertifiedKey>, u64)>>,
     challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    http_challenges: RwLock<HashMap<(String, String), String>>,
+    https_active: AtomicBool,
+    challenge_mode: AcmeChallengeMode,
     changed: Notify,
 }
 
@@ -79,9 +100,53 @@ impl Certs {
             directory_url: directory_url.to_string(),
             root_ca,
             domains: Default::default(),
+            custom_domains: Default::default(),
             challenges: Default::default(),
+            http_challenges: Default::default(),
+            https_active: AtomicBool::new(true),
+            challenge_mode: AcmeChallengeMode::from_env(),
             changed: Notify::new(),
         }))
+    }
+
+    pub fn set_https_active(&self, active: bool) {
+        self.https_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Carrega certificados customizados `(domain, pem, not_after)` com precedência sobre ACME.
+    pub fn set_custom_certs(&self, list: &[(String, String, u64)]) {
+        let t = now();
+        let mut loaded = HashMap::new();
+        for (domain, pem, not_after) in list {
+            let domain = domain.trim().to_ascii_lowercase();
+            if domain.is_empty() {
+                continue;
+            }
+            match load(pem.as_bytes()) {
+                Ok((key, _renew_at, parsed_not_after)) => {
+                    let eff_not_after =
+                        if *not_after > 0 { (*not_after).min(parsed_not_after) } else { parsed_not_after };
+                    if eff_not_after > t {
+                        loaded.insert(domain, (key, eff_not_after));
+                    }
+                }
+                Err(e) => log!("tls: certificado customizado invalido para {domain}: {e}"),
+            }
+        }
+        *self.custom_domains.write().unwrap_or_else(|e| e.into_inner()) = loaded;
+    }
+
+    fn has_valid_custom_cert(&self, domain: &str, t: u64) -> bool {
+        self.custom_domains.read().unwrap_or_else(|e| e.into_inner()).get(domain).is_some_and(|(_, exp)| *exp > t)
+    }
+
+    /// Retorna o valor `key_authorization` pendente para um desafio HTTP-01 (`/.well-known/acme-challenge/{token}`).
+    pub fn http_challenge(&self, domain: &str, token: &str) -> Option<String> {
+        self.http_challenges
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(domain.to_ascii_lowercase(), token.to_string()))
+            .cloned()
     }
 
     /// Replaces the allow-list. New names get their cached certificate from disk right away
@@ -126,11 +191,13 @@ impl Certs {
     /// True when an HTTPS handshake for `domain` (lowercase) can succeed right now.
     pub fn has_cert(&self, domain: &str) -> bool {
         let t = now();
-        self.domains
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(domain)
-            .is_some_and(|e| e.key.is_some() && e.not_after > t)
+        self.has_valid_custom_cert(domain, t)
+            || self
+                .domains
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(domain)
+                .is_some_and(|e| e.key.is_some() && e.not_after > t)
     }
 
     fn retry_path(&self, domain: &str) -> PathBuf {
@@ -149,9 +216,15 @@ impl ResolvesServerCert for Certs {
         if hello.alpn().is_some_and(|a| a.eq([ACME_ALPN])) {
             return self.challenges.read().unwrap_or_else(|e| e.into_inner()).get(&name).cloned();
         }
+        let t = now();
+        if let Some((key, exp)) = self.custom_domains.read().unwrap_or_else(|e| e.into_inner()).get(&name)
+            && *exp > t
+        {
+            return Some(Arc::clone(key));
+        }
         let map = self.domains.read().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(&name)?;
-        (entry.not_after > now()).then(|| entry.key.clone()).flatten()
+        (entry.not_after > t).then(|| entry.key.clone()).flatten()
     }
 }
 
@@ -312,7 +385,7 @@ pub async fn run_acme(certs: Arc<Certs>, mut shutdown: watch::Receiver<bool>) {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(_, e)| is_due(e, t))
+            .filter(|(d, e)| is_due(e, t) && !certs.has_valid_custom_cert(d, t))
             .map(|(d, _)| d.clone())
             .collect();
         for domain in due {
@@ -320,8 +393,15 @@ pub async fn run_acme(certs: Arc<Certs>, mut shutdown: watch::Receiver<bool>) {
                 return;
             }
             // O snapshot pode estar minutos atrasado (tentativas são sequenciais): só a lista
-            // permitida atual pode gerar uma ordem.
-            if !certs.domains.read().unwrap_or_else(|e| e.into_inner()).get(&domain).is_some_and(|e| is_due(e, now())) {
+            // permitida atual pode gerar uma ordem, e certificados customizados têm precedência.
+            if certs.has_valid_custom_cert(&domain, now())
+                || !certs
+                    .domains
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&domain)
+                    .is_some_and(|e| is_due(e, now()))
+            {
                 continue;
             }
             // instant-acme não define timeout de requisição: uma conexão travada na CA pararia
@@ -335,12 +415,12 @@ pub async fn run_acme(certs: Arc<Certs>, mut shutdown: watch::Receiver<bool>) {
                     issue(&certs, acc, &domain).await
                 }) => res,
                 _ = crate::proxy::wait_shutdown(&mut shutdown) => {
-                    certs.challenges.write().unwrap_or_else(|e| e.into_inner()).remove(&domain);
+                    clear_challenges(&certs, &domain);
                     return;
                 }
             };
             let result = attempt.unwrap_or_else(|_| Err("ACME attempt timed out after 120s".into()));
-            certs.challenges.write().unwrap_or_else(|e| e.into_inner()).remove(&domain);
+            clear_challenges(&certs, &domain);
             // The guard is released before any file I/O or logging: every TLS handshake takes
             // this lock.
             let (line, retry_file) = {
@@ -426,7 +506,38 @@ async fn load_account(certs: &Certs) -> Result<Account, Error> {
     Ok(account)
 }
 
+fn clear_challenges(certs: &Certs, domain: &str) {
+    certs.challenges.write().unwrap_or_else(|e| e.into_inner()).remove(domain);
+    certs.http_challenges.write().unwrap_or_else(|e| e.into_inner()).retain(|(d, _), _| d != domain);
+}
+
 async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
+    match certs.challenge_mode {
+        AcmeChallengeMode::TlsAlpn01 => issue_with(certs, account, domain, ChallengeType::TlsAlpn01).await,
+        AcmeChallengeMode::Http01 => issue_with(certs, account, domain, ChallengeType::Http01).await,
+        AcmeChallengeMode::Auto => {
+            if !certs.https_active.load(Ordering::Relaxed) {
+                return issue_with(certs, account, domain, ChallengeType::Http01).await;
+            }
+            match issue_with(certs, account, domain, ChallengeType::TlsAlpn01).await {
+                Ok(res) => Ok(res),
+                Err(err) if ca_unreachable(&err) => Err(err),
+                Err(err) => {
+                    clear_challenges(certs, domain);
+                    log!("tls: tls-alpn-01 falhou para {domain} ({err}); tentando fallback http-01");
+                    issue_with(certs, account, domain, ChallengeType::Http01).await
+                }
+            }
+        }
+    }
+}
+
+async fn issue_with(
+    certs: &Certs,
+    account: &Account,
+    domain: &str,
+    challenge_type: ChallengeType,
+) -> Result<(Arc<CertifiedKey>, u64, u64), Error> {
     let ids = [Identifier::Dns(domain.to_string())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await?;
     let mut authorizations = order.authorizations();
@@ -437,9 +548,25 @@ async fn issue(certs: &Certs, account: &Account, domain: &str) -> Result<(Arc<Ce
             AuthorizationStatus::Valid => continue,
             s => return Err(format!("authorization is {s:?}").into()),
         }
-        let mut challenge = authz.challenge(ChallengeType::TlsAlpn01).ok_or("CA offered no tls-alpn-01 challenge")?;
-        let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
-        certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+        let mut challenge = authz
+            .challenge(challenge_type.clone())
+            .ok_or_else(|| format!("CA offered no {challenge_type:?} challenge"))?;
+        match challenge_type {
+            ChallengeType::TlsAlpn01 => {
+                let cert = challenge_cert(domain, challenge.key_authorization().digest().as_ref())?;
+                certs.challenges.write().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), cert);
+            }
+            ChallengeType::Http01 => {
+                let token = challenge.token.clone();
+                let key_auth = challenge.key_authorization().as_str().to_string();
+                certs
+                    .http_challenges
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((domain.to_string(), token), key_auth);
+            }
+            _ => return Err("unsupported ACME challenge type".into()),
+        }
         challenge.set_ready().await?;
     }
     let status = order.poll_ready(&RetryPolicy::default()).await?;
@@ -581,6 +708,15 @@ pub fn test_store(tag: &str, with_cert: &[&str], without_cert: &[&str]) -> Arc<C
     }
     certs.set_domains(&[with_cert, without_cert].concat());
     certs
+}
+
+#[cfg(test)]
+pub fn insert_test_http_challenge(certs: &Certs, domain: &str, token: &str, key_auth: &str) {
+    certs
+        .http_challenges
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((domain.to_ascii_lowercase(), token.to_string()), key_auth.to_string());
 }
 
 #[cfg(test)]
@@ -950,6 +1086,53 @@ mod tests {
         assert_eq!(res.status(), 200);
         assert_eq!(res.into_body().collect().await.unwrap().to_bytes().as_ref(), b"drained");
         srv.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn custom_certs_override_acme_and_resolve_tls_handshake() {
+        let certs = Certs::new(&temp_dir("custom"), "https://pebble.invalid/dir", None).unwrap();
+        let _acme_cert = plant(&certs, "app.test");
+        certs.set_domains(&["app.test"]);
+
+        // Gera certificado customizado distinto para o mesmo domínio: precisa ter precedência.
+        let mut params = rcgen::CertificateParams::new(vec!["app.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 11, 1);
+        params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+        let custom_key = rcgen::KeyPair::generate().unwrap();
+        let custom_cert = params.self_signed(&custom_key).unwrap();
+        let custom_pem = format!("{}\n{}", custom_key.serialize_pem(), custom_cert.pem());
+
+        let mut exp_params = rcgen::CertificateParams::new(vec!["expired-custom.test".to_string()]).unwrap();
+        exp_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        exp_params.not_after = rcgen::date_time_ymd(2020, 2, 1);
+        let exp_key = rcgen::KeyPair::generate().unwrap();
+        let exp_cert = exp_params.self_signed(&exp_key).unwrap();
+        let exp_pem = format!("{}\n{}", exp_key.serialize_pem(), exp_cert.pem());
+
+        certs.set_custom_certs(&[
+            ("APP.TEST".to_string(), custom_pem, 0),
+            ("expired-custom.test".to_string(), exp_pem, 0),
+        ]);
+
+        assert!(certs.has_cert("app.test"));
+        assert!(certs.has_valid_custom_cert("app.test", now()));
+        assert!(!certs.has_cert("expired-custom.test"));
+
+        // Cliente confiando APENAS no certificado customizado consegue concluir o handshake TLS.
+        let addr = start(certs.clone()).await;
+        let h1 = client(&[custom_cert.der().clone()], &[b"http/1.1"]);
+        assert_eq!(get(connect(&h1, addr, "app.test").await.unwrap(), "app.test").await, "hello HTTP/1.1 peer=true");
+
+        // HTTP-01 challenge lookup case-insensitive.
+        certs
+            .http_challenges
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(("app.test".into(), "tok123".into()), "tok123.thumb".into());
+        assert_eq!(certs.http_challenge("APP.Test", "tok123").as_deref(), Some("tok123.thumb"));
+        assert_eq!(certs.http_challenge("app.test", "other"), None);
+
         let _ = std::fs::remove_dir_all(certs.dir.parent().unwrap());
     }
 }

@@ -1,7 +1,10 @@
 //! Motor de deploy: validação das entradas, chamadas ao Docker e o worker da fila.
 
+use crate::buildplan::{DetectOpts, PROBE_FILES, dockerignore, safe_subpath, should_use_railpack};
 use crate::db::{App, Db, InterruptedRecovery};
+use crate::notify::NotifyThrottle;
 use crate::vault::SecretScrubber;
+use base64::Engine as _;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -40,6 +43,7 @@ pub struct Ctx {
     pub cancellations: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     pub shutdown: watch::Receiver<bool>,
     pub admin_token_hash: Arc<RwLock<Option<String>>>,
+    pub notify_throttle: NotifyThrottle,
 }
 
 #[cfg(test)]
@@ -53,6 +57,7 @@ pub fn test_ctx(db: Db, data_dir: PathBuf) -> (Ctx, watch::Sender<bool>) {
         cancellations: Arc::new(Mutex::new(HashMap::new())),
         shutdown: rx,
         admin_token_hash: Arc::new(RwLock::new(None)),
+        notify_throttle: NotifyThrottle::new(Duration::from_secs(60)),
     };
     (ctx, tx)
 }
@@ -159,6 +164,44 @@ pub fn validate_domain(s: &str) -> Result<(), String> {
     crate::tls::valid_name(s).then_some(()).ok_or_else(|| {
         "domínio inválido: use minúsculas, ex.: app.exemplo.com.br (sem http://, porta ou curinga)".into()
     })
+}
+
+pub fn validate_build_pack(bp: &str) -> Result<(), String> {
+    matches!(bp, "auto" | "dockerfile" | "compose" | "railpack" | "static" | "image")
+        .then_some(())
+        .ok_or_else(|| format!("build_pack inválido: {bp:?}"))
+}
+
+pub fn validate_cmd_hook(cmd: &str) -> Result<(), String> {
+    let t = cmd.trim();
+    if t.is_empty() || cmd.len() > 1024 || cmd.contains('\0') {
+        return Err("comando de hook deve ter entre 1 e 1024 caracteres sem bytes nulos".into());
+    }
+    Ok(())
+}
+
+pub fn validate_volume_name(s: &str) -> Result<(), String> {
+    let ok = !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    ok.then_some(()).ok_or_else(|| "nome de volume inválido".into())
+}
+
+pub fn validate_container_path(s: &str) -> Result<(), String> {
+    let ok = s.starts_with('/')
+        && s.len() <= 255
+        && !s.contains("..")
+        && !s.contains(':')
+        && !s.contains('\0')
+        && !s.chars().any(char::is_control);
+    ok.then_some(()).ok_or_else(|| "caminho no container inválido (use caminho absoluto sem '..' nem ':')".into())
+}
+
+pub fn validate_watch_path(s: &str) -> Result<(), String> {
+    let t = s.trim();
+    let ok = !t.is_empty() && t.len() <= 200 && !t.contains("..") && !t.contains('\0');
+    ok.then_some(()).ok_or_else(|| "watch_path inválido".into())
 }
 
 // ---------- portas locais ----------
@@ -294,12 +337,27 @@ pub fn env_file_content(env: &BTreeMap<String, String>) -> String {
 
 /// `host_port`: porta loopback (quando em modo loopback); `bridge_network`: rede isolada
 /// (ex.: `cais-internal` em Docker < 28, sem publicar `-p` no host).
+#[cfg(test)]
 pub fn run_args(
     app: &App,
     image: &str,
     container: &str,
     env_file: Option<&str>,
     secret_mounts: &[(String, String)],
+    host_port: Option<u16>,
+    bridge_network: Option<&str>,
+) -> Vec<String> {
+    run_args_with_mounts(app, image, container, env_file, secret_mounts, &[], host_port, bridge_network)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_args_with_mounts(
+    app: &App,
+    image: &str,
+    container: &str,
+    env_file: Option<&str>,
+    secret_mounts: &[(String, String)],
+    extra_mounts: &[(String, String, bool)],
     host_port: Option<u16>,
     bridge_network: Option<&str>,
 ) -> Vec<String> {
@@ -345,14 +403,30 @@ pub fn run_args(
         a.push("-v".into());
         a.push(format!("{host_path}:/run/secrets/{key}:ro"));
     }
+    for (src, dst, ro) in extra_mounts {
+        a.push("-v".into());
+        if *ro {
+            a.push(format!("{src}:{dst}:ro"));
+        } else {
+            a.push(format!("{src}:{dst}"));
+        }
+    }
     a.push(image.into());
     a
 }
 
 /// Argumentos de `docker build`. As variáveis de build entram como SEGREDO do BuildKit
 /// (`--secret id=env`): ficam disponíveis no build sem ir para argv nem para as camadas.
+#[cfg(test)]
 pub fn build_args(tag: &str, dir: &str, dep: i64, env_file: Option<&str>) -> Vec<String> {
+    build_args_opts(tag, dir, dep, env_file, false)
+}
+
+pub fn build_args_opts(tag: &str, dir: &str, dep: i64, env_file: Option<&str>, no_cache: bool) -> Vec<String> {
     let mut a: Vec<String> = ["build", "-t", tag].map(String::from).to_vec();
+    if no_cache {
+        a.push("--no-cache".into());
+    }
     // Sempre: o conteúdo do segredo não entra na chave de cache do BuildKit. O Dockerfile
     // gerado (e o do repositório, se quiser as variáveis no build) declara `ARG CAIS_DEPLOY`
     // antes do RUN que monta o segredo; mudar o valor refaz o passo quando só as variáveis
@@ -424,60 +498,145 @@ pub(crate) fn extract_dockerfile_expose(dockerfile: &str) -> Option<u16> {
     None
 }
 
-/// Prepara o checkout para o build. Devolve a porta sugerida quando o Dockerfile foi gerado ou extraída de `EXPOSE`.
-fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option<u16>, String> {
+enum CheckoutOutcome {
+    DockerBuild { ctx_dir: PathBuf, port: Option<u16> },
+    Railpack { ctx_dir: PathBuf },
+}
+
+fn railpack_available() -> bool {
+    std::process::Command::new("railpack")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn matches_watch_paths(changed: &[&str], watch_paths: &[String]) -> bool {
+    if watch_paths.is_empty() {
+        return true;
+    }
+    changed.iter().any(|file| {
+        let f = file.trim().trim_start_matches("./").trim_start_matches('/');
+        watch_paths.iter().any(|rule| {
+            let r = rule.trim().trim_start_matches("./").trim_start_matches('/').trim_end_matches("/**");
+            if let Some((prefix, suffix)) = r.split_once('*') {
+                let p = prefix.trim_end_matches('*');
+                let s = suffix.trim_start_matches('*');
+                f.starts_with(p) && f.ends_with(s)
+            } else {
+                let r = r.trim_end_matches('/');
+                f == r || f.starts_with(&format!("{r}/"))
+            }
+        })
+    })
+}
+
+fn prepare_checkout_ctx(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<CheckoutOutcome, String> {
     // `.git` sai sempre: guarda o histórico e a URL de origem, e um Dockerfile com `COPY . .`
-    // o levaria para a imagem. O `.dockerignore` não é garantia (o repositório pode trazer o seu).
+    // o levaria para a imagem.
     let git_dir = dir.join(".git");
     if std::fs::symlink_metadata(&git_dir).is_ok() {
         std::fs::remove_dir_all(&git_dir).map_err(|e| format!("não consegui remover .git: {e}"))?;
     }
-    match std::fs::symlink_metadata(dir.join("Dockerfile")) {
-        Ok(meta) if meta.is_file() => {
-            let exposed = if app.domain.is_some() && app.port.is_none() {
-                read_repo_file(dir, "Dockerfile").and_then(|df| extract_dockerfile_expose(&df))
-            } else {
-                None
-            };
-            if let Some(p) = exposed {
-                ctx.db.log(dep, &format!("[cais] porta {p} detectada via EXPOSE no Dockerfile"));
-            }
-            return Ok(exposed);
+
+    let build_ctx = match app.base_directory.as_deref() {
+        Some(sub) => {
+            let clean = safe_subpath(sub)?;
+            if clean.is_empty() { dir.to_path_buf() } else { dir.join(clean) }
         }
-        Ok(_) => return Err("o Dockerfile do repositório não é um arquivo comum (link ou pasta)".into()),
-        Err(_) => {}
+        None => dir.to_path_buf(),
+    };
+    if !build_ctx.is_dir() {
+        return Err(format!(
+            "base_directory {:?} não existe no repositório",
+            app.base_directory.as_deref().unwrap_or("")
+        ));
     }
-    // Sem Dockerfile: o cais gera um para as stacks que conhece.
-    if std::fs::symlink_metadata(dir.join("Dockerfile.dockerignore")).is_ok() {
-        return Err(
-            "o repositório tem Dockerfile.dockerignore mas não tem Dockerfile: adicione um Dockerfile na raiz".into()
-        );
+
+    if app.build_pack == "railpack" {
+        should_use_railpack("railpack", None, railpack_available())?;
+        return Ok(CheckoutOutcome::Railpack { ctx_dir: build_ctx });
     }
-    // Só os nomes fixos que o gerador declara: nenhum caminho vem do conteúdo do repositório.
-    let read = |name: &str| crate::buildplan::PROBE_FILES.contains(&name).then(|| read_repo_file(dir, name)).flatten();
-    let plan = crate::buildplan::detect(&read, &app.name)?;
+
+    if app.build_pack != "static" {
+        match std::fs::symlink_metadata(build_ctx.join("Dockerfile")) {
+            Ok(meta) if meta.is_file() => {
+                let exposed = if app.domain.is_some() && app.port.is_none() {
+                    read_repo_file(&build_ctx, "Dockerfile").and_then(|df| extract_dockerfile_expose(&df))
+                } else {
+                    None
+                };
+                if let Some(p) = exposed {
+                    ctx.db.log(dep, &format!("[cais] porta {p} detectada via EXPOSE no Dockerfile"));
+                }
+                return Ok(CheckoutOutcome::DockerBuild { ctx_dir: build_ctx, port: exposed });
+            }
+            Ok(_) => return Err("o Dockerfile do repositório não é um arquivo comum (link ou pasta)".into()),
+            Err(_) => {
+                if app.build_pack == "dockerfile" {
+                    return Err("build_pack 'dockerfile' selecionado, mas nenhum Dockerfile foi encontrado".into());
+                }
+            }
+        }
+    }
+
+    if std::fs::symlink_metadata(build_ctx.join("Dockerfile.dockerignore")).is_ok() {
+        return Err("o repositório tem Dockerfile.dockerignore mas não tem Dockerfile: adicione um Dockerfile".into());
+    }
+
+    let read = |name: &str| PROBE_FILES.contains(&name).then(|| read_repo_file(&build_ctx, name)).flatten();
+    let opts = DetectOpts { build_pack: &app.build_pack, publish_directory: app.publish_directory.as_deref() };
+    let plan = match crate::buildplan::detect_with_opts(&read, &app.name, &opts) {
+        Ok(p) => p,
+        Err(err) => {
+            if should_use_railpack(&app.build_pack, Some(&err), railpack_available())? {
+                ctx.db.log(dep, "[cais] usando fallback Railpack para gerar plano de build");
+                return Ok(CheckoutOutcome::Railpack { ctx_dir: build_ctx });
+            }
+            return Err(err);
+        }
+    };
+
     ctx.db.log(dep, &format!("[cais] repositório sem Dockerfile: gerando um para {}", plan.kind));
     for note in &plan.notes {
         ctx.db.log(dep, &format!("[cais] {note}"));
     }
-    write_repo_file(dir, "Dockerfile", &plan.dockerfile)?;
+    write_repo_file(&build_ctx, "Dockerfile", &plan.dockerfile)?;
     for (name, content) in &plan.extra_files {
-        write_repo_file(dir, name, content)?;
+        write_repo_file(&build_ctx, name, content)?;
     }
-    if std::fs::symlink_metadata(dir.join(".dockerignore")).is_err() {
-        write_repo_file(dir, ".dockerignore", &crate::buildplan::dockerignore())?;
+    if std::fs::symlink_metadata(build_ctx.join(".dockerignore")).is_err() {
+        write_repo_file(&build_ctx, ".dockerignore", &dockerignore())?;
     }
-    Ok(Some(plan.port))
+    Ok(CheckoutOutcome::DockerBuild { ctx_dir: build_ctx, port: Some(plan.port) })
+}
+
+/// Prepara o checkout para o build. Devolve a porta sugerida quando o Dockerfile foi gerado ou extraída de `EXPOSE`.
+#[cfg(test)]
+fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option<u16>, String> {
+    match prepare_checkout_ctx(ctx, dep, app, dir)? {
+        CheckoutOutcome::DockerBuild { port, .. } => Ok(port),
+        CheckoutOutcome::Railpack { .. } => Ok(None),
+    }
 }
 
 // ---------- execução de processos e redação de segredos ----------
 
-pub(crate) fn build_scrubber(app: &App) -> SecretScrubber {
+pub(crate) fn build_scrubber_with(
+    app: &App,
+    extra_env: &BTreeMap<String, String>,
+    extra_secrets: &[&str],
+) -> SecretScrubber {
     let mut secrets: Vec<&str> = Vec::new();
     if let Some(tok) = app.git_token.as_deref() {
         secrets.push(tok);
     }
-    for map in [&app.env, &app.build_env, &app.build_secrets] {
+    for s in extra_secrets {
+        secrets.push(s);
+    }
+    for map in [extra_env, &app.env, &app.build_env, &app.build_secrets] {
         for v in map.values() {
             secrets.push(v.as_str());
             if v.contains(['\n', '\r']) {
@@ -488,6 +647,10 @@ pub(crate) fn build_scrubber(app: &App) -> SecretScrubber {
         }
     }
     SecretScrubber::new(secrets)
+}
+
+pub(crate) fn build_scrubber(app: &App) -> SecretScrubber {
+    build_scrubber_with(app, &BTreeMap::new(), &[])
 }
 
 /// Lê bytes, redige segredos em cada linha (inclusive no `tail` retornado) e grava em lote
@@ -561,7 +724,7 @@ pub(crate) async fn pump<R: AsyncRead + Unpin>(reader: R, db: &Db, dep: i64, scr
     Vec::from(tail).join(" | ")
 }
 
-async fn wait_true(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_true(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -631,7 +794,7 @@ async fn exec(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run(
+pub(crate) async fn run(
     ctx: &Ctx,
     dep: i64,
     bin: &str,
@@ -677,7 +840,7 @@ pub const TAG_PREFIX: &str = "refs/tags/";
 
 /// Busca o código do app em `dir`. Sem recuo de branch para tag: um branch criado com o
 /// nome de uma tag não pode tomar o lugar dela.
-async fn fetch_source(
+pub(crate) async fn fetch_source(
     ctx: &Ctx,
     dep: i64,
     app: &App,
@@ -721,7 +884,7 @@ async fn fetch_source(
     Ok(())
 }
 
-async fn docker(
+pub(crate) async fn docker(
     ctx: &Ctx,
     dep: i64,
     args: &[&str],
@@ -734,7 +897,7 @@ async fn docker(
 }
 
 /// Roda o docker sem gravar no log e devolve o stdout, ou o motivo da falha.
-async fn docker_output(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn docker_output(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
     let fut = Command::new(&ctx.docker).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(SHORT, fut).await {
         Ok(Ok(o)) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
@@ -768,40 +931,188 @@ async fn app_containers(ctx: &Ctx, app: &str, include_stopped: bool) -> Result<V
 
 // ---------- o deploy ----------
 
-/// Devolve a imagem e, quando o Dockerfile foi gerado pelo cais, a porta que ele usa.
+struct TempDockerConfig(PathBuf);
+
+impl Drop for TempDockerConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempDockerConfig {
+    async fn prepare(data_dir: &Path, dep: i64, registry: &crate::db::Registry) -> Result<Self, String> {
+        let dir = data_dir.join("tmp").join(format!("docker-cfg-{dep}"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("falha ao criar DOCKER_CONFIG temporário: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+        }
+        let creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", registry.username, registry.password).as_bytes());
+        let json = serde_json::json!({
+            "auths": {
+                &registry.url: { "auth": creds }
+            }
+        })
+        .to_string();
+        write_mode_file(&dir.join("config.json"), json.as_bytes(), 0o600).await?;
+        Ok(Self(dir))
+    }
+
+    fn path_str(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+async fn check_watch_paths_skip(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> bool {
+    if app.watch_paths.is_empty() || app.container.is_none() {
+        return false;
+    }
+    let prev_sha = ctx
+        .db
+        .app_deployments(app.id, 15)
+        .ok()
+        .and_then(|deps| deps.into_iter().find(|d| d.id != dep && d.status == "succeeded" && d.kind == "deploy"))
+        .and_then(|d| d.commit_sha);
+    let Some(prev) = prev_sha else {
+        return false;
+    };
+    let out = Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "diff", "--name-only", &format!("{prev}..HEAD")])
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let Ok(out) = out else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let files: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    !files.is_empty() && !matches_watch_paths(&files, &app.watch_paths)
+}
+
+enum BuildOutcome {
+    Ready { image: String, port: Option<u16> },
+    SkippedWatchPaths,
+}
+
+async fn build_with_railpack(
+    ctx: &Ctx,
+    dep: i64,
+    ctx_dir: &Path,
+    tag: &str,
+    docker_envs: &[(&str, &str)],
+    scrubber: &SecretScrubber,
+    cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let plan_dir = ctx.data_dir.join("tmp").join(format!("railpack-{dep}"));
+    let _ = tokio::fs::remove_dir_all(&plan_dir).await;
+    tokio::fs::create_dir_all(&plan_dir).await.map_err(|e| e.to_string())?;
+    let plan_path = plan_dir.join("railpack-plan.json");
+    let info_path = plan_dir.join("railpack-info.json");
+    let prep_args = vec![
+        "prepare".to_string(),
+        ctx_dir.to_string_lossy().into_owned(),
+        "--plan-out".into(),
+        plan_path.to_string_lossy().into_owned(),
+        "--info-out".into(),
+        info_path.to_string_lossy().into_owned(),
+    ];
+    let res = run(ctx, dep, "railpack", &prep_args, &[], scrubber, LONG, Some(cancel.clone())).await;
+    if res.is_ok() && plan_path.exists() {
+        let bx_args = vec![
+            "buildx".to_string(),
+            "build".into(),
+            "-t".into(),
+            tag.to_string(),
+            "--load".into(),
+            "-f".into(),
+            plan_path.to_string_lossy().into_owned(),
+            ctx_dir.to_string_lossy().into_owned(),
+        ];
+        let mut envs = vec![("DOCKER_BUILDKIT", "1")];
+        envs.extend_from_slice(docker_envs);
+        let built = run(ctx, dep, &ctx.docker, &bx_args, &envs, scrubber, LONG, Some(cancel)).await;
+        let _ = tokio::fs::remove_dir_all(&plan_dir).await;
+        return built;
+    }
+    let _ = tokio::fs::remove_dir_all(&plan_dir).await;
+    run(
+        ctx,
+        dep,
+        "railpack",
+        &["build".into(), ctx_dir.to_string_lossy().into_owned(), "--name".into(), tag.to_string()],
+        docker_envs,
+        scrubber,
+        LONG,
+        Some(cancel),
+    )
+    .await
+}
+
+/// Devolve a imagem construída/baixada ou indicação de skip por `watch_paths`.
 async fn build_image(
     ctx: &Ctx,
     dep: i64,
     app: &App,
     build_env_file: Option<&str>,
+    registry: Option<&crate::db::Registry>,
     scrubber: &SecretScrubber,
     cancel: watch::Receiver<bool>,
-) -> Result<(String, Option<u16>), String> {
+) -> Result<BuildOutcome, String> {
+    let _reg_cfg = match registry {
+        Some(reg) => Some(TempDockerConfig::prepare(&ctx.data_dir, dep, reg).await?),
+        None => None,
+    };
+    let docker_cfg_env: Vec<(&str, String)> = _reg_cfg.iter().map(|c| ("DOCKER_CONFIG", c.path_str())).collect();
+    let docker_envs: Vec<(&str, &str)> = docker_cfg_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
     if app.source_kind == "image" {
-        docker(ctx, dep, &["pull", &app.source], scrubber, LONG, Some(cancel)).await?;
-        return Ok((app.source.clone(), None));
+        let pull_args = vec!["pull".to_string(), app.source.clone()];
+        run(ctx, dep, &ctx.docker, &pull_args, &docker_envs, scrubber, LONG, Some(cancel)).await?;
+        let _ = ctx.db.set_image_tag(dep, &app.source);
+        return Ok(BuildOutcome::Ready { image: app.source.clone(), port: None });
     }
     let dir = ctx.data_dir.join("builds").join(dep.to_string());
     tokio::fs::create_dir_all(dir.parent().unwrap()).await.map_err(|e| e.to_string())?;
     let tag = format!("cais/{}:{dep}", app.name);
     let result = async {
         fetch_source(ctx, dep, app, &dir, scrubber, cancel.clone()).await?;
-        let port = prepare_checkout(ctx, dep, app, &dir)?;
-        if app.domain.is_some() && app.port.is_none() && port.is_none() {
-            return Err("app com domínio precisa de port (a porta interna do container)".into());
+        if check_watch_paths_skip(ctx, dep, app, &dir).await {
+            return Ok(BuildOutcome::SkippedWatchPaths);
         }
+        let outcome = prepare_checkout_ctx(ctx, dep, app, &dir)?;
         let _ = ctx.db.set_image_tag(dep, &tag);
-        let args = build_args(&tag, &dir.to_string_lossy(), dep, build_env_file);
-        // DOCKER_BUILDKIT=1: sem BuildKit o `--secret` e o `RUN --mount` não existem.
-        run(ctx, dep, &ctx.docker, &args, &[("DOCKER_BUILDKIT", "1")], scrubber, LONG, Some(cancel)).await?;
-        Ok(port)
+        match outcome {
+            CheckoutOutcome::DockerBuild { ctx_dir, port } => {
+                if (app.domain.is_some() || !ctx.db.app_domains(app.id).unwrap_or_default().is_empty())
+                    && app.port.is_none()
+                    && port.is_none()
+                {
+                    return Err("app com domínio precisa de port (a porta interna do container)".into());
+                }
+                let args =
+                    build_args_opts(&tag, &ctx_dir.to_string_lossy(), dep, build_env_file, app.disable_build_cache);
+                // DOCKER_BUILDKIT=1: sem BuildKit o `--secret` e o `RUN --mount` não existem.
+                let mut envs = vec![("DOCKER_BUILDKIT", "1")];
+                envs.extend_from_slice(&docker_envs);
+                run(ctx, dep, &ctx.docker, &args, &envs, scrubber, LONG, Some(cancel)).await?;
+                Ok(BuildOutcome::Ready { image: tag.clone(), port })
+            }
+            CheckoutOutcome::Railpack { ctx_dir } => {
+                build_with_railpack(ctx, dep, &ctx_dir, &tag, &docker_envs, scrubber, cancel).await?;
+                Ok(BuildOutcome::Ready { image: tag.clone(), port: None })
+            }
+        }
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    result.map(|port| (tag, port))
+    result
 }
 
-async fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) async fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     let _ = tokio::fs::remove_file(path).await;
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -814,11 +1125,11 @@ async fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), S
     file.sync_all().await.map_err(|e| format!("não consegui sincronizar arquivo {}: {e}", path.display()))
 }
 
-async fn write_env_file(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) async fn write_env_file(path: &Path, content: &str) -> Result<(), String> {
     write_mode_file(path, content.as_bytes(), 0o600).await
 }
 
-async fn prepare_runtime_env(
+pub(crate) async fn prepare_runtime_env(
     data_dir: &Path,
     dep: i64,
     env: &BTreeMap<String, String>,
@@ -866,6 +1177,73 @@ async fn prepare_runtime_env(
     Ok((single_env, mounts))
 }
 
+async fn prepare_extra_mounts(
+    ctx: &Ctx,
+    app: &App,
+    extra_secrets: &mut Vec<String>,
+) -> Result<Vec<(String, String, bool)>, String> {
+    let mut mounts = Vec::new();
+    for vol in ctx.db.app_volumes(app.id).map_err(|e| e.to_string())? {
+        validate_volume_name(&vol.name)?;
+        validate_container_path(&vol.container_path)?;
+        docker_output(ctx, &["volume", "create", &vol.name]).await?;
+        mounts.push((vol.name, vol.container_path, vol.read_only));
+    }
+
+    let files = ctx.db.app_inline_files(app.id).map_err(|e| e.to_string())?;
+    if !files.is_empty() {
+        let files_dir = ctx.data_dir.join("files").join(&app.name);
+        let _ = tokio::fs::remove_dir_all(&files_dir).await;
+        tokio::fs::create_dir_all(&files_dir).await.map_err(|e| format!("falha ao criar pasta files: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&files_dir, std::fs::Permissions::from_mode(0o700)).await;
+        }
+        for f in files {
+            validate_container_path(&f.container_path)?;
+            extra_secrets.push(f.content.clone());
+            let host_file = files_dir.join(format!("file-{}", f.id));
+            write_mode_file(&host_file, f.content.as_bytes(), f.mode).await?;
+            let abs = std::fs::canonicalize(&host_file).map_err(|e| e.to_string())?;
+            mounts.push((abs.to_string_lossy().into_owned(), f.container_path, true));
+        }
+    }
+    Ok(mounts)
+}
+
+async fn connect_project_network(ctx: &Ctx, app: &App, container: &str) {
+    if let Ok(slug) = ctx.db.environment_project_slug(app.environment_id) {
+        let proj_net = crate::compose::project_network_name(&slug);
+        if ensure_network(ctx, &proj_net).await.is_ok() {
+            let _ = docker_output(ctx, &["network", "connect", &proj_net, container]).await;
+        }
+    }
+}
+
+async fn resolve_network_for_app(ctx: &Ctx, app: &App, has_domains: bool) -> Result<NetworkMode, String> {
+    if app.port.is_some() || has_domains || app.source_kind == "git" {
+        let version = docker_output(ctx, &["version", "--format", "{{.Server.Version}}"])
+            .await
+            .map_err(|e| format!("não consegui falar com o Docker: {e}"))?;
+        let mode = resolve_network_mode(std::env::var("CAIS_NETWORK_MODE").ok().as_deref(), &version)?;
+        if app.host_port.is_some() && mode == NetworkMode::Bridge {
+            return Err("host_port não é suportado no modo bridge (Docker < 28)".into());
+        }
+        Ok(mode)
+    } else {
+        Ok(NetworkMode::Loopback)
+    }
+}
+
+async fn prune_excess_images(ctx: &Ctx, app: &App, keep_image: Option<&str>) {
+    if let Ok(tags) = ctx.db.succeeded_images_to_prune(app.id, app.images_to_keep, keep_image) {
+        for tag in tags {
+            let _ = docker_output(ctx, &["rmi", &tag]).await;
+        }
+    }
+}
+
 /// Desfaz um deploy que não deu certo: remove o container novo, religa os que foram parados
 /// e apaga a imagem recém-construída.
 async fn rollback(
@@ -897,16 +1275,29 @@ async fn deploy(
 ) -> Result<(), String> {
     // Revalida o que veio do banco: o deploy não confia que a linha passou pela API.
     validate_name(&app.name)?;
-    match app.source_kind.as_str() {
-        "image" => validate_image(&app.source)?,
-        _ => {
-            validate_git_url(&app.source)?;
-            if let Some(r) = &app.git_ref {
-                validate_git_ref(r)?;
-            }
-        }
+    validate_build_pack(&app.build_pack)?;
+    for wp in &app.watch_paths {
+        validate_watch_path(wp)?;
     }
-    for (key, value) in &app.env {
+    if let Some(cmd) = app.pre_deploy_cmd.as_deref() {
+        validate_cmd_hook(cmd)?;
+    }
+    if let Some(cmd) = app.post_deploy_cmd.as_deref() {
+        validate_cmd_hook(cmd)?;
+    }
+    if let Some(sub) = app.base_directory.as_deref() {
+        safe_subpath(sub)?;
+    }
+    if let Some(sub) = app.publish_directory.as_deref() {
+        safe_subpath(sub)?;
+    }
+
+    let shared_env = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
+    let mut merged_env = shared_env.clone();
+    for (k, v) in &app.env {
+        merged_env.insert(k.clone(), v.clone());
+    }
+    for (key, value) in &merged_env {
         validate_env(key, value)?;
     }
     for (key, value) in &app.build_env {
@@ -928,19 +1319,38 @@ async fn deploy(
         validate_domain(domain)?;
     }
 
-    let scrubber = build_scrubber(app);
-
-    let net_mode = if app.port.is_some() || app.domain.is_some() || app.source_kind == "git" {
-        let version = docker_output(ctx, &["version", "--format", "{{.Server.Version}}"])
-            .await
-            .map_err(|e| format!("não consegui falar com o Docker: {e}"))?;
-        resolve_network_mode(std::env::var("CAIS_NETWORK_MODE").ok().as_deref(), &version)?
-    } else {
-        NetworkMode::Loopback
-    };
-    if app.host_port.is_some() && net_mode == NetworkMode::Bridge {
-        return Err("host_port não é suportado no modo bridge (Docker < 28)".into());
+    let registry = app.registry_id.and_then(|rid| ctx.db.registry(rid).ok().flatten());
+    let mut extra_secrets = Vec::new();
+    let extra_mounts = prepare_extra_mounts(ctx, app, &mut extra_secrets).await?;
+    let mut extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    if let Some(ref reg) = registry {
+        extra_refs.push(reg.password.as_str());
     }
+    let scrubber = build_scrubber_with(app, &shared_env, &extra_refs);
+
+    if app.build_pack == "compose" || app.source_kind == "compose" {
+        if app.source_kind == "git" {
+            validate_git_url(&app.source)?;
+            if let Some(r) = &app.git_ref {
+                validate_git_ref(r)?;
+            }
+        }
+        return crate::compose::deploy(ctx, dep, app, &merged_env, fence_token, &scrubber, cancel).await;
+    }
+
+    match app.source_kind.as_str() {
+        "image" => validate_image(&app.source)?,
+        _ => {
+            validate_git_url(&app.source)?;
+            if let Some(r) = &app.git_ref {
+                validate_git_ref(r)?;
+            }
+        }
+    }
+
+    let app_domains = ctx.db.app_domains(app.id).unwrap_or_default();
+    let has_domains = app.domain.is_some() || !app_domains.is_empty();
+    let net_mode = resolve_network_for_app(ctx, app, has_domains).await?;
 
     let new = container_name(&app.name, dep);
     if docker_output(ctx, &["container", "inspect", "-f", "{{.Id}}", &new]).await.is_ok() {
@@ -959,16 +1369,22 @@ async fn deploy(
         if build_env_file.is_some() {
             write_env_file(&build_env_path, &env_file_content(&build_vars)).await?;
         }
-        build_image(ctx, dep, app, build_env_file.as_deref(), &scrubber, cancel.clone()).await
+        build_image(ctx, dep, app, build_env_file.as_deref(), registry.as_ref(), &scrubber, cancel.clone()).await
     }
     .await;
     let _ = tokio::fs::remove_file(&build_env_path).await;
-    let (image, planned_port) = built?;
+    let (image, planned_port) = match built? {
+        BuildOutcome::Ready { image, port } => (image, port),
+        BuildOutcome::SkippedWatchPaths => {
+            ctx.db.log(dep, "[cais] deploy ignorado: nenhuma alteração corresponde a watch_paths");
+            return Ok(());
+        }
+    };
 
     let mut app = app.clone();
     app.port = app.port.or(planned_port);
     let app = &app;
-    if app.domain.is_some() && app.port.is_none() {
+    if has_domains && app.port.is_none() {
         if app.source_kind == "git" {
             let _ = docker_output(ctx, &["rmi", &image]).await;
         }
@@ -976,7 +1392,7 @@ async fn deploy(
     }
     if app.port.is_some()
         && net_mode == NetworkMode::Bridge
-        && let Err(e) = ensure_internal_network(ctx).await
+        && let Err(e) = ensure_network(ctx, INTERNAL_NETWORK).await
     {
         if app.source_kind == "git" {
             let _ = docker_output(ctx, &["rmi", &image]).await;
@@ -986,7 +1402,7 @@ async fn deploy(
 
     let _ = ctx.db.set_deploy_stage(dep, "starting");
     let secrets_dir = ctx.data_dir.join("secrets").join(dep.to_string());
-    let (single_env, secret_mounts) = match prepare_runtime_env(&ctx.data_dir, dep, &app.env).await {
+    let (single_env, secret_mounts) = match prepare_runtime_env(&ctx.data_dir, dep, &merged_env).await {
         Ok(res) => res,
         Err(e) => {
             let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
@@ -1040,7 +1456,16 @@ async fn deploy(
             if rolling_loopback {
                 host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
             }
-            let args = run_args(app, &image, &new, env_file.as_deref(), &secret_mounts, host_port, bridge_network);
+            let args = run_args_with_mounts(
+                app,
+                &image,
+                &new,
+                env_file.as_deref(),
+                &secret_mounts,
+                &extra_mounts,
+                host_port,
+                bridge_network,
+            );
             match run(ctx, dep, &ctx.docker, &args, &[], &scrubber, SHORT, Some(cancel.clone())).await {
                 Err(e) if rolling_loopback && tries < 20 && is_port_conflict(&e) => {
                     tries += 1;
@@ -1056,6 +1481,7 @@ async fn deploy(
 
     let mut failure = started.err();
     if failure.is_none() {
+        connect_project_network(ctx, app, &new).await;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
             _ = wait_true(&mut cancel) => {
@@ -1064,6 +1490,16 @@ async fn deploy(
         }
         if failure.is_none() && !is_healthy(ctx, &new).await {
             failure = Some("o container novo parou ou reiniciou logo após iniciar".into());
+        }
+    }
+    if failure.is_none()
+        && let Some(pre) = app.pre_deploy_cmd.as_deref()
+    {
+        ctx.db.log(dep, "[cais] executando pre_deploy_cmd...");
+        if let Err(e) =
+            docker(ctx, dep, &["exec", &new, "/bin/sh", "-c", pre], &scrubber, LONG, Some(cancel.clone())).await
+        {
+            failure = Some(format!("pre_deploy_cmd falhou: {e}"));
         }
     }
     let target_upstream: Option<SocketAddr> = if failure.is_none() {
@@ -1086,7 +1522,8 @@ async fn deploy(
         None
     };
     if let (None, Some(target_addr)) = (&failure, target_upstream) {
-        let host = app.domain.as_deref().unwrap_or("127.0.0.1");
+        let host =
+            app.domain.as_deref().or_else(|| app_domains.first().map(|d| d.domain.as_str())).unwrap_or("127.0.0.1");
         failure = http_ready_addr(ctx, &new, target_addr, host, app, &mut cancel, true).await.err();
     }
     if failure.is_none() {
@@ -1114,6 +1551,13 @@ async fn deploy(
         return Err(error);
     }
 
+    if let Some(post) = app.post_deploy_cmd.as_deref() {
+        ctx.db.log(dep, "[cais] executando post_deploy_cmd...");
+        if let Err(e) = docker(ctx, dep, &["exec", &new, "/bin/sh", "-c", post], &scrubber, LONG, None).await {
+            ctx.db.log(dep, &format!("[cais] aviso: post_deploy_cmd falhou: {e}"));
+        }
+    }
+
     let _ = ctx.db.set_deploy_stage(dep, "cleaning");
     let others: Vec<String> =
         app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new).collect();
@@ -1124,26 +1568,139 @@ async fn deploy(
             &format!("rota trocada; aguardando {} s os pedidos em andamento no container antigo", drain.as_secs()),
         );
         tokio::time::sleep(drain).await;
-    } else if app.domain.is_some() {
+    } else if has_domains {
         tokio::time::sleep(ROUTE_PICKUP).await;
     }
     for old in others {
-        let old_image = docker_output(ctx, &["inspect", "-f", "{{.Image}}", &old]).await;
         let _ = docker_output(ctx, &["stop", &old]).await;
         let _ = docker(ctx, dep, &["rm", "-f", &old], &scrubber, SHORT, None).await;
-        if let Ok(id) = old_image {
-            let _ = docker_output(ctx, &["rmi", id.trim()]).await;
-        }
         if let Some(old_dep) = container_dep_id(&app.name, &old) {
             let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
         }
     }
+    prune_excess_images(ctx, app, Some(&image)).await;
     ctx.db.log(dep, &format!("deploy concluído: {new}"));
     Ok(())
 }
 
+/// Rollback 1-clique para a imagem já construída de um deploy anterior bem-sucedido (`images_to_keep`).
+pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) -> Result<String, String> {
+    let app = ctx.db.app(app_id).map_err(|e| e.to_string())?.ok_or_else(|| "app não encontrado".to_string())?;
+    let target = ctx
+        .db
+        .deployment(target_dep_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "deploy alvo não encontrado".to_string())?;
+    if target.app_id != app_id || target.status != "succeeded" {
+        return Err("rollback permitido apenas para deploys concluídos do mesmo app".into());
+    }
+    let image = target.image_tag.ok_or_else(|| "este deploy não possui imagem armazenada para rollback".to_string())?;
+    docker_output(ctx, &["image", "inspect", "-f", "{{.Id}}", &image])
+        .await
+        .map_err(|_| format!("imagem '{image}' não está mais disponível no host"))?;
+
+    let shared_env = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
+    let mut merged_env = shared_env.clone();
+    for (k, v) in &app.env {
+        merged_env.insert(k.clone(), v.clone());
+    }
+    let mut extra_secrets = Vec::new();
+    let extra_mounts = prepare_extra_mounts(ctx, &app, &mut extra_secrets).await?;
+    let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    let scrubber = build_scrubber_with(&app, &shared_env, &extra_refs);
+
+    let app_domains = ctx.db.app_domains(app.id).unwrap_or_default();
+    let net_mode = resolve_network_for_app(ctx, &app, app.domain.is_some() || !app_domains.is_empty()).await?;
+    if app.port.is_some() && net_mode == NetworkMode::Bridge {
+        ensure_network(ctx, INTERNAL_NETWORK).await?;
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() % 100_000_000) as i64;
+    let rb_id = 900_000_000 + now_ms;
+    let new = container_name(&app.name, rb_id);
+    let (single_env, secret_mounts) = prepare_runtime_env(&ctx.data_dir, rb_id, &merged_env).await?;
+    let env_path = ctx.data_dir.join(format!("env-{rb_id}"));
+    let env_file = (!single_env.is_empty()).then(|| env_path.to_string_lossy().into_owned());
+    if let Some(ref p) = env_file {
+        write_env_file(Path::new(p), &env_file_content(&single_env)).await?;
+    }
+
+    let rolling_loopback = app.port.is_some() && app.host_port.is_none() && net_mode == NetworkMode::Loopback;
+    let bridge_network = (app.port.is_some() && net_mode == NetworkMode::Bridge).then_some(INTERNAL_NETWORK);
+    let mut host_port = app.host_port;
+    let mut tries = 0;
+    let run_res = loop {
+        if rolling_loopback {
+            host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
+        }
+        let args = run_args_with_mounts(
+            &app,
+            &image,
+            &new,
+            env_file.as_deref(),
+            &secret_mounts,
+            &extra_mounts,
+            host_port,
+            bridge_network,
+        );
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match docker_output(ctx, &refs).await {
+            Err(e) if rolling_loopback && tries < 20 && is_port_conflict(&e) => {
+                tries += 1;
+                let _ = docker_output(ctx, &["rm", "-f", &new]).await;
+            }
+            other => break other,
+        }
+    };
+    let _ = tokio::fs::remove_file(&env_path).await;
+    if let Err(e) = run_res {
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+        return Err(scrubber.scrub(&e));
+    }
+
+    connect_project_network(ctx, &app, &new).await;
+    let upstream: Option<SocketAddr> = if net_mode == NetworkMode::Bridge {
+        if let Some(p) = app.port {
+            Some(SocketAddr::new(container_network_ip(ctx, &new, INTERNAL_NETWORK).await?, p))
+        } else {
+            None
+        }
+    } else {
+        host_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+    };
+
+    if let Some(addr) = upstream {
+        let host =
+            app.domain.as_deref().or_else(|| app_domains.first().map(|d| d.domain.as_str())).unwrap_or("127.0.0.1");
+        let (_tx, mut dummy_cancel) = watch::channel(false);
+        if let Err(e) = http_ready_addr(ctx, &new, addr, host, &app, &mut dummy_cancel, true).await {
+            let _ = docker_output(ctx, &["rm", "-f", &new]).await;
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+            return Err(e);
+        }
+    }
+
+    let up_str = upstream.map(|a| a.to_string());
+    ctx.db.bump_fence_and_set_live(app.id, &new, up_str.as_deref()).map_err(|e| e.to_string())?;
+    let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
+    tokio::time::sleep(drain).await;
+    for old in app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new) {
+        let _ = docker_output(ctx, &["stop", &old]).await;
+        let _ = docker_output(ctx, &["rm", "-f", &old]).await;
+        if let Some(old_dep) = container_dep_id(&app.name, &old) {
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
+        }
+    }
+    Ok(new)
+}
+
 /// Remove o app: containers (parados com SIGTERM primeiro), imagens construídas, secrets e registro.
 async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
+    if app.build_pack == "compose" || app.source_kind == "compose" {
+        return crate::compose::destroy(ctx, dep, app, &ctx.db).await;
+    }
     validate_name(&app.name)?;
     let scrubber = build_scrubber(app);
     for container in app_containers(ctx, &app.name, true).await? {
@@ -1157,6 +1714,7 @@ async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
             let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(old_dep)).await;
         }
     }
+    let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("files").join(&app.name)).await;
     let reference = format!("reference=cais/{}", app.name);
     let built = docker_output(ctx, &["images", "--filter", &reference, "--format", "{{.Repository}}:{{.Tag}}"]).await;
     for image in built.unwrap_or_default().lines().filter(|i| i.starts_with(&format!("cais/{}:", app.name))) {
@@ -1167,18 +1725,18 @@ async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
     ctx.db.delete_app(app.id).map_err(|e| format!("erro de banco: {e}"))
 }
 
-async fn ensure_internal_network(ctx: &Ctx) -> Result<(), String> {
-    if docker_output(ctx, &["network", "inspect", INTERNAL_NETWORK]).await.is_ok() {
+pub(crate) async fn ensure_network(ctx: &Ctx, network: &str) -> Result<(), String> {
+    if docker_output(ctx, &["network", "inspect", network]).await.is_ok() {
         return Ok(());
     }
-    match docker_output(ctx, &["network", "create", "--driver", "bridge", INTERNAL_NETWORK]).await {
+    match docker_output(ctx, &["network", "create", "--driver", "bridge", network]).await {
         Ok(_) => Ok(()),
-        Err(_) if docker_output(ctx, &["network", "inspect", INTERNAL_NETWORK]).await.is_ok() => Ok(()),
-        Err(e) => Err(format!("não consegui criar a rede interna {INTERNAL_NETWORK}: {e}")),
+        Err(_) if docker_output(ctx, &["network", "inspect", network]).await.is_ok() => Ok(()),
+        Err(e) => Err(format!("não consegui criar a rede interna {network}: {e}")),
     }
 }
 
-async fn container_network_ip(ctx: &Ctx, container: &str, network: &str) -> Result<IpAddr, String> {
+pub(crate) async fn container_network_ip(ctx: &Ctx, container: &str, network: &str) -> Result<IpAddr, String> {
     let fmt = format!(
         "{{{{with (index .NetworkSettings.Networks \"{network}\")}}}}{{{{if .IPAddress}}}}{{{{.IPAddress}}}}{{{{else}}}}{{{{.GlobalIPv6Address}}}}{{{{end}}}}{{{{end}}}}"
     );
@@ -1244,6 +1802,9 @@ async fn inspect_live_upstream(
 
 /// Executa `start`, `stop` ou `restart` sobre o container live de `app` e devolve o novo `upstream`.
 pub async fn control_container(ctx: &Ctx, app: &App, action: ContainerAction) -> Result<Option<String>, String> {
+    if app.build_pack == "compose" || app.source_kind == "compose" {
+        return crate::compose::control(ctx, app, action).await;
+    }
     validate_name(&app.name)?;
     let Some(container) = app.container.as_deref() else {
         return Err("app ainda não possui container; faça um deploy primeiro".into());
@@ -1412,10 +1973,11 @@ pub async fn worker(ctx: Ctx) {
                 ctx.cancellations.lock().unwrap_or_else(|e| e.into_inner()).insert(d.id, cancel_tx);
                 let _guard = CancelGuard { map: Arc::clone(&ctx.cancellations), id: d.id };
 
-                let result = match ctx.db.app(d.app_id) {
+                let (result, app_name) = match ctx.db.app(d.app_id) {
                     Ok(Some(app)) if d.kind == "destroy" => {
+                        let name = app.name.clone();
                         let mut tries = 0;
-                        loop {
+                        let r = loop {
                             match destroy(&ctx, d.id, &app).await {
                                 Err(e) if tries < 5 => {
                                     tries += 1;
@@ -1438,15 +2000,50 @@ pub async fn worker(ctx: Ctx) {
                                 }
                                 ok => break ok,
                             }
-                        }
+                        };
+                        (r, Some(name))
                     }
-                    Ok(Some(app)) => deploy(&ctx, d.id, &app, d.fence_token, cancel_rx.clone()).await,
-                    Ok(None) => Err("o app foi removido".to_string()),
-                    Err(e) => Err(e.to_string()),
+                    Ok(Some(app)) => {
+                        let name = app.name.clone();
+                        (deploy(&ctx, d.id, &app, d.fence_token, cancel_rx.clone()).await, Some(name))
+                    }
+                    Ok(None) => (Err("o app foi removido".to_string()), None),
+                    Err(e) => (Err(e.to_string()), None),
                 };
                 let cancelled = *cancel_rx.borrow();
                 finalize_deployment(&ctx.db, d.id, &result, cancelled).await;
                 let _ = ctx.db.prune_logs(d.app_id);
+                if d.kind == "deploy"
+                    && let Some(ref name) = app_name
+                {
+                    match &result {
+                        Ok(()) => {
+                            crate::scheduler::dispatch_event(
+                                &ctx.db,
+                                &ctx.notify_throttle,
+                                "deploy_succeeded",
+                                &format!("Deploy #{}, {name} concluído", d.id),
+                                "Aplicação publicada com sucesso.",
+                                Some(name),
+                                "info",
+                            )
+                            .await;
+                        }
+                        Err(e) if !cancelled => {
+                            crate::scheduler::dispatch_event(
+                                &ctx.db,
+                                &ctx.notify_throttle,
+                                "deploy_failed",
+                                &format!("Deploy #{}, {name} falhou", d.id),
+                                e,
+                                Some(name),
+                                "critical",
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
             }
             Ok(None) => {
                 let mut shutdown = ctx.shutdown.clone();
@@ -1506,6 +2103,17 @@ mod tests {
             cpus: None,
             pids_limit: 256,
             live_fence: 0,
+            environment_id: Some(1),
+            build_pack: "auto".into(),
+            base_directory: None,
+            publish_directory: None,
+            watch_paths: vec![],
+            pre_deploy_cmd: None,
+            post_deploy_cmd: None,
+            disable_build_cache: false,
+            images_to_keep: 5,
+            compose_yaml: None,
+            registry_id: None,
         }
     }
 
@@ -1914,5 +2522,22 @@ mod tests {
         assert_eq!(lines[2].len(), MAX_LINE as usize);
         assert_eq!(lines[3], "x".repeat(10));
         assert_eq!(lines[4], "fim");
+    }
+
+    #[test]
+    fn watch_paths_and_disable_cache_and_hook_validations_work() {
+        let wp = vec!["apps/web/**".to_string(), "packages/ui/*.ts".to_string(), "Dockerfile".to_string()];
+        assert!(matches_watch_paths(&["apps/web/src/index.tsx"], &wp));
+        assert!(matches_watch_paths(&["./packages/ui/button.ts"], &wp));
+        assert!(matches_watch_paths(&["Dockerfile"], &wp));
+        assert!(!matches_watch_paths(&["apps/api/main.rs", "README.md"], &wp));
+        assert!(matches_watch_paths(&["anything.txt"], &[]));
+
+        let no_cache = build_args_opts("t", "/d", 9, None, true);
+        assert!(no_cache.contains(&"--no-cache".to_string()));
+        assert!(validate_build_pack("railpack").is_ok() && validate_build_pack("evil").is_err());
+        assert!(validate_container_path("/app/data").is_ok() && validate_container_path("../etc").is_err());
+        assert!(validate_volume_name("data_vol-1").is_ok() && validate_volume_name("bad:vol").is_err());
+        assert!(validate_cmd_hook("npm run migrate").is_ok() && validate_cmd_hook("a\0b").is_err());
     }
 }

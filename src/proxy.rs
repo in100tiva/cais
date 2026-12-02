@@ -13,12 +13,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri, Version};
 use hyper_util::client::legacy::{Client as HyperClient, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -38,6 +41,7 @@ static UPSTREAMS: Semaphore = Semaphore::const_new(MAX_EACH);
 const MAX_EACH: usize = 4096;
 const DEFAULT_MAX_CONNS_PER_IP: usize = 256;
 const DEFAULT_WS_IDLE_TIMEOUT_SECS: u64 = 600;
+const GZIP_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const TRUSTED_PROXIES_KEY: &str = "trusted_proxies";
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const SUPERVISOR_BACKOFF: Duration = Duration::from_secs(5);
@@ -242,14 +246,30 @@ const EDGE_ONLY: [&str; 10] = [
     "cf-visitor",
 ];
 
+/// Regras e destino de roteamento por domínio.
+#[derive(Debug, Clone)]
+pub struct RouteTarget {
+    pub upstream: Option<SocketAddr>,
+    pub redirect_www: Option<String>,
+    pub basic_auth_hash: Option<String>,
+    pub maintenance_mode: bool,
+    pub gzip: bool,
+}
+
+impl RouteTarget {
+    pub fn simple(addr: SocketAddr) -> Self {
+        Self { upstream: Some(addr), redirect_www: None, basic_auth_hash: None, maintenance_mode: false, gzip: false }
+    }
+}
+
 pub struct State {
     client: Client,
-    /// domínio (minúsculo, sem porta) -> endereço do container.
-    pub routes: RwLock<HashMap<String, SocketAddr>>,
-    /// Some = pedido em HTTP puro vira 308 para https, mas só para domínio que JÁ tem
-    /// certificado: redirecionar antes disso deixaria o site fora do ar enquanto a emissão
-    /// está pendente ou falhando.
-    https_redirect: Option<Arc<tls::Certs>>,
+    /// domínio (minúsculo, sem porta) -> regras e destino do container.
+    pub routes: RwLock<HashMap<String, RouteTarget>>,
+    /// Store de certificados ACME e customizados (também atende desafios HTTP-01).
+    certs: Option<Arc<tls::Certs>>,
+    /// Se true, pedido em HTTP puro vira 308 para https quando `certs.has_cert(&key)` é true.
+    redirect_https: bool,
     /// Domínio do webhook e endereço do painel. Nesse domínio só `POST /hooks/github` é
     /// encaminhado; todo o resto é 404, então a API de administração nunca fica exposta.
     pub hook: RwLock<Option<(String, SocketAddr)>>,
@@ -263,7 +283,13 @@ pub struct State {
 }
 
 impl State {
+    #[cfg(test)]
     pub fn new(https_redirect: Option<Arc<tls::Certs>>) -> Arc<State> {
+        let redirect_https = https_redirect.is_some();
+        Self::with_certs(https_redirect, redirect_https)
+    }
+
+    pub fn with_certs(certs: Option<Arc<tls::Certs>>, redirect_https: bool) -> Arc<State> {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.set_nodelay(true);
@@ -276,7 +302,8 @@ impl State {
         Arc::new(State {
             client,
             routes: RwLock::default(),
-            https_redirect,
+            certs,
+            redirect_https,
             hook: RwLock::default(),
             trusted_proxies: RwLock::default(),
             ip_limiter: IpConnLimiter::from_env(),
@@ -285,7 +312,7 @@ impl State {
     }
 
     /// Para onde vai este pedido. O domínio do webhook tem precedência sobre os apps.
-    fn upstream(&self, host: &str, req: &Request<Incoming>) -> Option<SocketAddr> {
+    fn route(&self, host: &str, req: &Request<Incoming>) -> Option<RouteTarget> {
         if let Some((domain, panel)) = self.hook.read().unwrap_or_else(|e| e.into_inner()).as_ref()
             && domain == host
         {
@@ -293,9 +320,9 @@ impl State {
             let exact = req.method() == hyper::Method::POST
                 && req.uri().path() == crate::api::HOOK_PATH
                 && req.uri().query().is_none();
-            return exact.then_some(*panel);
+            return exact.then(|| RouteTarget::simple(*panel));
         }
-        self.routes.read().unwrap_or_else(|e| e.into_inner()).get(host).copied()
+        self.routes.read().unwrap_or_else(|e| e.into_inner()).get(host).cloned()
     }
 }
 
@@ -304,6 +331,156 @@ fn text(status: StatusCode, msg: &'static str) -> Response<Body> {
     *res.status_mut() = status;
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     res
+}
+
+fn maintenance_response() -> Response<Body> {
+    const HTML: &str = "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">\
+        <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+        <title>Em manuten&ccedil;&atilde;o</title><style>\
+        body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.6 system-ui,sans-serif;\
+        background:#0f1115;color:#e5e7eb}main{max-width:440px;padding:2rem;text-align:center;\
+        border:1px solid #262b36;border-radius:12px;background:#161a22}\
+        h1{margin:0 0 .5rem;font-size:1.35rem}p{margin:0;color:#9ca3af}</style></head>\
+        <body><main><h1>Servi&ccedil;o em manuten&ccedil;&atilde;o</h1>\
+        <p>Estamos realizando ajustes r&aacute;pidos. Tente novamente em instantes.</p></main></body></html>";
+    let mut res = Response::new(Full::new(Bytes::from_static(HTML.as_bytes())).map_err(|e| match e {}).boxed());
+    *res.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Gera hash `user:$sha256$<salt>$<hex>` compatível com `verify_basic_auth`.
+pub fn hash_basic_auth(user: &str, pass: &str) -> Result<String, &'static str> {
+    if user.is_empty() || user.contains(':') {
+        return Err("usuario de basic auth invalido");
+    }
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|_| "sem fonte de aleatoriedade")?;
+    let salt_hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = sha256_hex(format!("{salt_hex}:{pass}").as_bytes());
+    Ok(format!("{user}:$sha256${salt_hex}${digest}"))
+}
+
+fn verify_basic_auth(auth_header: Option<&HeaderValue>, expected: &str) -> bool {
+    let Some((exp_user, exp_spec)) = expected.split_once(':') else {
+        return false;
+    };
+    let Some(raw) = auth_header.and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(b64) = raw.get(..6).filter(|p| p.eq_ignore_ascii_case("basic ")).map(|_| raw[6..].trim()) else {
+        return false;
+    };
+    let Ok(decoded) = BASE64.decode(b64.as_bytes()) else {
+        return false;
+    };
+    let Ok(creds) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((got_user, got_pass)) = creds.split_once(':') else {
+        return false;
+    };
+    let user_ok = constant_time_eq(got_user.as_bytes(), exp_user.as_bytes());
+    let pass_ok = if let Some(rest) = exp_spec.strip_prefix("$sha256$")
+        && let Some((salt, exp_hex)) = rest.split_once('$')
+    {
+        let got_hex = sha256_hex(format!("{salt}:{got_pass}").as_bytes());
+        constant_time_eq(got_hex.as_bytes(), exp_hex.to_ascii_lowercase().as_bytes())
+    } else {
+        let got_hex = sha256_hex(got_pass.as_bytes());
+        constant_time_eq(got_hex.as_bytes(), exp_spec.to_ascii_lowercase().as_bytes())
+    };
+    user_ok && pass_ok
+}
+
+fn accepts_gzip(hdr: Option<&HeaderValue>) -> bool {
+    let Some(raw) = hdr.and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',').any(|item| {
+        let mut parts = item.split(';');
+        let enc = parts.next().map(str::trim).unwrap_or("");
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        !parts.any(|p| p.trim().strip_prefix("q=").and_then(|q| q.trim().parse::<f32>().ok()).is_some_and(|q| q <= 0.0))
+    })
+}
+
+fn compressible_content_type(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if mime == "text/event-stream" {
+        return false;
+    }
+    mime.starts_with("text/")
+        || matches!(mime.as_str(), "application/json" | "application/javascript" | "application/xml" | "image/svg+xml")
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+fn should_gzip(res: &Response<Incoming>) -> bool {
+    let status = res.status();
+    if status.is_informational() || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+        return false;
+    }
+    let headers = res.headers();
+    if headers.contains_key(header::CONTENT_ENCODING) || headers.contains_key(header::CONTENT_RANGE) {
+        return false;
+    }
+    if !compressible_content_type(headers) {
+        return false;
+    }
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 0 && n <= GZIP_MAX_BYTES)
+}
+
+fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
+    let has = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("accept-encoding") || t.trim() == "*");
+    if !has {
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+async fn compress_gzip(res: Response<Incoming>, upstream_permit: tokio::sync::SemaphorePermit<'_>) -> Response<Body> {
+    let (mut parts, body) = res.into_parts();
+    let raw = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => return text(StatusCode::BAD_GATEWAY, "502 resposta interrompida\n"),
+    };
+    drop(upstream_permit);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    if std::io::Write::write_all(&mut encoder, &raw).is_err() {
+        return text(StatusCode::INTERNAL_SERVER_ERROR, "500 erro ao comprimir resposta\n");
+    }
+    let Ok(gz) = encoder.finish() else {
+        return text(StatusCode::INTERNAL_SERVER_ERROR, "500 erro ao comprimir resposta\n");
+    };
+    parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(gz.len()));
+    parts.headers.remove(header::ACCEPT_RANGES);
+    ensure_vary_accept_encoding(&mut parts.headers);
+    Response::from_parts(parts, Full::new(Bytes::from(gz)).map_err(|e| match e {}).boxed())
 }
 
 /// Chave de rota a partir do Host. Só aceita `host` ou `host:porta`: qualquer outra coisa
@@ -415,7 +592,18 @@ pub async fn proxy(
     if sni.is_some_and(|sni| sni != key) {
         return text(StatusCode::MISDIRECTED_REQUEST, "421 host diferente do certificado desta conexao\n");
     }
-    let Some(upstream) = state.upstream(&key, &req) else {
+    let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    // Desafio ACME HTTP-01 responde antes de redirect 308, upstream, manutenção ou auth.
+    if let Some(token) = req.uri().path().strip_prefix("/.well-known/acme-challenge/")
+        && !token.is_empty()
+        && !token.contains('/')
+        && let Some(key_auth) = state.certs.as_ref().and_then(|c| c.http_challenge(&key, token))
+    {
+        let mut res = Response::new(Full::new(Bytes::from(key_auth)).map_err(|e| match e {}).boxed());
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        return res;
+    }
+    let Some(target) = state.route(&key, &req) else {
         return text(StatusCode::NOT_FOUND, "404 nenhum app configurado para este host\n");
     };
     let (effective_ip, effective_scheme) = {
@@ -426,14 +614,45 @@ pub async fn proxy(
             (client_ip.to_canonical(), scheme)
         }
     };
-    let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    if effective_scheme == "http" && state.https_redirect.as_ref().is_some_and(|certs| certs.has_cert(&key)) {
+    if let Some(mode) = target.redirect_www.as_deref() {
+        let dest = match mode {
+            "to_www" if !key.starts_with("www.") => Some(format!("https://www.{key}{path}")),
+            "to_apex" => key.strip_prefix("www.").map(|apex| format!("https://{apex}{path}")),
+            _ => None,
+        };
+        if let Some(location) = dest {
+            let mut res = text(StatusCode::MOVED_PERMANENTLY, "301 redirecionado\n");
+            if let Ok(v) = HeaderValue::from_str(&location) {
+                res.headers_mut().insert(header::LOCATION, v);
+            }
+            return res;
+        }
+    }
+    if effective_scheme == "http"
+        && state.redirect_https
+        && state.certs.as_ref().is_some_and(|certs| certs.has_cert(&key))
+    {
         let mut res = text(StatusCode::PERMANENT_REDIRECT, "308 use https\n");
         if let Ok(v) = HeaderValue::from_str(&format!("https://{key}{path}")) {
             res.headers_mut().insert(header::LOCATION, v);
         }
         return res;
     }
+    if target.maintenance_mode {
+        return maintenance_response();
+    }
+    if let Some(expected) = target.basic_auth_hash.as_deref()
+        && !verify_basic_auth(req.headers().get(header::AUTHORIZATION), expected)
+    {
+        let mut res = text(StatusCode::UNAUTHORIZED, "401 autenticacao necessaria\n");
+        res.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Cais\""));
+        return res;
+    }
+    let Some(upstream) = target.upstream else {
+        return text(StatusCode::BAD_GATEWAY, "502 o app nao esta acessivel\n");
+    };
+    let client_accepts_gzip = accepts_gzip(req.headers().get(header::ACCEPT_ENCODING));
+    let is_head = req.method() == hyper::Method::HEAD;
     let Ok(uri) = format!("http://{upstream}{path}").parse::<Uri>() else {
         return text(StatusCode::BAD_REQUEST, "400 destino invalido\n");
     };
@@ -520,6 +739,9 @@ pub async fn proxy(
             }
         });
         return res.map(|b| b.boxed());
+    }
+    if target.gzip && client_accepts_gzip && !is_head && should_gzip(&res) {
+        return compress_gzip(res, upstream_permit).await;
     }
     // A closure carrega a licença: ela é solta quando o corpo da resposta é descartado.
     res.map(|b| {
@@ -752,13 +974,30 @@ async fn reload(
         }
         let version = db.data_version().ok();
         if (version.is_none() || version != seen)
-            && let Ok(rows) = db.routes()
+            && let Ok(rows) = db.proxy_routes()
         {
-            let map: HashMap<String, SocketAddr> = rows
-                .into_iter()
-                .filter_map(|(domain, upstream)| Some((domain.to_ascii_lowercase(), upstream.parse().ok()?)))
-                .collect();
-            let mut names: Vec<String> = map.keys().cloned().collect();
+            let mut map = HashMap::new();
+            let mut names: Vec<String> = Vec::new();
+            for row in rows {
+                let domain = row.domain.to_ascii_lowercase();
+                let upstream = row.upstream.parse::<SocketAddr>().ok();
+                if upstream.is_none() && !row.maintenance_mode {
+                    continue;
+                }
+                if tls::valid_name(&domain) && !names.contains(&domain) {
+                    names.push(domain.clone());
+                }
+                map.insert(
+                    domain,
+                    RouteTarget {
+                        upstream,
+                        redirect_www: row.redirect_www,
+                        basic_auth_hash: row.basic_auth_hash,
+                        maintenance_mode: row.maintenance_mode,
+                        gzip: row.gzip,
+                    },
+                );
+            }
             // O domínio do webhook também precisa de certificado.
             let hook = db
                 .setting(crate::api::HOOK_DOMAIN_KEY)
@@ -774,6 +1013,11 @@ async fn reload(
             names.sort();
             *state.routes.write().unwrap_or_else(|e| e.into_inner()) = map;
             *state.hook.write().unwrap_or_else(|e| e.into_inner()) = hook.map(|d| (d, panel));
+            if let Some(certs) = &certs
+                && let Ok(custom) = db.custom_certificates()
+            {
+                certs.set_custom_certs(&custom);
+            }
             if domains.as_ref() != Some(&names) {
                 log!("proxy: {} dominio(s) roteado(s): {}", names.len(), names.join(", "));
                 if let Some(certs) = &certs {
@@ -896,10 +1140,13 @@ async fn run_until(
         Some(_) => Some(tls::Certs::new(&cfg.data_dir.join("acme"), &cfg.acme_url, cfg.acme_ca.clone())?),
         None => None,
     };
+    if let Some(c) = &certs {
+        c.set_https_active(https.is_some());
+    }
     // Só redireciona para https quando o HTTPS está na porta padrão; em porta alternativa
     // (testes) o redirecionamento apontaria para o lugar errado.
     let https_on_443 = https.as_ref().and_then(|l| l.local_addr().ok()).is_some_and(|a| a.port() == 443);
-    let state = State::new(certs.clone().filter(|_| https_on_443));
+    let state = State::with_certs(certs.clone(), https_on_443);
     let env_trusted = std::env::var("CAIS_TRUSTED_PROXIES").map(|v| parse_trusted_proxies(&v)).unwrap_or_default();
     if !env_trusted.is_empty() {
         *state.trusted_proxies.write().unwrap_or_else(|e| e.into_inner()) = env_trusted.clone();
@@ -1036,7 +1283,7 @@ mod tests {
     }
 
     async fn spawn_with(state: Arc<State>, map: &[(&str, SocketAddr)]) -> (SocketAddr, Arc<State>) {
-        *state.routes.write().unwrap() = map.iter().map(|(h, a)| (h.to_string(), *a)).collect();
+        *state.routes.write().unwrap() = map.iter().map(|(h, a)| (h.to_string(), RouteTarget::simple(*a))).collect();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_tx, shutdown) = watch::channel(false);
@@ -1074,7 +1321,7 @@ mod tests {
     async fn http2_cookie_crumbs_become_one_cookie_line() {
         let a = spawn_upstream("a").await;
         let state = State::new(None);
-        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), a)]);
+        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), RouteTarget::simple(a))]);
         let front = spawn_h2_front(state).await;
         let io = TokioIo::new(TcpStream::connect(front).await.unwrap());
         let (mut tx, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.unwrap();
@@ -1182,7 +1429,7 @@ mod tests {
         assert_eq!(status, 404);
         assert!(body.starts_with("404"), "{body}");
 
-        *routes.routes.write().unwrap() = HashMap::from([("a.test".to_string(), b)]);
+        *routes.routes.write().unwrap() = HashMap::from([("a.test".to_string(), RouteTarget::simple(b))]);
         let (_, body) = get(&client, proxy, "a.test", &[]).await;
         assert!(body.contains("name=b\n"), "{body}");
         assert_eq!(get(&client, proxy, "b.test", &[]).await.0, 404);
@@ -1413,7 +1660,10 @@ mod tests {
     async fn host_must_match_the_certificate_of_the_connection() {
         let (a, b) = (spawn_upstream("a").await, spawn_upstream("b").await);
         let state = State::new(None);
-        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), a), ("b.test".to_string(), b)]);
+        *state.routes.write().unwrap() = HashMap::from([
+            ("a.test".to_string(), RouteTarget::simple(a)),
+            ("b.test".to_string(), RouteTarget::simple(b)),
+        ]);
         // Simula o que o listener TLS faz: uma conexão cujo certificado é de a.test.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
@@ -1518,7 +1768,10 @@ mod tests {
         let a = spawn_upstream("a").await;
         let certs = tls::test_store("cf-trusted", &["a.test"], &[]);
         let state = State::new(Some(certs.clone()));
-        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), a), ("plain.test".to_string(), a)]);
+        *state.routes.write().unwrap() = HashMap::from([
+            ("a.test".to_string(), RouteTarget::simple(a)),
+            ("plain.test".to_string(), RouteTarget::simple(a)),
+        ]);
         *state.trusted_proxies.write().unwrap() = parse_trusted_proxies("173.245.48.0/20, 2400:cb00::/32");
 
         let trusted_v4 = spawn_http_with_peer(state.clone(), "173.245.48.5".parse().unwrap()).await;
@@ -1647,8 +1900,9 @@ mod tests {
         let a = spawn_upstream("a").await;
         let state = Arc::new(State {
             client: HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new()),
-            routes: RwLock::new(HashMap::from([("a.test".to_string(), a)])),
-            https_redirect: None,
+            routes: RwLock::new(HashMap::from([("a.test".to_string(), RouteTarget::simple(a))])),
+            certs: None,
+            redirect_https: false,
             hook: RwLock::default(),
             trusted_proxies: RwLock::default(),
             ip_limiter: IpConnLimiter::new(1),
@@ -1723,7 +1977,7 @@ mod tests {
         });
 
         let state = State::new(None);
-        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), up_addr)]);
+        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), RouteTarget::simple(up_addr))]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
@@ -1785,8 +2039,9 @@ mod tests {
         let a = spawn_upstream("a").await;
         let state = Arc::new(State {
             client: HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new()),
-            routes: RwLock::new(HashMap::from([("a.test".to_string(), a)])),
-            https_redirect: None,
+            routes: RwLock::new(HashMap::from([("a.test".to_string(), RouteTarget::simple(a))])),
+            certs: None,
+            redirect_https: false,
             hook: RwLock::default(),
             trusted_proxies: RwLock::default(),
             ip_limiter: IpConnLimiter::new(256),
@@ -1864,8 +2119,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         {
             let routes = state.routes.read().unwrap();
-            assert_eq!(routes.get("bridge.test"), Some(&"172.18.0.5:3000".parse::<SocketAddr>().unwrap()));
-            assert_eq!(routes.get("v6bridge.test"), Some(&"[fd00:ca15::2]:8080".parse::<SocketAddr>().unwrap()));
+            assert_eq!(
+                routes.get("bridge.test").and_then(|t| t.upstream),
+                Some("172.18.0.5:3000".parse::<SocketAddr>().unwrap())
+            );
+            assert_eq!(
+                routes.get("v6bridge.test").and_then(|t| t.upstream),
+                Some("[fd00:ca15::2]:8080".parse::<SocketAddr>().unwrap())
+            );
         }
         tx.send(true).unwrap();
         task.await.unwrap();
@@ -1891,5 +2152,279 @@ mod tests {
             assert_eq!(status, 200);
             assert!(body.contains("name=docker-bridge\n"), "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn redirect_www_to_www_and_to_apex() {
+        let a = spawn_upstream("a").await;
+        let state = State::new(None);
+        *state.routes.write().unwrap() = HashMap::from([
+            (
+                "exemplo.com".to_string(),
+                RouteTarget { redirect_www: Some("to_www".to_string()), ..RouteTarget::simple(a) },
+            ),
+            (
+                "www.exemplo.com".to_string(),
+                RouteTarget { redirect_www: Some("to_www".to_string()), ..RouteTarget::simple(a) },
+            ),
+            (
+                "www.apex.test".to_string(),
+                RouteTarget { redirect_www: Some("to_apex".to_string()), ..RouteTarget::simple(a) },
+            ),
+            (
+                "apex.test".to_string(),
+                RouteTarget { redirect_www: Some("to_apex".to_string()), ..RouteTarget::simple(a) },
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state, rx));
+        let client = test_client();
+
+        let req = Request::get(format!("http://{proxy}/docs?tab=1"))
+            .header("host", "exemplo.com")
+            .body(Full::default())
+            .unwrap();
+        let res = client.request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(res.headers()["location"], "https://www.exemplo.com/docs?tab=1");
+        assert_eq!(get(&client, proxy, "www.exemplo.com", &[]).await.0, 200);
+
+        let req = Request::get(format!("http://{proxy}/p?q=2"))
+            .header("host", "www.apex.test")
+            .body(Full::default())
+            .unwrap();
+        let res = client.request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(res.headers()["location"], "https://apex.test/p?q=2");
+        assert_eq!(get(&client, proxy, "apex.test", &[]).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn maintenance_mode_returns_503_with_retry_after_without_calling_upstream() {
+        let down = SocketAddr::from(([127, 0, 0, 1], 1));
+        let state = State::new(None);
+        *state.routes.write().unwrap() = HashMap::from([
+            ("maint.test".to_string(), RouteTarget { maintenance_mode: true, ..RouteTarget::simple(down) }),
+            (
+                "stopped.test".to_string(),
+                RouteTarget {
+                    upstream: None,
+                    redirect_www: None,
+                    basic_auth_hash: None,
+                    maintenance_mode: true,
+                    gzip: false,
+                },
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state, rx));
+        let client = test_client();
+
+        for host in ["maint.test", "stopped.test"] {
+            let req = Request::get(format!("http://{proxy}/")).header("host", host).body(Full::default()).unwrap();
+            let res = client.request(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(res.headers()["retry-after"], "60");
+            assert!(res.headers()["content-type"].to_str().unwrap().contains("text/html"));
+            let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            assert!(body.contains("manuten"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn basic_auth_protects_route_in_constant_time() {
+        let a = spawn_upstream("a").await;
+        let state = State::new(None);
+        let raw_hash = format!("alice:{}", sha256_hex(b"s3cr3t"));
+        let salted_hash = hash_basic_auth("bob", "hunter2").unwrap();
+        *state.routes.write().unwrap() = HashMap::from([
+            ("raw.test".to_string(), RouteTarget { basic_auth_hash: Some(raw_hash), ..RouteTarget::simple(a) }),
+            ("salted.test".to_string(), RouteTarget { basic_auth_hash: Some(salted_hash), ..RouteTarget::simple(a) }),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state, rx));
+        let client = test_client();
+
+        // Sem header -> 401 + WWW-Authenticate
+        let req = Request::get(format!("http://{proxy}/")).header("host", "raw.test").body(Full::default()).unwrap();
+        let res = client.request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(res.headers()["www-authenticate"], "Basic realm=\"Cais\"");
+
+        // Senha errada -> 401
+        let bad_b64 = format!("Basic {}", BASE64.encode("alice:wrong"));
+        assert_eq!(get(&client, proxy, "raw.test", &[("authorization", &bad_b64)]).await.0, 401);
+        assert_eq!(get(&client, proxy, "salted.test", &[("authorization", &bad_b64)]).await.0, 401);
+
+        // Credenciais corretas -> 200
+        let ok_raw = format!("Basic {}", BASE64.encode("alice:s3cr3t"));
+        let ok_salted = format!("Basic {}", BASE64.encode("bob:hunter2"));
+        assert_eq!(get(&client, proxy, "raw.test", &[("authorization", &ok_raw)]).await.0, 200);
+        assert_eq!(get(&client, proxy, "salted.test", &[("authorization", &ok_salted)]).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn gzip_compresses_eligible_responses_and_skips_streaming_and_already_encoded() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let big_text = "cais-gzip-payload-".repeat(64);
+        let big_text_clone = big_text.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = up.accept().await else { break };
+                let payload = big_text_clone.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let payload = payload.clone();
+                        async move {
+                            match req.uri().path() {
+                                "/json" => {
+                                    let mut r =
+                                        Response::new(Full::new(Bytes::from(payload)).map_err(|e| match e {}).boxed());
+                                    r.headers_mut()
+                                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                                    Ok::<_, Infallible>(r)
+                                }
+                                "/pre" => {
+                                    let mut r =
+                                        Response::new(Full::new(Bytes::from("raw")).map_err(|e| match e {}).boxed());
+                                    r.headers_mut()
+                                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+                                    r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+                                    Ok(r)
+                                }
+                                "/sse" => {
+                                    let mut r = Response::new(
+                                        Full::new(Bytes::from("data: ping\n\n")).map_err(|e| match e {}).boxed(),
+                                    );
+                                    r.headers_mut()
+                                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                                    Ok(r)
+                                }
+                                _ => Ok(text(StatusCode::NOT_FOUND, "no")),
+                            }
+                        }
+                    });
+                    let _ =
+                        hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+
+        let state = State::new(None);
+        *state.routes.write().unwrap() =
+            HashMap::from([("gz.test".to_string(), RouteTarget { gzip: true, ..RouteTarget::simple(up_addr) })]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state, rx));
+        let client = test_client();
+
+        // Cliente com Accept-Encoding: gzip recebe corpo comprimido válido e Content-Encoding: gzip.
+        let req = Request::get(format!("http://{proxy}/json"))
+            .header("host", "gz.test")
+            .header("accept-encoding", "deflate, gzip")
+            .body(Full::default())
+            .unwrap();
+        let res = client.request(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-encoding"], "gzip");
+        let gz_bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
+        assert_eq!(decoded, big_text);
+
+        // Sem Accept-Encoding: gzip, não comprime.
+        let req = Request::get(format!("http://{proxy}/json")).header("host", "gz.test").body(Full::default()).unwrap();
+        let res = client.request(req).await.unwrap();
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // Já comprimido (/pre) ou SSE (/sse) permanece intacto.
+        let req = Request::get(format!("http://{proxy}/pre"))
+            .header("host", "gz.test")
+            .header("accept-encoding", "gzip")
+            .body(Full::default())
+            .unwrap();
+        assert_eq!(client.request(req).await.unwrap().headers()["content-encoding"], "br");
+
+        let req = Request::get(format!("http://{proxy}/sse"))
+            .header("host", "gz.test")
+            .header("accept-encoding", "gzip")
+            .body(Full::default())
+            .unwrap();
+        assert!(client.request(req).await.unwrap().headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
+    #[tokio::test]
+    async fn acme_http_01_challenge_responds_200_without_308_redirect() {
+        let a = spawn_upstream("a").await;
+        let certs = tls::test_store("http01", &["a.test"], &[]);
+        tls::insert_test_http_challenge(&certs, "a.test", "tok-abc", "tok-abc.thumbprint");
+        let state = State::with_certs(Some(certs.clone()), true);
+        *state.routes.write().unwrap() = HashMap::from([("a.test".to_string(), RouteTarget::simple(a))]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        tokio::spawn(serve_http(listener, state, rx));
+        let client = test_client();
+
+        // Desafio HTTP-01 precisa responder 200 text/plain sem redirecionar 308 para HTTPS.
+        let req = Request::get(format!("http://{proxy}/.well-known/acme-challenge/tok-abc"))
+            .header("host", "A.test")
+            .body(Full::default())
+            .unwrap();
+        let res = client.request(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/plain"));
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"tok-abc.thumbprint");
+
+        // Demais caminhos em HTTP para domínio com cert continuam redirecionando 308.
+        let req = Request::get(format!("http://{proxy}/")).header("host", "a.test").body(Full::default()).unwrap();
+        assert_eq!(client.request(req).await.unwrap().status(), 308);
+    }
+
+    #[tokio::test]
+    async fn reload_loads_app_domains_and_custom_certificates_from_sqlite() {
+        let db = Db::open(":memory:").unwrap();
+        let app = db.upsert_app(&crate::db::test_spec("app")).unwrap();
+        db.set_app_live(app.id, "cais-app-1", Some("127.0.0.1:20000")).unwrap();
+        let auth_hash = hash_basic_auth("admin", "pw").unwrap();
+        db.upsert_app_domain(app.id, "custom.test", true, Some("to_www"), Some(&auth_hash), true, Some(20099), true)
+            .unwrap();
+
+        let mut params = rcgen::CertificateParams::new(vec!["custom.test".to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2026, 11, 1);
+        params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = format!("{}\n{}", key.serialize_pem(), cert.pem());
+        db.upsert_ssl_certificate("custom.test", &pem, 1_830_297_600).unwrap();
+
+        let certs = tls::test_store("reload-custom", &[], &[]);
+        let state = State::with_certs(Some(certs.clone()), true);
+        let (tx, rx) = watch::channel(false);
+        let task =
+            tokio::spawn(reload(db, state.clone(), Some(certs.clone()), "127.0.0.1:8700".parse().unwrap(), vec![], rx));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let routes = state.routes.read().unwrap();
+            let target = &routes["custom.test"];
+            assert_eq!(target.upstream, Some("127.0.0.1:20099".parse().unwrap()));
+            assert_eq!(target.redirect_www.as_deref(), Some("to_www"));
+            assert!(target.maintenance_mode);
+            assert!(target.gzip);
+            assert_eq!(target.basic_auth_hash.as_deref(), Some(auth_hash.as_str()));
+        }
+        assert!(certs.has_cert("custom.test"));
+        tx.send(true).unwrap();
+        task.await.unwrap();
     }
 }
