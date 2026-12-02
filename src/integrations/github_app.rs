@@ -24,7 +24,8 @@ pub struct GithubAppCredentials {
     pub html_url: String,
 }
 
-pub fn manifest_json(app_name: &str, base_url: &str, webhook_secret: &str) -> serde_json::Value {
+/// Manifest do GitHub App. O GitHub não aceita `webhook_secret` aqui: ele gera o secret e o devolve na conversão.
+pub fn manifest_json(app_name: &str, base_url: &str) -> serde_json::Value {
     let base = base_url.trim_end_matches('/');
     json!({
         "name": app_name,
@@ -43,7 +44,6 @@ pub fn manifest_json(app_name: &str, base_url: &str, webhook_secret: &str) -> se
             "statuses": "write"
         },
         "default_events": ["push", "pull_request"],
-        "webhook_secret": webhook_secret,
     })
 }
 
@@ -243,11 +243,11 @@ mod tests {
 
     #[test]
     fn manifest_and_html_escape_are_well_formed() {
-        let m = manifest_json("cais-prod", "https://cais.exemplo.com/", "sec123");
+        let m = manifest_json("cais-prod", "https://cais.exemplo.com/");
         assert_eq!(m["hook_attributes"]["url"], "https://cais.exemplo.com/hooks/github");
         let html = manifest_auto_submit_html("st&1", &m);
         assert!(html.contains("https://github.com/settings/apps/new?state=st%261"));
-        assert!(html.contains("&quot;webhook_secret&quot;:&quot;sec123&quot;"));
+        assert!(m.get("webhook_secret").is_none(), "GitHub recusa o manifest com webhook_secret");
     }
 
     #[tokio::test]

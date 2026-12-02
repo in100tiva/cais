@@ -115,7 +115,7 @@ struct ApiState {
     ctx: Ctx,
     hook_slots: Arc<Semaphore>,
     hook_ip_slots: IpConnLimiter,
-    pending_gh_states: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    pending_gh_states: Arc<Mutex<HashMap<String, i64>>>,
     cf_jwks: Arc<OnceLock<cloudflare::CloudflareClient>>,
     oauth_http: reqwest::Client,
     oauth_endpoints_override: Option<HashMap<String, oauth::OAuthEndpoints>>,
@@ -4329,19 +4329,18 @@ async fn github_manifest(State(state): State<ApiState>, req: Request) -> Result<
         Some(dom) => format!("https://{dom}"),
         None => format!("{proto}://{host}"),
     };
-    let mut raw = [0u8; 24];
+    let mut raw = [0u8; 12];
     getrandom::fill(&mut raw).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("entropia: {e}")))?;
-    let state_tok = hex(&raw[..12]);
-    let wh_secret = format!("whsec_{}", hex(&raw[12..]));
+    let state_tok = hex(&raw);
     let app_name = format!("cais-{}", &state_tok[..8]);
-    let manifest = github_app::manifest_json(&app_name, &base_url, &wh_secret);
+    let manifest = github_app::manifest_json(&app_name, &base_url);
     let html = github_app::manifest_auto_submit_html(&state_tok, &manifest);
 
     let now = now_unix_secs();
     {
         let mut guard = state.pending_gh_states.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (_, exp)| *exp > now);
-        guard.insert(state_tok.clone(), (wh_secret, now + 900));
+        guard.retain(|_, exp| *exp > now);
+        guard.insert(state_tok.clone(), now + 900);
     }
 
     Ok(Json(json!({
@@ -4365,13 +4364,13 @@ async fn github_callback(State(state): State<ApiState>, Query(q): Query<GhCallba
     let now = now_unix_secs();
     let expected = {
         let mut guard = state.pending_gh_states.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (_, exp)| *exp > now);
+        guard.retain(|_, exp| *exp > now);
         guard.remove(q.state.trim())
     };
-    let Some((expected_wh_secret, _)) = expected else {
+    if expected.is_none() {
         return ApiError(StatusCode::BAD_REQUEST, "state do GitHub App Manifest inválido ou expirado".into())
             .into_response();
-    };
+    }
     let api_base = match validate_optional_api_base(q.api_base.as_deref(), "https://api.github.com") {
         Ok(b) => b,
         Err(e) => return e.into_response(),
@@ -4380,7 +4379,11 @@ async fn github_callback(State(state): State<ApiState>, Query(q): Query<GhCallba
         Ok(c) => c,
         Err(e) => return ApiError(StatusCode::BAD_GATEWAY, e).into_response(),
     };
-    let wh = if creds.webhook_secret.is_empty() { expected_wh_secret } else { creds.webhook_secret };
+    // O GitHub gera o secret do webhook (o manifest não aceita a chave); sem ele nenhum push seria validado.
+    if creds.webhook_secret.is_empty() {
+        return ApiError(StatusCode::BAD_GATEWAY, "GitHub não devolveu o webhook_secret do App".into()).into_response();
+    }
+    let wh = creds.webhook_secret;
     let created = match state.ctx.db.create_github_app(
         creds.id,
         &creds.slug,
