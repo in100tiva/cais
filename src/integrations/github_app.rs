@@ -1,11 +1,14 @@
 //! Integração GitHub App: Manifest Flow (2 cliques), tokens de instalação efêmeros (`ghs_`),
 //! commit status checks e comentários idempotentes de PR preview.
 
+use crate::buildplan::PROBE_FILES;
 use crate::jwt_ring::sign_rs256_jwt;
 use crate::vault::SecretString;
+use base64::Engine as _;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -202,6 +205,199 @@ async fn gh_json<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(&text).map_err(|e| format!("JSON GitHub inválido: {e}"))
 }
 
+/// Formato `owner/name` aceito pelo GitHub; `.` e `..` passam no padrão mas viram caminho na URL.
+pub fn is_valid_full_name(s: &str) -> bool {
+    let Some((owner, name)) = s.split_once('/') else {
+        return false;
+    };
+    (1..=39).contains(&owner.len())
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && (1..=100).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name != "."
+        && name != ".."
+}
+
+/// Repositório da instalação, na forma que a API do Cais devolve.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepoInfo {
+    pub full_name: String,
+    pub name: String,
+    pub owner: String,
+    pub private: bool,
+    pub default_branch: String,
+    pub html_url: String,
+    pub pushed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawOwner {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct RawRepo {
+    full_name: String,
+    name: String,
+    owner: RawOwner,
+    private: bool,
+    default_branch: String,
+    html_url: String,
+    pushed_at: Option<String>,
+}
+
+impl From<RawRepo> for RepoInfo {
+    fn from(r: RawRepo) -> Self {
+        Self {
+            full_name: r.full_name,
+            name: r.name,
+            owner: r.owner.login,
+            private: r.private,
+            default_branch: r.default_branch,
+            html_url: r.html_url,
+            pushed_at: r.pushed_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct InstallationRepos {
+    repositories: Vec<RawRepo>,
+}
+
+/// Repositórios visíveis à instalação: até 3 páginas de 100, `pushed_at` mais recente primeiro.
+pub async fn list_installation_repos(token: &str, api_base: Option<&str>) -> Result<Vec<RepoInfo>, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let mut repos: Vec<RepoInfo> = Vec::new();
+    for page in 1..=3 {
+        let url = format!("{base}/installation/repositories?per_page=100&page={page}");
+        let res: InstallationRepos = gh_get(token, &url, "/installation/repositories").await?;
+        let n = res.repositories.len();
+        repos.extend(res.repositories.into_iter().map(RepoInfo::from));
+        if n < 100 {
+            break;
+        }
+    }
+    repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
+    Ok(repos)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub protected: bool,
+}
+
+#[derive(Deserialize)]
+struct RepoMeta {
+    default_branch: String,
+}
+
+/// Branches do repositório com o default primeiro; o resto segue a ordem do GitHub.
+pub async fn list_branches(token: &str, repo: &str, api_base: Option<&str>) -> Result<Vec<BranchInfo>, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let meta: RepoMeta = gh_get(token, &format!("{base}/repos/{repo}"), &format!("/repos/{repo}")).await?;
+    let mut branches: Vec<BranchInfo> = Vec::new();
+    // Mesmo teto dos repositórios: até 300 branches.
+    for page in 1..=3 {
+        let url = format!("{base}/repos/{repo}/branches?per_page=100&page={page}");
+        let batch: Vec<BranchInfo> = gh_get(token, &url, &format!("/repos/{repo}/branches")).await?;
+        let last = batch.len() < 100;
+        branches.extend(batch);
+        if last {
+            break;
+        }
+    }
+    branches.sort_by_key(|b| b.name != meta.default_branch);
+    Ok(branches)
+}
+
+/// Entrada de `contents`: só o necessário para decidir o que baixar.
+#[derive(Debug, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Deserialize)]
+struct FileContent {
+    #[serde(default)]
+    content: String,
+}
+
+/// Teto por arquivo do detect; acima disso o conteúdo vai vazio e o arquivo continua presente.
+const PROBE_MAX_BYTES: u64 = 1024 * 1024;
+
+fn contents_path(repo: &str, dir: &str) -> String {
+    if dir.is_empty() {
+        return format!("/repos/{repo}/contents");
+    }
+    // Cada segmento escapado: `safe_subpath` barra `..`, mas espaço, `?` e `#` mudariam a URL.
+    let dir = dir.split('/').map(url_escape).collect::<Vec<_>>().join("/");
+    format!("/repos/{repo}/contents/{dir}")
+}
+
+/// Lista a pasta `dir` (raiz se vazio) do repositório em `git_ref`. `dir` já passou por `safe_subpath`.
+pub async fn list_dir(
+    token: &str,
+    repo: &str,
+    git_ref: &str,
+    dir: &str,
+    api_base: Option<&str>,
+) -> Result<Vec<DirEntry>, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let url = format!("{base}{}?ref={}", contents_path(repo, dir), url_escape(git_ref));
+    gh_get(token, &url, &contents_path(repo, dir)).await
+}
+
+/// Baixa, da listagem, só os arquivos de `PROBE_FILES` (base64 decodificado). Acima de 1 MiB, conteúdo vazio.
+pub async fn fetch_probe_files(
+    token: &str,
+    repo: &str,
+    git_ref: &str,
+    dir: &str,
+    entries: &[DirEntry],
+    api_base: Option<&str>,
+) -> Result<HashMap<String, String>, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let mut out = HashMap::new();
+    for e in entries.iter().filter(|e| e.kind == "file" && PROBE_FILES.contains(&e.name.as_str())) {
+        if e.size > PROBE_MAX_BYTES {
+            out.insert(e.name.clone(), String::new());
+            continue;
+        }
+        let route = format!("{}/{}", contents_path(repo, dir), e.name);
+        let url = format!("{base}{route}?ref={}", url_escape(git_ref));
+        let f: FileContent = gh_get(token, &url, &route).await?;
+        let raw: String = f.content.split_whitespace().collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .map_err(|err| format!("conteúdo base64 inválido do GitHub: {err}"))?;
+        out.insert(e.name.clone(), String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Ok(out)
+}
+
+/// GET autenticado. O erro traz só o status e a rota: nem o token nem o corpo da resposta entram nele.
+async fn gh_get<T: for<'de> Deserialize<'de>>(token: &str, url: &str, route: &str) -> Result<T, String> {
+    let resp = shared_client()?
+        .get(url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "cais")
+        .send()
+        .await
+        .map_err(|e| format!("erro GitHub API em {route}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("GitHub respondeu HTTP {} em {route}", status.as_u16()));
+    }
+    resp.json::<T>().await.map_err(|e| format!("JSON GitHub inválido em {route}: {e}"))
+}
+
 fn shared_client() -> Result<Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
@@ -240,6 +436,13 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn contents_path_escapa_cada_segmento() {
+        assert_eq!(contents_path("o/r", ""), "/repos/o/r/contents");
+        assert_eq!(contents_path("o/r", "apps/web"), "/repos/o/r/contents/apps/web");
+        assert_eq!(contents_path("o/r", "meu app/x?y#z"), "/repos/o/r/contents/meu%20app/x%3Fy%23z");
+    }
 
     #[test]
     fn manifest_and_html_escape_are_well_formed() {
