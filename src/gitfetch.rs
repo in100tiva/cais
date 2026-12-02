@@ -3,14 +3,16 @@
 //! Só usa recursos presentes no git 2.34 (GIT_CONFIG_COUNT é do 2.31, GIT_CONFIG_GLOBAL do 2.32).
 
 /// Só pontas de ref. Sem commit avulso: um push constrói a ponta atual da branch acompanhada, e
-/// assim um webhook antigo reenviado não consegue voltar o app para trás. Sem pull request:
-/// refs/pull/N/head carrega código de qualquer fork e preview não faz parte desta etapa.
+/// assim um webhook antigo reenviado não consegue voltar o app para trás. `PullRequest(n)` busca
+/// `refs/pull/{n}/head` para preview isolado.
 pub enum Target<'a> {
     /// HEAD do remoto (o que `git clone` sem `--branch` faria).
     DefaultBranch,
     Branch(&'a str),
     /// Separado de `Branch` para o nome nunca ser ambíguo: cada um pede o seu namespace de ref.
     Tag(&'a str),
+    /// Referência imutável de pull request no repositório base (`refs/pull/{n}/head`).
+    PullRequest(u64),
 }
 
 pub struct GitStep {
@@ -53,6 +55,10 @@ pub const ENV_ALLOW: &[&str] =
 
 const REDACTED: &str = "[REDACTED]";
 
+fn is_valid_token_charset(t: &str) -> bool {
+    (20..=2048).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 /// Só personal access token (clássico `ghp_`, fine-grained `github_pat_`): o token fica guardado
 /// e é reusado a cada deploy, e os de instalação/OAuth vencem (o `ghs_` em 1 hora). O GitHub não
 /// documenta alfabeto nem tamanho, por isso a folga (`.`, `-`, 20..=2048). A mensagem de erro
@@ -61,11 +67,18 @@ pub fn validate_token(t: &str) -> Result<(), String> {
     if ["ghs_", "gho_", "ghu_", "ghr_"].iter().any(|p| t.starts_with(p)) {
         return Err("token: tokens de instalação e OAuth (ghs_, gho_, ghu_, ghr_) expiram e não podem ser guardados; use um personal access token (ghp_... ou github_pat_...)".into());
     }
-    let ok = (20..=2048).contains(&t.len())
-        && ["ghp_", "github_pat_"].iter().any(|p| t.starts_with(p))
-        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    let ok = ["ghp_", "github_pat_"].iter().any(|p| t.starts_with(p)) && is_valid_token_charset(t);
     ok.then_some(())
         .ok_or_else(|| "token: esperado um personal access token do GitHub (ghp_... ou github_pat_...)".into())
+}
+
+/// Valida token efêmero em memória emitido por GitHub App (`ghs_...`) ou PAT já válido.
+/// Nunca deve ser usado para tokens persistidos em banco.
+pub fn validate_ephemeral_token(t: &str) -> Result<(), String> {
+    if t.starts_with("ghs_") && is_valid_token_charset(t) {
+        return Ok(());
+    }
+    validate_token(t)
 }
 
 /// Troca o token e a forma base64 que vai no cabeçalho por um marcador. Token vazio (deploy sem
@@ -158,12 +171,29 @@ fn step(name: &'static str, args: &[&str], config: &[(String, String)], note: &s
 }
 
 pub fn fetch_plan(url: &str, target: Target, token: Option<&str>, dir: &str) -> Result<Vec<GitStep>, String> {
+    build_fetch_plan(url, target, token, dir, false)
+}
+
+/// Plano de fetch aceitando token efêmero em memória (`ghs_` de GitHub App), nunca persistido.
+pub fn fetch_plan_ephemeral(url: &str, target: Target, token: Option<&str>, dir: &str) -> Result<Vec<GitStep>, String> {
+    build_fetch_plan(url, target, token, dir, true)
+}
+
+fn build_fetch_plan(
+    url: &str,
+    target: Target,
+    token: Option<&str>,
+    dir: &str,
+    allow_ephemeral: bool,
+) -> Result<Vec<GitStep>, String> {
     validate_url(url)?;
     validate_dir(dir)?;
     let refspec = match target {
         Target::DefaultBranch => "HEAD".to_string(),
         Target::Branch(b) => validate_ref_name(b).map(|()| format!("refs/heads/{b}"))?,
         Target::Tag(t) => validate_ref_name(t).map(|()| format!("refs/tags/{t}"))?,
+        Target::PullRequest(n) if n > 0 => format!("refs/pull/{n}/head"),
+        Target::PullRequest(_) => return Err("número de pull request inválido".into()),
     };
     let mut base: Vec<(String, String)> = [
         ("credential.helper", ""),
@@ -182,7 +212,11 @@ pub fn fetch_plan(url: &str, target: Target, token: Option<&str>, dir: &str) -> 
     let plain = base.clone();
     let mut note = "";
     if let Some(t) = token {
-        validate_token(t)?;
+        if allow_ephemeral {
+            validate_ephemeral_token(t)?;
+        } else {
+            validate_token(t)?;
+        }
         validate_github_repo(url)?;
         // Chave com a url do repositório (e não só o host): o git envia o cabeçalho para ela e
         // para o que estiver abaixo dela. A mesma chave também casa com o mesmo repositório
@@ -456,5 +490,44 @@ mod tests {
         assert_eq!(out.matches(REDACTED).count(), 3);
         assert_eq!(redact("nada aqui", TOKEN), "nada aqui");
         assert_eq!(redact("abc", ""), "abc");
+    }
+
+    #[test]
+    fn pull_request_target_and_ephemeral_ghs_token_work_without_weakening_validate_token() {
+        assert_eq!(
+            args(Target::PullRequest(42))[1],
+            v(&[
+                "-C",
+                "/w/d",
+                "fetch",
+                "--depth",
+                "1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--",
+                URL,
+                "refs/pull/42/head"
+            ])
+        );
+        assert!(fetch_plan(URL, Target::PullRequest(0), None, "/w/d").is_err());
+
+        let ghs = "ghs_1234567890abcdefghijklmnopqrstuvwxyz";
+        assert!(fetch_plan(URL, Target::PullRequest(42), Some(ghs), "/w/d").is_err());
+
+        let plan = fetch_plan_ephemeral(URL, Target::PullRequest(42), Some(ghs), "/w/d").unwrap();
+        assert_eq!(plan[1].name, "fetch");
+        let n: usize = plan[1].env.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").unwrap().1.parse().unwrap();
+        let cfg_k = &plan[1].env.iter().find(|(k, _)| k == &format!("GIT_CONFIG_KEY_{}", n - 1)).unwrap().1;
+        let cfg_v = &plan[1].env.iter().find(|(k, _)| k == &format!("GIT_CONFIG_VALUE_{}", n - 1)).unwrap().1;
+        assert_eq!(cfg_k, &format!("http.{URL}.extraHeader"));
+        assert_eq!(cfg_v, &format!("Authorization: Basic {}", basic(ghs)));
+        assert!(plan[1].log_line.contains("[com token]") && !plan[1].log_line.contains(ghs));
+        assert!(
+            fetch_plan_ephemeral("https://evil.example/org/repo", Target::PullRequest(1), Some(ghs), "/w/d").is_err()
+        );
+        assert!(
+            fetch_plan_ephemeral(URL, Target::DefaultBranch, Some("gho_abcdefghijklmnopqrstuvwxyz"), "/w/d").is_err()
+        );
+        assert!(fetch_plan_ephemeral(URL, Target::DefaultBranch, Some("ghs_short"), "/w/d").is_err());
     }
 }

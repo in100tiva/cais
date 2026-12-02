@@ -15,6 +15,7 @@ macro_rules! log {
     }};
 }
 
+mod agent;
 mod api;
 mod backups;
 mod buildplan;
@@ -26,10 +27,14 @@ mod db;
 mod deploy;
 mod gitfetch;
 mod hook;
+mod integrations;
+mod jwt_ring;
+mod mcp;
 mod notify;
 mod proxy;
 mod s3;
 mod scheduler;
+mod secrets;
 mod templates;
 mod tls;
 mod totp;
@@ -120,9 +125,59 @@ async fn main() -> Result<(), Error> {
     match args.first().map(String::as_str) {
         None | Some("serve") => serve(data_dir).await,
         Some("proxy") => run_proxy(data_dir).await,
+        Some("agent") => run_agent_cmd(data_dir).await,
         Some(other) => {
-            Err(format!("comando desconhecido: {other} (use `cais` ou `cais proxy`, ou `cais help`)").into())
+            Err(format!("comando desconhecido: {other} (use `cais`, `cais proxy`, `cais agent` ou `cais help`)").into())
         }
+    }
+}
+
+async fn run_agent_cmd(data_dir: PathBuf) -> Result<(), Error> {
+    let listen = env_or("CAIS_AGENT_LISTEN", "0.0.0.0:8701");
+    let token = env_or("CAIS_AGENT_TOKEN", "");
+    let docker = env_or("CAIS_DOCKER", "docker");
+    agent::run_agent(&listen, &token, &docker, &data_dir).await
+}
+
+struct DbDns01Solver {
+    db: db::Db,
+}
+
+impl DbDns01Solver {
+    fn cf_dns01(&self) -> Result<integrations::cloudflare::CloudflareDns01, Error> {
+        let integ = self
+            .db
+            .integration_by_kind("cloudflare")?
+            .filter(|i| i.enabled)
+            .ok_or("integração Cloudflare não está conectada/ativa para desafio DNS-01")?;
+        let cfg: serde_json::Value = serde_json::from_str(&integ.config_json)
+            .map_err(|e| format!("configuração Cloudflare inválida no banco: {e}"))?;
+        let token = cfg.get("token").and_then(|v| v.as_str()).ok_or("token Cloudflare ausente na integração")?;
+        let client = match cfg.get("api_base").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            Some(base) => integrations::cloudflare::CloudflareClient::with_base(token, base)?,
+            None => integrations::cloudflare::CloudflareClient::new(token)?,
+        };
+        Ok(integrations::cloudflare::CloudflareDns01::new(client))
+    }
+}
+
+impl tls::Dns01Solver for DbDns01Solver {
+    fn present(&self, fqdn: &str, value: &str) -> tls::BoxFuture<'_, Result<(), Error>> {
+        let fqdn = fqdn.to_string();
+        let value = value.to_string();
+        Box::pin(async move {
+            let solver = self.cf_dns01()?;
+            solver.present_txt(&fqdn, &value).await.map_err(|e| e.into())
+        })
+    }
+
+    fn cleanup(&self, fqdn: &str, value: &str) -> tls::BoxFuture<'_, Result<(), Error>> {
+        let fqdn = fqdn.to_string();
+        let value = value.to_string();
+        Box::pin(async move {
+            let solver = self.cf_dns01()?;
+            solver.cleanup_txt(&fqdn, &value).await.map_err(|e| e.into())
+        })
     }
 }
 
@@ -153,7 +208,14 @@ async fn run_proxy(data_dir: PathBuf) -> Result<(), Error> {
     let db_path = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone()).join("cais.db");
     log!("proxy: banco em {} (CAIS_DATA precisa ser o mesmo do painel)", db_path.display());
     let db = db::Db::open(&data_dir.join("cais.db").to_string_lossy())?;
-    proxy::run(db, cfg).await
+    let cf_active = db.integration_by_kind("cloudflare")?.is_some_and(|i| i.enabled);
+    let dns01: Option<Arc<dyn tls::Dns01Solver>> = if cf_active {
+        log!("proxy: desafio ACME DNS-01 Cloudflare habilitado");
+        Some(Arc::new(DbDns01Solver { db: db.clone() }))
+    } else {
+        None
+    };
+    proxy::run_with_solver(db, cfg, dns01).await
 }
 
 /// Avisa quando a faixa de portas do cais colide com a faixa efêmera do kernel: uma conexão
@@ -252,6 +314,10 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
     let scheduler_handle = tokio::spawn(async move {
         scheduler::run(sched_ctx, notify_throttle).await;
     });
+    let rot_ctx = ctx.clone();
+    let rotation_handle = tokio::spawn(async move {
+        deploy::watch_keyhybrid_rotations(rot_ctx).await;
+    });
 
     if !addr.ip().is_loopback() {
         log!(
@@ -263,7 +329,7 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))
         .await?;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let _ = tokio::join!(workers_handle, scheduler_handle);
+        let _ = tokio::join!(workers_handle, scheduler_handle, rotation_handle);
     })
     .await;
     Ok(())

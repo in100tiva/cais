@@ -838,8 +838,22 @@ async fn run_git(
 /// `git_ref` de tag é sempre explícito: `refs/tags/<nome>`. Um nome simples é só branch.
 pub const TAG_PREFIX: &str = "refs/tags/";
 
+fn pr_number_from_ref(git_ref: Option<&str>) -> Option<u64> {
+    let r = git_ref?.trim();
+    r.strip_prefix("refs/pull/")?.strip_suffix("/head")?.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn pr_target_number(ctx: &Ctx, app: &App) -> Option<u64> {
+    if let Ok(Some(prev)) = ctx.db.pr_preview_by_preview_app(app.id)
+        && prev.pr_number > 0
+    {
+        return Some(prev.pr_number as u64);
+    }
+    pr_number_from_ref(app.git_ref.as_deref())
+}
+
 /// Busca o código do app em `dir`. Sem recuo de branch para tag: um branch criado com o
-/// nome de uma tag não pode tomar o lugar dela.
+/// nome de uma tag não pode tomar o lugar dela. Aceita token efêmero `ghs_` em memória via GitHub App.
 pub(crate) async fn fetch_source(
     ctx: &Ctx,
     dep: i64,
@@ -848,18 +862,50 @@ pub(crate) async fn fetch_source(
     scrubber: &SecretScrubber,
     cancel: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    use crate::gitfetch::{Target, fetch_plan};
-    let token = app.git_token.as_deref();
-    let target = match app.git_ref.as_deref() {
-        None => Target::DefaultBranch,
-        Some(r) => match r.strip_prefix(TAG_PREFIX) {
-            Some(tag) => Target::Tag(tag),
-            None => Target::Branch(r),
-        },
+    use crate::gitfetch::{Target, fetch_plan, fetch_plan_ephemeral};
+    use crate::vault::SecretString;
+
+    let mut ephemeral_tok: Option<SecretString> = None;
+    if app.git_token.is_none()
+        && let Some(gh_id) = app.github_app_id
+        && let Ok(Some(gh)) = ctx.db.github_app(gh_id)
+        && let Some(inst_id) = gh.installation_id
+    {
+        let (tok, _) =
+            crate::integrations::github_app::create_installation_token(gh.app_id, &gh.pem, inst_id, None).await?;
+        ephemeral_tok = Some(tok);
+    }
+    let (token, is_ephemeral): (Option<&str>, bool) = match (&app.git_token, &ephemeral_tok) {
+        (Some(t), _) => (Some(t.as_str()), false),
+        (None, Some(s)) => (Some(s.expose()), true),
+        (None, None) => (None, false),
+    };
+    let merged_scrubber;
+    let active_scrubber = if let Some(s) = ephemeral_tok.as_ref() {
+        merged_scrubber = build_scrubber_with(app, &app.env, &[s.expose()]);
+        &merged_scrubber
+    } else {
+        scrubber
+    };
+    let target = if let Some(pr_num) = pr_target_number(ctx, app) {
+        Target::PullRequest(pr_num)
+    } else {
+        match app.git_ref.as_deref() {
+            None => Target::DefaultBranch,
+            Some(r) => match r.strip_prefix(TAG_PREFIX) {
+                Some(tag) => Target::Tag(tag),
+                None => Target::Branch(r),
+            },
+        }
+    };
+    let plan = if is_ephemeral {
+        fetch_plan_ephemeral(&app.source, target, token, &dir.to_string_lossy())?
+    } else {
+        fetch_plan(&app.source, target, token, &dir.to_string_lossy())?
     };
     let _ = tokio::fs::remove_dir_all(dir).await;
-    for step in &fetch_plan(&app.source, target, token, &dir.to_string_lossy())? {
-        match run_git(ctx, dep, step, token.unwrap_or(""), scrubber, Some(cancel.clone())).await {
+    for step in &plan {
+        match run_git(ctx, dep, step, token.unwrap_or(""), active_scrubber, Some(cancel.clone())).await {
             Ok(out) if step.name == "rev-parse" && out.len() == 40 && out.bytes().all(|b| b.is_ascii_hexdigit()) => {
                 let _ = ctx.db.set_commit(dep, &out);
             }
@@ -868,7 +914,7 @@ pub(crate) async fn fetch_source(
                 let hint = if token.is_some() {
                     "o GitHub recusou o token (expirado ou sem permissão de leitura neste repositório)"
                 } else {
-                    "repositório privado ou inexistente: confira a URL ou cadastre um token de leitura (git_token) no app"
+                    "repositório privado ou inexistente: confira a URL ou cadastre um token de leitura (git_token) ou GitHub App no app"
                 };
                 return Err(format!("{hint}. Detalhe: {e}"));
             }
@@ -1266,6 +1312,120 @@ async fn rollback(
     }
 }
 
+pub(crate) async fn resolve_external_secrets(
+    ctx: &Ctx,
+    app: &App,
+    dep: Option<i64>,
+    allow_offline_cache: bool,
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    use crate::secrets::{FetchBatchResult, ProviderKind, build_provider};
+
+    if app.secret_mode == "native" {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    let provider_id = app
+        .secret_provider_id
+        .ok_or_else(|| format!("secret_mode '{}' exige secret_provider_id configurado", app.secret_mode))?;
+    let row = ctx
+        .db
+        .secret_provider(provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provedor de secrets #{provider_id} não encontrado"))?;
+    if !row.enabled {
+        return Err(format!("provedor de secrets '{}' está desabilitado", row.name));
+    }
+    let kind = ProviderKind::parse(&row.kind)?;
+    let provider = build_provider(&row.id.to_string(), kind, &row.config_json)?;
+    let ns = app.secret_namespace.as_deref().unwrap_or("");
+    let cache_key = if ns.is_empty() { format!("app:{}", app.name) } else { ns.to_string() };
+
+    if app.secret_mode == "zero_exposure" {
+        let inj = provider.resolve_proxy(ns, None).await?;
+        let mut vars = BTreeMap::new();
+        vars.insert("KH_PROXY_URL".into(), inj.proxy_url.clone());
+        vars.insert("KEYHYBRID_PROXY_URL".into(), inj.proxy_url);
+        vars.insert("OPENAI_BASE_URL".into(), inj.openai_base_url);
+        let tok = inj.token.expose().to_string();
+        vars.insert("KH_TOKEN".into(), tok.clone());
+        vars.insert("KEYHYBRID_TOKEN".into(), tok.clone());
+        if let Some(ns_val) = inj.headers.get("X-KeyHybrid-Namespace") {
+            vars.insert("KEYHYBRID_NAMESPACE".into(), ns_val.expose().to_string());
+        }
+        if let Some(d) = dep {
+            ctx.db
+                .log(d, &format!("[cais] secrets em modo zero_exposure via {} (nenhuma chave real exposta)", row.name));
+        }
+        return Ok((vars, vec![tok]));
+    }
+
+    // Modo `pull`: busca lote, atualiza cache offline cifrado e aplica política offline.
+    let cached = ctx.db.secret_offline_cache(row.id, &cache_key).map_err(|e| e.to_string())?;
+    let if_none_match = allow_offline_cache.then(|| cached.as_ref().and_then(|c| c.revision.clone())).flatten();
+
+    match provider.fetch_batch(ns, &[], if_none_match.as_deref()).await {
+        Ok(FetchBatchResult::NotModified) => {
+            let bundle = cached.ok_or_else(|| "provedor retornou 304 sem cache local".to_string())?;
+            let map: BTreeMap<String, String> =
+                serde_json::from_str(&bundle.bundle_json).map_err(|e| format!("cache offline inválido: {e}"))?;
+            let secrets = map.values().cloned().collect();
+            Ok((map, secrets))
+        }
+        Ok(FetchBatchResult::Secrets { values, etag, .. }) => {
+            let mut map = BTreeMap::new();
+            let mut scrub = Vec::with_capacity(values.len());
+            for (k, v) in values {
+                let plain = v.expose().to_string();
+                scrub.push(plain.clone());
+                map.insert(k, plain);
+            }
+            let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+            let _ = ctx.db.upsert_secret_offline_cache(row.id, &cache_key, &json, etag.as_deref());
+            if let Some(d) = dep {
+                ctx.db.log(d, &format!("[cais] {} secret(s) sincronizado(s) de {}", map.len(), row.name));
+            }
+            Ok((map, scrub))
+        }
+        Err(err) => {
+            if allow_offline_cache
+                && app.secret_offline_policy == "cache"
+                && let Some(bundle) = cached
+            {
+                let map: BTreeMap<String, String> =
+                    serde_json::from_str(&bundle.bundle_json).map_err(|e| format!("cache offline inválido: {e}"))?;
+                if let Some(d) = dep {
+                    ctx.db.log(
+                        d,
+                        &format!("[cais] aviso: provedor '{}' offline ({err}); usando cache cifrado local", row.name),
+                    );
+                }
+                let secrets = map.values().cloned().collect();
+                return Ok((map, secrets));
+            }
+            Err(format!("falha ao buscar secrets de '{}' (política {}): {err}", row.name, app.secret_offline_policy))
+        }
+    }
+}
+
+async fn purge_cf_zone_if_configured(db: &Db, dep: i64, zone_id: &str) {
+    let Ok(Some(integ)) = db.integration_by_kind("cloudflare") else { return };
+    if !integ.enabled {
+        return;
+    }
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&integ.config_json) else { return };
+    let Some(token) = cfg.get("token").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { return };
+    let client = match cfg.get("api_base").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some(base) => crate::integrations::cloudflare::CloudflareClient::with_base(token, base),
+        None => crate::integrations::cloudflare::CloudflareClient::new(token),
+    };
+    match client {
+        Ok(cf) => match cf.purge_cache(zone_id, None).await {
+            Ok(()) => db.log(dep, &format!("[cais] cache Cloudflare purgado (zona {zone_id})")),
+            Err(e) => db.log(dep, &format!("[cais] aviso: purge_cache Cloudflare falhou: {e}")),
+        },
+        Err(e) => db.log(dep, &format!("[cais] aviso: cliente Cloudflare indisponível para purge: {e}")),
+    }
+}
+
 async fn deploy(
     ctx: &Ctx,
     dep: i64,
@@ -1292,18 +1452,31 @@ async fn deploy(
         safe_subpath(sub)?;
     }
 
-    let shared_env = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
-    let mut merged_env = shared_env.clone();
-    for (k, v) in &app.env {
-        merged_env.insert(k.clone(), v.clone());
-    }
+    let is_fork_preview = ctx.db.pr_preview_by_preview_app(app.id).ok().flatten().is_some_and(|p| p.from_fork);
+    let mut extra_secrets = Vec::new();
+    let (shared_env, merged_env, app_build_env, app_build_secrets) = if is_fork_preview {
+        ctx.db.log(dep, "[cais] preview de PR de fork: segredos, volumes, build_secrets e provedor externo zerados");
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+    } else {
+        let shared = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
+        let (ext_env, ext_scrub) = resolve_external_secrets(ctx, app, Some(dep), true).await?;
+        extra_secrets.extend(ext_scrub);
+        let mut merged = shared.clone();
+        for (k, v) in ext_env {
+            merged.insert(k, v);
+        }
+        for (k, v) in &app.env {
+            merged.insert(k.clone(), v.clone());
+        }
+        (shared, merged, app.build_env.clone(), app.build_secrets.clone())
+    };
     for (key, value) in &merged_env {
         validate_env(key, value)?;
     }
-    for (key, value) in &app.build_env {
+    for (key, value) in &app_build_env {
         validate_build_var(key, value)?;
     }
-    for (key, value) in &app.build_secrets {
+    for (key, value) in &app_build_secrets {
         validate_build_var(key, value)?;
     }
     validate_health_path(&app.health_path)?;
@@ -1320,13 +1493,63 @@ async fn deploy(
     }
 
     let registry = app.registry_id.and_then(|rid| ctx.db.registry(rid).ok().flatten());
-    let mut extra_secrets = Vec::new();
-    let extra_mounts = prepare_extra_mounts(ctx, app, &mut extra_secrets).await?;
+    let extra_mounts =
+        if is_fork_preview { Vec::new() } else { prepare_extra_mounts(ctx, app, &mut extra_secrets).await? };
     let mut extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
     if let Some(ref reg) = registry {
         extra_refs.push(reg.password.as_str());
     }
     let scrubber = build_scrubber_with(app, &shared_env, &extra_refs);
+
+    // Nó remoto via `cais agent`
+    if let Some(node_id) = app.node_id {
+        if app.source_kind != "image" {
+            return Err("deploy em nó remoto via `cais agent` exige source_kind 'image'".into());
+        }
+        validate_image(&app.source)?;
+        let node = ctx
+            .db
+            .node(node_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("nó remoto #{node_id} não encontrado"))?;
+        let _ = ctx.db.set_deploy_stage(dep, "starting");
+        ctx.db.log(dep, &format!("[cais] enviando deploy de imagem '{}' para nó '{}'", app.source, node.name));
+        let client = crate::agent::AgentClient::new(&node.agent_url, &node.token)?;
+        let resp = client
+            .deploy_image(&crate::agent::DeployImageReq {
+                app_name: app.name.clone(),
+                deployment_id: dep,
+                image: app.source.clone(),
+                port: app.port,
+                host_port: app.host_port,
+                env: merged_env.clone(),
+                health_path: app.health_path.clone(),
+                health_timeout_secs: app.health_timeout_secs,
+                health_status_max: app.health_status_max,
+                drain_secs: app.drain_secs,
+                memory_mb: app.memory_mb,
+                cpus: app.cpus,
+                pids_limit: app.pids_limit,
+            })
+            .await?;
+        if !ctx
+            .db
+            .set_app_live_fenced(app.id, &resp.container, resp.upstream.as_deref(), fence_token)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("deploy superado por um deploy mais recente (fencing token expirado)".into());
+        }
+        let _ = ctx.db.update_node_status(node.id, "online", None);
+        let _ = ctx.db.set_deploy_stage(dep, "cleaning");
+        if !is_fork_preview
+            && app.cf_purge_on_deploy
+            && let Some(zone_id) = app.cf_zone_id.as_deref()
+        {
+            purge_cf_zone_if_configured(&ctx.db, dep, zone_id).await;
+        }
+        ctx.db.log(dep, &format!("deploy remoto concluído em {}: {}", node.name, resp.container));
+        return Ok(());
+    }
 
     if app.build_pack == "compose" || app.source_kind == "compose" {
         if app.source_kind == "git" {
@@ -1335,7 +1558,15 @@ async fn deploy(
                 validate_git_ref(r)?;
             }
         }
-        return crate::compose::deploy(ctx, dep, app, &merged_env, fence_token, &scrubber, cancel).await;
+        let res = crate::compose::deploy(ctx, dep, app, &merged_env, fence_token, &scrubber, cancel).await;
+        if res.is_ok()
+            && !is_fork_preview
+            && app.cf_purge_on_deploy
+            && let Some(zone_id) = app.cf_zone_id.as_deref()
+        {
+            purge_cf_zone_if_configured(&ctx.db, dep, zone_id).await;
+        }
+        return res;
     }
 
     match app.source_kind.as_str() {
@@ -1359,8 +1590,8 @@ async fn deploy(
 
     let _ = ctx.db.set_deploy_stage(dep, "building");
     // Separação estrita: apenas build_env + build_secrets vão para o build, nunca app.env.
-    let mut build_vars = app.build_env.clone();
-    for (k, v) in &app.build_secrets {
+    let mut build_vars = app_build_env;
+    for (k, v) in &app_build_secrets {
         build_vars.insert(k.clone(), v.clone());
     }
     let build_env_path = ctx.data_dir.join(format!("env-build-{dep}"));
@@ -1579,6 +1810,12 @@ async fn deploy(
         }
     }
     prune_excess_images(ctx, app, Some(&image)).await;
+    if !is_fork_preview
+        && app.cf_purge_on_deploy
+        && let Some(zone_id) = app.cf_zone_id.as_deref()
+    {
+        purge_cf_zone_if_configured(&ctx.db, dep, zone_id).await;
+    }
     ctx.db.log(dep, &format!("deploy concluído: {new}"));
     Ok(())
 }
@@ -1599,13 +1836,24 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
         .await
         .map_err(|_| format!("imagem '{image}' não está mais disponível no host"))?;
 
-    let shared_env = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
-    let mut merged_env = shared_env.clone();
-    for (k, v) in &app.env {
-        merged_env.insert(k.clone(), v.clone());
-    }
+    let is_fork_preview = ctx.db.pr_preview_by_preview_app(app.id).ok().flatten().is_some_and(|p| p.from_fork);
     let mut extra_secrets = Vec::new();
-    let extra_mounts = prepare_extra_mounts(ctx, &app, &mut extra_secrets).await?;
+    let (shared_env, merged_env, extra_mounts) = if is_fork_preview {
+        (BTreeMap::new(), BTreeMap::new(), Vec::new())
+    } else {
+        let shared = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
+        let (ext_env, ext_scrub) = resolve_external_secrets(ctx, &app, None, true).await?;
+        extra_secrets.extend(ext_scrub);
+        let mut merged = shared.clone();
+        for (k, v) in ext_env {
+            merged.insert(k, v);
+        }
+        for (k, v) in &app.env {
+            merged.insert(k.clone(), v.clone());
+        }
+        let mounts = prepare_extra_mounts(ctx, &app, &mut extra_secrets).await?;
+        (shared, merged, mounts)
+    };
     let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
     let scrubber = build_scrubber_with(&app, &shared_env, &extra_refs);
 
@@ -1802,6 +2050,23 @@ async fn inspect_live_upstream(
 
 /// Executa `start`, `stop` ou `restart` sobre o container live de `app` e devolve o novo `upstream`.
 pub async fn control_container(ctx: &Ctx, app: &App, action: ContainerAction) -> Result<Option<String>, String> {
+    if let Some(node_id) = app.node_id {
+        let Some(container) = app.container.as_deref() else {
+            return Err("app ainda não possui container; faça um deploy primeiro".into());
+        };
+        let node = ctx
+            .db
+            .node(node_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("nó remoto #{node_id} não encontrado"))?;
+        let verb = match action {
+            ContainerAction::Start => "start",
+            ContainerAction::Stop => "stop",
+            ContainerAction::Restart => "restart",
+        };
+        crate::agent::AgentClient::new(&node.agent_url, &node.token)?.container_control(container, verb).await?;
+        return Ok(if matches!(action, ContainerAction::Stop) { None } else { app.upstream.clone() });
+    }
     if app.build_pack == "compose" || app.source_kind == "compose" {
         return crate::compose::control(ctx, app, action).await;
     }
@@ -2016,6 +2281,7 @@ pub async fn worker(ctx: Ctx) {
                 if d.kind == "deploy"
                     && let Some(ref name) = app_name
                 {
+                    notify_pr_preview_result(&ctx.db, d.app_id, result.is_ok()).await;
                     match &result {
                         Ok(()) => {
                             crate::scheduler::dispatch_event(
@@ -2061,6 +2327,172 @@ pub async fn worker(ctx: Ctx) {
                 }
             }
         }
+    }
+}
+
+async fn notify_pr_preview_result(db: &Db, preview_app_id: i64, succeeded: bool) {
+    let Ok(Some(prev)) = db.pr_preview_by_preview_app(preview_app_id) else { return };
+    let status_label = if succeeded { "running" } else { "failed" };
+    let _ = db.upsert_pr_preview(
+        prev.app_id,
+        prev.pr_number,
+        &prev.branch,
+        &prev.sha,
+        prev.from_fork,
+        prev.subdomain.as_deref(),
+        prev.cf_record_id.as_deref(),
+        prev.preview_app_id,
+        status_label,
+    );
+    let Ok(Some(parent)) = db.app(prev.app_id) else { return };
+    let Some(gh_id) = parent.github_app_id else { return };
+    let Ok(Some(gh)) = db.github_app(gh_id) else { return };
+    let Some(inst_id) = gh.installation_id else { return };
+    let Some(repo) = crate::hook::repo_of_git_url(&parent.source) else { return };
+    let Ok((tok, _)) =
+        crate::integrations::github_app::create_installation_token(gh.app_id, &gh.pem, inst_id, None).await
+    else {
+        return;
+    };
+    let preview_url = prev.subdomain.as_deref().map(|s| format!("https://{s}"));
+    let (gh_state, desc) = if succeeded {
+        ("success", "Preview Cais publicado com sucesso")
+    } else {
+        ("failure", "Deploy do preview Cais falhou")
+    };
+    let _ = crate::integrations::github_app::post_commit_status(
+        tok.expose(),
+        &repo,
+        &prev.sha,
+        gh_state,
+        preview_url.as_deref(),
+        desc,
+        "cais/preview",
+        None,
+    )
+    .await;
+    if succeeded && let Some(ref url) = preview_url {
+        let body = format!(
+            "{}\n**Cais Preview PR #{}** ({}): [{}]({}) — commit `{}`",
+            crate::integrations::github_app::PR_COMMENT_MARKER,
+            prev.pr_number,
+            prev.branch,
+            url,
+            url,
+            prev.sha.chars().take(7).collect::<String>()
+        );
+        let _ =
+            crate::integrations::github_app::upsert_pr_comment(tok.expose(), &repo, prev.pr_number as u64, &body, None)
+                .await;
+    }
+}
+
+/// Processa um evento `secret.updated` do KeyHybrid SSE disparando rolling deploy em apps `pull`.
+pub(crate) fn handle_keyhybrid_rotation_event(
+    ctx: &Ctx,
+    provider_id: i64,
+    ev: &crate::secrets::RotationEvent,
+) -> usize {
+    if ev.event != "secret.updated" {
+        return 0;
+    }
+    let Ok(apps) = ctx.db.apps() else { return 0 };
+    let mut triggered = 0usize;
+    for app in apps {
+        if app.secret_provider_id == Some(provider_id)
+            && app.secret_mode == "pull"
+            && (app.secret_namespace.as_deref().unwrap_or("").is_empty()
+                || app.secret_namespace.as_deref() == Some(ev.namespace.as_str()))
+            && ctx.db.enqueue(app.id, None).is_ok()
+        {
+            triggered += 1;
+        }
+    }
+    if triggered > 0 {
+        ctx.wake.notify_waiters();
+    }
+    triggered
+}
+
+/// Loop em background ouvindo SSE `secret.updated` de provedores KeyHybrid habilitados.
+pub async fn watch_keyhybrid_rotations(ctx: Ctx) {
+    let mut active: HashMap<i64, (String, tokio::task::AbortHandle)> = HashMap::new();
+    let mut shutdown = ctx.shutdown.clone();
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        if let Ok(providers) = ctx.db.secret_providers() {
+            let mut desired = HashMap::new();
+            for p in providers {
+                if p.enabled && p.kind == "keyhybrid" {
+                    desired.insert(p.id, p.config_json);
+                }
+            }
+            active.retain(|id, (cfg, handle)| {
+                let keep = desired.get(id) == Some(cfg);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for (id, cfg_json) in desired {
+                if active.contains_key(&id) {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&cfg_json) else { continue };
+                let ep = val.get("endpoint").and_then(|v| v.as_str()).unwrap_or("");
+                let tok = val.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                let ca = val.get("ca_pem").and_then(|v| v.as_str());
+                let proxy_base = val.get("container_proxy_base").and_then(|v| v.as_str());
+                let Ok(kh) = crate::secrets::KeyHybridProvider::new(&id.to_string(), ep, tok, ca, proxy_base) else {
+                    continue;
+                };
+                let c = ctx.clone();
+                let handle = tokio::spawn(async move {
+                    let mut task_shutdown = c.shutdown.clone();
+                    loop {
+                        if *task_shutdown.borrow() {
+                            break;
+                        }
+                        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+                        let kh_c = kh.clone();
+                        let watch_fut = kh_c.watch_rotation(None, tx);
+                        tokio::pin!(watch_fut);
+                        loop {
+                            tokio::select! {
+                                _ = wait_true(&mut task_shutdown) => return,
+                                Some(ev) = rx.recv() => {
+                                    let n = handle_keyhybrid_rotation_event(&c, id, &ev);
+                                    if n > 0 {
+                                        log!("cais: rotação SSE KeyHybrid ({}/{}) disparou {n} redeploy(s)", ev.namespace, ev.alias);
+                                    }
+                                }
+                                res = &mut watch_fut => {
+                                    if let Err(e) = res {
+                                        log!("cais: SSE KeyHybrid #{id} desconectado ({e}); reconectando em 5s");
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            _ = wait_true(&mut task_shutdown) => return,
+                        }
+                    }
+                })
+                .abort_handle();
+                active.insert(id, (cfg_json, handle));
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = wait_true(&mut shutdown) => break,
+        }
+    }
+    for (_, (_, handle)) in active {
+        handle.abort();
     }
 }
 
@@ -2114,6 +2546,17 @@ mod tests {
             images_to_keep: 5,
             compose_yaml: None,
             registry_id: None,
+            secret_provider_id: None,
+            secret_namespace: None,
+            secret_mode: "native".into(),
+            secret_offline_policy: "cache".into(),
+            cf_zone_id: None,
+            cf_tunnel_enabled: false,
+            cf_access_enabled: false,
+            cf_purge_on_deploy: true,
+            github_app_id: None,
+            pr_previews_enabled: false,
+            node_id: None,
         }
     }
 
@@ -2539,5 +2982,226 @@ mod tests {
         assert!(validate_container_path("/app/data").is_ok() && validate_container_path("../etc").is_err());
         assert!(validate_volume_name("data_vol-1").is_ok() && validate_volume_name("bad:vol").is_err());
         assert!(validate_cmd_hook("npm run migrate").is_ok() && validate_cmd_hook("a\0b").is_err());
+    }
+
+    #[tokio::test]
+    async fn external_secrets_zero_exposure_pull_offline_cache_and_rotation_work() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::HeaderMap,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct KhMockState {
+            fail: Arc<AtomicBool>,
+            reveal_calls: Arc<AtomicUsize>,
+        }
+
+        let state = KhMockState { fail: Arc::new(AtomicBool::new(false)), reveal_calls: Arc::new(AtomicUsize::new(0)) };
+        let app_mock = Router::new()
+            .route("/api/keyhybrid/health", get(|| async { Json(serde_json::json!({"ok":true})) }))
+            .route(
+                "/api/keyhybrid/reveal",
+                post(|State(st): State<KhMockState>, headers: HeaderMap| async move {
+                    if st.fail.load(Ordering::Relaxed) {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "offline").into_response();
+                    }
+                    st.reveal_calls.fetch_add(1, Ordering::Relaxed);
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("\"v1\"") {
+                        return axum::http::StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::ETAG, "\"v1\"")],
+                        Json(serde_json::json!({
+                            "secrets": { "STRIPE_KEY": "sk_live_secreto_12345" },
+                            "versions": { "STRIPE_KEY": 1 }
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .with_state(state.clone());
+        use axum::response::IntoResponse;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_mock).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("cais-deploy-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let sp = db
+            .create_secret_provider(
+                "kh",
+                "keyhybrid",
+                &serde_json::json!({
+                    "endpoint": format!("http://{addr}"),
+                    "token": "kh_st_0123456789abcde_fedcba9876543210"
+                })
+                .to_string(),
+                true,
+            )
+            .unwrap();
+        let (ctx, _tx) = test_ctx(db, dir.clone());
+
+        // 1) Zero-Exposure Proxy: não chama /reveal e injeta apenas URL proxy + token escopado.
+        let mut a_zero = app(None);
+        a_zero.name = "zero-app".into();
+        a_zero.secret_provider_id = Some(sp.id);
+        a_zero.secret_namespace = Some("app/prod".into());
+        a_zero.secret_mode = "zero_exposure".into();
+        let (vars_z, _) = resolve_external_secrets(&ctx, &a_zero, None, true).await.unwrap();
+        assert_eq!(state.reveal_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(vars_z.get("OPENAI_BASE_URL").map(String::as_str), Some(format!("http://{addr}/v1").as_str()));
+        assert_eq!(vars_z.get("KH_TOKEN").map(String::as_str), Some("kh_st_0123456789abcde_fedcba9876543210"));
+        assert!(!vars_z.contains_key("STRIPE_KEY"));
+
+        // 2) Modo pull + cache ETag (304) + fallback offline vs fail_closed.
+        let mut a_pull = app(None);
+        a_pull.name = "pull-app".into();
+        a_pull.secret_provider_id = Some(sp.id);
+        a_pull.secret_namespace = Some("app/prod".into());
+        a_pull.secret_mode = "pull".into();
+        let (vars_p1, scrub_p1) = resolve_external_secrets(&ctx, &a_pull, None, true).await.unwrap();
+        assert_eq!(vars_p1.get("STRIPE_KEY").map(String::as_str), Some("sk_live_secreto_12345"));
+        assert!(scrub_p1.contains(&"sk_live_secreto_12345".to_string()));
+
+        // Segunda chamada usa If-None-Match="v1" -> 304 Not Modified usando cache offline cifrado.
+        let (vars_p2, _) = resolve_external_secrets(&ctx, &a_pull, None, true).await.unwrap();
+        assert_eq!(vars_p2.get("STRIPE_KEY").map(String::as_str), Some("sk_live_secreto_12345"));
+
+        // Com provedor offline: policy='cache' devolve cache; policy='fail_closed' falha.
+        state.fail.store(true, Ordering::Relaxed);
+        let (vars_cached, _) = resolve_external_secrets(&ctx, &a_pull, None, true).await.unwrap();
+        assert_eq!(vars_cached.get("STRIPE_KEY").map(String::as_str), Some("sk_live_secreto_12345"));
+        a_pull.secret_offline_policy = "fail_closed".into();
+        assert!(resolve_external_secrets(&ctx, &a_pull, None, true).await.is_err());
+
+        // 3) Rotação SSE aciona rolling deploy apenas para apps em modo 'pull' no namespace correspondente.
+        let persisted_pull = ctx
+            .db
+            .upsert_patch_checked(
+                "persisted-pull",
+                &crate::db::AppPatch {
+                    name: Some("persisted-pull"),
+                    source_kind: Some("image"),
+                    source: Some("nginx"),
+                    secret_provider_id: crate::db::PatchField::Value(sp.id),
+                    secret_namespace: crate::db::PatchField::Value("app/prod"),
+                    secret_mode: crate::db::PatchField::Value("pull"),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        let persisted_zero = ctx
+            .db
+            .upsert_patch_checked(
+                "persisted-zero",
+                &crate::db::AppPatch {
+                    name: Some("persisted-zero"),
+                    source_kind: Some("image"),
+                    source: Some("nginx"),
+                    secret_provider_id: crate::db::PatchField::Value(sp.id),
+                    secret_namespace: crate::db::PatchField::Value("app/prod"),
+                    secret_mode: crate::db::PatchField::Value("zero_exposure"),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        let ev = crate::secrets::RotationEvent {
+            event: "secret.updated".into(),
+            namespace: "app/prod".into(),
+            alias: "STRIPE_KEY".into(),
+            version: 2,
+            action: "updated".into(),
+            timestamp: "2026-12-01T23:45:00Z".into(),
+        };
+        assert_eq!(handle_keyhybrid_rotation_event(&ctx, sp.id, &ev), 1);
+        assert!(ctx.db.latest_deployment_id(persisted_pull.id).unwrap().is_some());
+        assert!(ctx.db.latest_deployment_id(persisted_zero.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fork_pr_preview_deploy_isolates_all_secrets_even_if_configured() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cais-fork-isol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let captured_env = dir.join("captured-env");
+        let fake_docker = dir.join("docker");
+        std::fs::write(
+            &fake_docker,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"container\" ]; then\n  exit 1\nfi\nif [ \"$1\" = \"run\" ]; then\n  for a in \"$@\"; do\n    case \"$prev\" in --env-file) cp \"$a\" \"{}\" ;; esac\n    prev=\"$a\"\n  done\n  echo cid-fork\n  exit 0\nfi\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"running 0\"\n  exit 0\nfi\nif [ \"$1\" = \"version\" ]; then\n  echo \"28.0.0\"\n  exit 0\nfi\nexit 0\n",
+                captured_env.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = Db::open(":memory:").unwrap();
+        db.upsert_shared_env("global", "GLOBAL_SECRET", "prod-global-secret", true).unwrap();
+        let parent = db
+            .upsert_patch_checked(
+                "parent-app",
+                &crate::db::AppPatch {
+                    name: Some("parent-app"),
+                    source_kind: Some("git"),
+                    source: Some("https://github.com/org/repo.git"),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        let preview_app = db
+            .upsert_patch_checked(
+                "pr-9-parent-app",
+                &crate::db::AppPatch {
+                    name: Some("pr-9-parent-app"),
+                    source_kind: Some("image"),
+                    source: Some("nginx:1.27"),
+                    env: crate::db::PatchField::Value(&BTreeMap::from([(
+                        "LEAK_CHECK".into(),
+                        "should-not-pass".into(),
+                    )])),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        db.upsert_pr_preview(
+            parent.id,
+            9,
+            "fork-pr-9",
+            "0123456789abcdef0123456789abcdef01234567",
+            true,
+            None,
+            None,
+            Some(preview_app.id),
+            "queued",
+        )
+        .unwrap();
+        let dep = db.enqueue(preview_app.id, None).unwrap();
+        let claimed = db.claim_next().unwrap().unwrap();
+        let (mut ctx, _tx) = test_ctx(db, dir.clone());
+        ctx.docker = fake_docker.to_string_lossy().into_owned();
+        let (_c_tx, c_rx) = watch::channel(false);
+
+        deploy(&ctx, dep, &preview_app, claimed.fence_token, c_rx).await.unwrap();
+        assert!(!captured_env.exists(), "preview de fork não deve gerar --env-file com segredos");
+        let logs: String = ctx.db.logs_after(dep, 0).unwrap().into_iter().map(|(_, l)| l).collect();
+        assert!(logs.contains("preview de PR de fork: segredos, volumes, build_secrets e provedor externo zerados"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -216,3 +216,68 @@ export function buildTerminalWsUrl(appId: number): string {
   const q = token ? `?token=${encodeURIComponent(token)}` : "";
   return `${proto}//${window.location.host}/api/apps/${appId}/terminal${q}`;
 }
+
+/** Busca manifest HTML/JSON autenticado via Bearer e abre o fluxo em nova aba sem precisar de cookie. */
+export async function openAuthenticatedFlow(path: string): Promise<void> {
+  const headers = new Headers();
+  const token = getStoredToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  const res = await fetch(path, { headers });
+  const ctype = res.headers.get("content-type") || "";
+  const raw = await res.text();
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      if (raw) msg = raw;
+    }
+    throw new ApiHttpError(res.status, msg);
+  }
+
+  if (ctype.includes("application/json")) {
+    const data = JSON.parse(raw) as {
+      url?: string;
+      action_url?: string;
+      html?: string;
+      manifest?: unknown;
+    };
+    if (data.html) {
+      const win = window.open("", "_blank");
+      if (win) {
+        win.document.open();
+        win.document.write(data.html);
+        win.document.close();
+      }
+      return;
+    }
+    if (data.action_url && data.manifest) {
+      const form = document.createElement("form");
+      form.method = "POST";
+      form.action = data.action_url;
+      form.target = "_blank";
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "manifest";
+      input.value = typeof data.manifest === "string" ? data.manifest : JSON.stringify(data.manifest);
+      form.appendChild(input);
+      document.body.appendChild(form);
+      form.submit();
+      form.remove();
+      return;
+    }
+    if (data.url) {
+      window.open(data.url, "_blank", "noopener,noreferrer");
+    }
+    return;
+  }
+
+  const win = window.open("", "_blank");
+  if (win) {
+    win.document.open();
+    win.document.write(raw);
+    win.document.close();
+  }
+}

@@ -31,6 +31,8 @@ export function SettingsPage({
   });
   const [hookDomain, setHookDomain] = useState("");
   const [trustedProxies, setTrustedProxies] = useState("");
+  const [cfTeamDomain, setCfTeamDomain] = useState("");
+  const [cfAud, setCfAud] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
 
   const [registries, setRegistries] = useState<Registry[]>([]);
@@ -68,6 +70,8 @@ export function SettingsPage({
       setSettings(sRes.value);
       setHookDomain(sRes.value.hook_domain || "");
       setTrustedProxies(sRes.value.trusted_proxies || "");
+      setCfTeamDomain(sRes.value.cf_access_team_domain || "");
+      setCfAud(sRes.value.cf_access_aud || "");
       if (sRes.value.language) applyBackendLocale(sRes.value.language);
     }
     if (rRes.status === "fulfilled") setRegistries(extractArray<Registry>(rRes.value, ["registries"]));
@@ -96,6 +100,8 @@ export function SettingsPage({
       const updated = await apiJson<SettingsData>("PUT", "/api/settings", {
         hook_domain: hookDomain.trim() || null,
         trusted_proxies: trustedProxies.trim() || null,
+        cf_access_team_domain: cfTeamDomain.trim() || null,
+        cf_access_aud: cfAud.trim() || null,
       });
       setSettings(updated);
       pushToast("success", t("common.saved"));
@@ -274,6 +280,33 @@ export function SettingsPage({
                 value={trustedProxies}
                 onInput={(e) => setTrustedProxies((e.target as HTMLInputElement).value)}
               />
+            </div>
+          </div>
+
+          <div style={{ paddingTop: "8px", borderTop: "1px solid var(--border)" }}>
+            <strong style={{ fontSize: "13.5px" }}>{t("settings.cfAccessTitle")}</strong>
+            <p class="muted" style={{ margin: "2px 0 10px", fontSize: "12.5px" }}>
+              {t("settings.cfAccessDesc")}
+            </p>
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label">{t("settings.cfAccessTeamDomain")}</label>
+                <input
+                  class="input mono"
+                  placeholder={t("settings.cfAccessTeamPlaceholder")}
+                  value={cfTeamDomain}
+                  onInput={(e) => setCfTeamDomain((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="field">
+                <label class="field-label">{t("settings.cfAccessAud")}</label>
+                <input
+                  class="input mono"
+                  placeholder={t("settings.cfAccessAudPlaceholder")}
+                  value={cfAud}
+                  onInput={(e) => setCfAud((e.target as HTMLInputElement).value)}
+                />
+              </div>
             </div>
           </div>
           <div class="row" style={{ justifyContent: "flex-end" }}>

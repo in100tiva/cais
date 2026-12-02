@@ -29,7 +29,10 @@ export type IconName =
   | "menu"
   | "close"
   | "external"
-  | "back";
+  | "back"
+  | "shield"
+  | "server"
+  | "key";
 
 const PATHS: Record<IconName, string> = {
   dashboard: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
@@ -61,6 +64,9 @@ const PATHS: Record<IconName, string> = {
   close: "M6 6l12 12M18 6L6 18",
   external: "M14 4h6v6m0-6L10 14m-6-4v9a1 1 0 001 1h9",
   back: "M19 12H5m6-6l-6 6 6 6",
+  shield: "M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z",
+  server: "M4 6a2 2 0 012-2h12a2 2 0 012 2v4a2 2 0 01-2 2H6a2 2 0 01-2-2V6zm0 10a2 2 0 012-2h12a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zm4-8h.01M8 17h.01",
+  key: "M15 7a4 4 0 11-3.4 6.1L7 17.7V20H4.5v-2.5H2v-2.2l6.2-6.2A4 4 0 0115 7z",
 };
 
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }): JSX.Element {

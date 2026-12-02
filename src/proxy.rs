@@ -311,8 +311,9 @@ impl State {
         })
     }
 
-    /// Para onde vai este pedido. O domínio do webhook tem precedência sobre os apps.
-    fn route(&self, host: &str, req: &Request<Incoming>) -> Option<RouteTarget> {
+    /// Para onde vai este pedido. O domínio do webhook tem precedência sobre os apps;
+    /// em seguida tenta match exato e, sem match exato, fallback wildcard `*.dominio.com`.
+    pub fn lookup_route(&self, host: &str, req: &Request<Incoming>) -> Option<RouteTarget> {
         if let Some((domain, panel)) = self.hook.read().unwrap_or_else(|e| e.into_inner()).as_ref()
             && domain == host
         {
@@ -322,7 +323,12 @@ impl State {
                 && req.uri().query().is_none();
             return exact.then(|| RouteTarget::simple(*panel));
         }
-        self.routes.read().unwrap_or_else(|e| e.into_inner()).get(host).cloned()
+        let routes = self.routes.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(exact) = routes.get(host) {
+            return Some(exact.clone());
+        }
+        let (_, parent) = host.split_once('.')?;
+        parent.contains('.').then(|| routes.get(&format!("*.{parent}"))).flatten().cloned()
     }
 }
 
@@ -603,7 +609,7 @@ pub async fn proxy(
         res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
         return res;
     }
-    let Some(target) = state.route(&key, &req) else {
+    let Some(target) = state.lookup_route(&key, &req) else {
         return text(StatusCode::NOT_FOUND, "404 nenhum app configurado para este host\n");
     };
     let (effective_ip, effective_scheme) = {
@@ -984,7 +990,7 @@ async fn reload(
                 if upstream.is_none() && !row.maintenance_mode {
                     continue;
                 }
-                if tls::valid_name(&domain) && !names.contains(&domain) {
+                if tls::valid_name_or_wildcard(&domain) && !names.contains(&domain) {
                     names.push(domain.clone());
                 }
                 map.insert(
@@ -1112,13 +1118,18 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-pub async fn run(db: Db, cfg: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_until(db, cfg, shutdown_signal()).await
+pub async fn run_with_solver(
+    db: Db,
+    cfg: Config,
+    dns01: Option<Arc<dyn tls::Dns01Solver>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_until(db, cfg, dns01, shutdown_signal()).await
 }
 
 async fn run_until(
     db: Db,
     cfg: Config,
+    dns01: Option<Arc<dyn tls::Dns01Solver>>,
     shutdown_trigger: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Faz o bind antes de qualquer outra coisa: porta ocupada precisa ser um erro imediato.
@@ -1142,6 +1153,9 @@ async fn run_until(
     };
     if let Some(c) = &certs {
         c.set_https_active(https.is_some());
+        if let Some(solver) = dns01 {
+            c.set_dns01_solver(solver);
+        }
     }
     // Só redireciona para https quando o HTTPS está na porta padrão; em porta alternativa
     // (testes) o redirecionamento apontaria para o lugar errado.
@@ -2011,7 +2025,7 @@ mod tests {
             panel: "127.0.0.1:8700".parse().unwrap(),
         };
         let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
-        let run_fut = tokio::spawn(run_until(db, cfg, async move {
+        let run_fut = tokio::spawn(run_until(db, cfg, None, async move {
             let _ = sig_rx.await;
         }));
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2426,5 +2440,41 @@ mod tests {
         assert!(certs.has_cert("custom.test"));
         tx.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wildcard_routing_fallback_exact_precedence_and_cf_connecting_ip() {
+        let (wild, exact) = (spawn_upstream("wild").await, spawn_upstream("exact").await);
+        let state = State::new(None);
+        *state.routes.write().unwrap() = HashMap::from([
+            ("*.dom.com".to_string(), RouteTarget::simple(wild)),
+            ("exact.dom.com".to_string(), RouteTarget::simple(exact)),
+        ]);
+        *state.trusted_proxies.write().unwrap() = parse_trusted_proxies("173.245.48.0/20");
+
+        let proxy = spawn_http_with_peer(state, "173.245.48.20".parse().unwrap()).await;
+        let client = test_client();
+
+        // Fallback para wildcard *.dom.com + CF-Connecting-IP em trusted_proxies.
+        let (status, body) = get(
+            &client,
+            proxy,
+            "pr-42-app.dom.com",
+            &[("cf-connecting-ip", "198.51.100.55"), ("x-forwarded-proto", "https")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("name=wild\n"), "{body}");
+        assert!(body.contains("x-forwarded-for: 198.51.100.55\n"), "{body}");
+        assert!(body.contains("x-forwarded-proto: https\n"), "{body}");
+
+        // Match exato tem precedência sobre wildcard.
+        let (status, body) = get(&client, proxy, "exact.dom.com", &[]).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("name=exact\n"), "{body}");
+
+        // Multi-nível e apex não casam com wildcard *.dom.com.
+        assert_eq!(get(&client, proxy, "a.b.dom.com", &[]).await.0, 404);
+        assert_eq!(get(&client, proxy, "dom.com", &[]).await.0, 404);
     }
 }

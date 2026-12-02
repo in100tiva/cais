@@ -1,17 +1,21 @@
 //! API HTTP: painel, PaaS CRUD, logs SSE, terminal WebSocket e fallback SPA embarcado.
 
+use crate::agent::AgentClient;
 use crate::backups;
 use crate::buildplan::safe_subpath;
 use crate::compose;
 use crate::cron::validate_cron;
 use crate::databases;
-use crate::db::{App, AppPatch, Db, Deployment, PatchField, User, is_valid_language};
+use crate::db::{App, AppPatch, CloudflareZoneCache, Db, Deployment, PatchField, User, is_valid_language};
 use crate::deploy::{self, CleanupReport, ContainerAction, Ctx};
 use crate::hook;
+use crate::integrations::{cloudflare, github_app, tailscale};
+use crate::mcp::{McpPrincipal, handle_mcp_request_with_integrations};
 use crate::notify::{NotifyEvent, send_notification};
 use crate::proxy::{self, IpConnLimiter, TRUSTED_PROXIES_KEY};
 use crate::s3::S3Config;
 use crate::scheduler;
+use crate::secrets::{ProviderKind, build_provider};
 use crate::templates::{self, TemplateParams};
 use crate::totp;
 use crate::vault::SecretScrubber;
@@ -30,11 +34,11 @@ use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -65,6 +69,8 @@ struct ApiState {
     ctx: Ctx,
     hook_slots: Arc<Semaphore>,
     hook_ip_slots: IpConnLimiter,
+    pending_gh_states: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    cf_jwks: Arc<OnceLock<cloudflare::CloudflareClient>>,
 }
 
 impl FromRef<ApiState> for Ctx {
@@ -205,15 +211,53 @@ fn resolve_bearer(ctx: &Ctx, presented: &str) -> Option<Principal> {
     None
 }
 
-async fn auth(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response {
+async fn auth(State(state): State<ApiState>, mut req: Request, next: Next) -> Response {
+    let ctx = &state.ctx;
     let presented =
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    let Some(principal) = presented.and_then(|t| resolve_bearer(&ctx, t)) else {
+    let principal = if let Some(tok) = presented {
+        let Some(p) = resolve_bearer(ctx, tok) else {
+            return ApiError(StatusCode::UNAUTHORIZED, "token ausente ou inválido".into()).into_response();
+        };
+        p
+    } else if let Some(cf_jwt) = req.headers().get("cf-access-jwt-assertion").and_then(|v| v.to_str().ok()) {
+        let team_domain = ctx.db.setting("cf_access_team_domain").ok().flatten().unwrap_or_default();
+        let expected_aud = ctx.db.setting("cf_access_aud").ok().flatten().unwrap_or_default();
+        if team_domain.trim().is_empty() || expected_aud.trim().is_empty() {
+            return ApiError(StatusCode::UNAUTHORIZED, "Cloudflare Access SSO não configurado".into()).into_response();
+        }
+        let verifier = state.cf_jwks.get_or_init(|| {
+            cloudflare::CloudflareClient::new("cf-access-jwks").expect("cliente Cloudflare Access válido")
+        });
+        let claims = match verifier
+            .verify_access_jwt(&team_domain, cf_jwt, &expected_aud, now_unix_secs().max(0) as u64)
+            .await
+        {
+            Ok(c) => c,
+            Err(_) => {
+                return ApiError(StatusCode::UNAUTHORIZED, "token Cloudflare Access inválido".into()).into_response();
+            }
+        };
+        let Some(email) = claims.email.as_deref().filter(|s| !s.is_empty()) else {
+            return ApiError(StatusCode::FORBIDDEN, "token Cloudflare Access sem email".into()).into_response();
+        };
+        let Ok(Some(user)) = ctx.db.user_by_email(email) else {
+            return ApiError(StatusCode::FORBIDDEN, "usuário Cloudflare Access não cadastrado no Cais".into())
+                .into_response();
+        };
+        Principal {
+            actor: user.email.clone(),
+            role: user.role.clone(),
+            user: Some(user),
+            scope: "admin".into(),
+            token_raw: None,
+        }
+    } else {
         return ApiError(StatusCode::UNAUTHORIZED, "token ausente ou inválido".into()).into_response();
     };
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    if method != Method::GET && method != Method::HEAD {
+    if method != Method::GET && method != Method::HEAD && path != "/mcp" {
         if principal.is_read_only() {
             return ApiError(StatusCode::FORBIDDEN, "token com permissão apenas de leitura".into()).into_response();
         }
@@ -233,7 +277,13 @@ async fn auth(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response 
             && (path.ends_with("/users")
                 || path.ends_with("/settings")
                 || path.ends_with("/tokens")
-                || path.starts_with("/api/tokens"))
+                || path.starts_with("/api/tokens")
+                || path.starts_with("/integrations")
+                || path.starts_with("/api/integrations")
+                || path.starts_with("/secrets")
+                || path.starts_with("/api/secrets")
+                || path.starts_with("/nodes")
+                || path.starts_with("/api/nodes"))
         {
             return ApiError(StatusCode::FORBIDDEN, "permissão de administrador necessária".into()).into_response();
         }
@@ -302,6 +352,28 @@ struct AppInput {
     compose_yaml: PatchField<String>,
     #[serde(default, deserialize_with = "PatchField::deserialize_with")]
     registry_id: PatchField<i64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_provider_id: PatchField<i64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_namespace: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_mode: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_offline_policy: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_zone_id: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_tunnel_enabled: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_access_enabled: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_purge_on_deploy: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    github_app_id: PatchField<i64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    pr_previews_enabled: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    node_id: PatchField<i64>,
 }
 
 #[derive(Deserialize)]
@@ -364,6 +436,28 @@ struct AppPatchInput {
     compose_yaml: PatchField<String>,
     #[serde(default, deserialize_with = "PatchField::deserialize_with")]
     registry_id: PatchField<i64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_provider_id: PatchField<i64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_namespace: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_mode: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    secret_offline_policy: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_zone_id: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_tunnel_enabled: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_access_enabled: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_purge_on_deploy: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    github_app_id: PatchField<i64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    pr_previews_enabled: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    node_id: PatchField<i64>,
 }
 
 #[derive(Deserialize)]
@@ -496,6 +590,22 @@ fn validate_merged_app(app: &App) -> Result<(), String> {
             return Err("domain exige port (a porta interna do container)".into());
         }
     }
+    if !matches!(app.secret_mode.as_str(), "native" | "pull" | "zero_exposure") {
+        return Err("secret_mode deve ser 'native', 'pull' ou 'zero_exposure'".into());
+    }
+    if !matches!(app.secret_offline_policy.as_str(), "cache" | "fail_closed" | "fail") {
+        return Err("secret_offline_policy deve ser 'cache' ou 'fail_closed'".into());
+    }
+    if let Some(ns) = app.secret_namespace.as_deref()
+        && ns.chars().any(char::is_control)
+    {
+        return Err("secret_namespace inválido".into());
+    }
+    if let Some(zid) = app.cf_zone_id.as_deref()
+        && zid.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("cf_zone_id inválido".into());
+    }
     Ok(())
 }
 
@@ -511,6 +621,10 @@ struct SettingsInput {
     language: PatchField<String>,
     #[serde(default, deserialize_with = "PatchField::deserialize_with")]
     trusted_proxies: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_access_team_domain: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cf_access_aud: PatchField<String>,
 }
 
 fn settings_view(ctx: &Ctx) -> Result<Json<serde_json::Value>, ApiError> {
@@ -518,11 +632,15 @@ fn settings_view(ctx: &Ctx) -> Result<Json<serde_json::Value>, ApiError> {
     let url = domain.as_ref().map(|d| format!("https://{d}{HOOK_PATH}"));
     let language = ctx.db.setting("language")?.filter(|l| is_valid_language(l)).unwrap_or_else(|| "pt-BR".into());
     let trusted_proxies = ctx.db.setting(TRUSTED_PROXIES_KEY)?.filter(|p| !p.is_empty());
+    let cf_access_team_domain = ctx.db.setting("cf_access_team_domain")?.filter(|s| !s.is_empty());
+    let cf_access_aud = ctx.db.setting("cf_access_aud")?.filter(|s| !s.is_empty());
     Ok(Json(json!({
         "hook_domain": domain,
         "hook_url": url,
         "language": language,
         "trusted_proxies": trusted_proxies,
+        "cf_access_team_domain": cf_access_team_domain,
+        "cf_access_aud": cf_access_aud,
     })))
 }
 
@@ -575,6 +693,32 @@ async fn put_settings(
             }
             ctx.db.set_setting(TRUSTED_PROXIES_KEY, csv)?;
         }
+    }
+    match input.cf_access_team_domain {
+        PatchField::Absent => {}
+        PatchField::Null => ctx.db.set_setting("cf_access_team_domain", "")?,
+        PatchField::Value(ref d) => {
+            let trimmed = d.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                ctx.db.set_setting("cf_access_team_domain", "")?;
+            } else if cfg!(test)
+                && (trimmed.strip_prefix("http://").is_some_and(|hp| {
+                    hp.strip_prefix("127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok())
+                        || hp.strip_prefix("localhost:").is_some_and(|p| p.parse::<u16>().is_ok())
+                }))
+            {
+                ctx.db.set_setting("cf_access_team_domain", trimmed)?;
+            } else {
+                let host = trimmed.strip_prefix("https://").unwrap_or(trimmed).to_ascii_lowercase();
+                deploy::validate_domain(&host).map_err(bad)?;
+                ctx.db.set_setting("cf_access_team_domain", &host)?;
+            }
+        }
+    }
+    match input.cf_access_aud {
+        PatchField::Absent => {}
+        PatchField::Null => ctx.db.set_setting("cf_access_aud", "")?,
+        PatchField::Value(ref aud) => ctx.db.set_setting("cf_access_aud", aud.trim())?,
     }
     if let Some(Extension(p)) = principal {
         let _ = ctx.db.record_audit(&p.actor, "settings.update", "settings", "", None);
@@ -631,19 +775,39 @@ async fn github_hook(State(state): State<ApiState>, req: Request) -> Response {
         Ok(Err(_)) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "corpo grande demais ou interrompido"),
         Err(_) => return plain(StatusCode::REQUEST_TIMEOUT, "o corpo demorou demais"),
     };
-    let secret = match ctx.db.setting(HOOK_SECRET_KEY) {
-        Ok(Some(s)) => s,
-        _ => return plain(StatusCode::SERVICE_UNAVAILABLE, "webhook não configurado"),
-    };
-    if !hook::verify_signature(secret.as_bytes(), &body, header("x-hub-signature-256")) {
+    let sig = header("x-hub-signature-256");
+    let global_secret = ctx.db.setting(HOOK_SECRET_KEY).ok().flatten().filter(|s| !s.is_empty());
+    let gh_apps = ctx.db.github_apps().unwrap_or_default();
+    if global_secret.is_none() && gh_apps.is_empty() {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "webhook não configurado");
+    }
+    let mut verified = global_secret.as_deref().is_some_and(|s| hook::verify_signature(s.as_bytes(), &body, sig));
+    let mut matched_gh_id = None;
+    if !verified {
+        for g in &gh_apps {
+            if !g.webhook_secret.is_empty() && hook::verify_signature(g.webhook_secret.as_bytes(), &body, sig) {
+                verified = true;
+                matched_gh_id = Some((g.id, g.installation_id));
+                break;
+            }
+        }
+    }
+    if !verified {
         return plain(StatusCode::UNAUTHORIZED, "assinatura inválida");
     }
+    if let Some((gh_id, None)) = matched_gh_id
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(inst_id) = val.get("installation").and_then(|v| v.get("id")).and_then(|v| v.as_i64())
+    {
+        let _ = ctx.db.update_github_app_installation(gh_id, inst_id);
+    }
+
     let (repo, branch, sha, default_branch) = match hook::parse_event(header("x-github-event"), &body) {
         Ok(hook::Event::Push { repo, branch, sha, default_branch }) => (repo, branch, sha, default_branch),
         Ok(hook::Event::Ping) => return plain(StatusCode::OK, "pong"),
         Ok(hook::Event::Ignored(why)) => return plain(StatusCode::OK, why),
-        Ok(hook::Event::PullRequest { .. }) => {
-            return plain(StatusCode::OK, "prévias de pull request ainda não são suportadas");
+        Ok(hook::Event::PullRequest { repo, number, action, sha, head_branch, from_fork }) => {
+            return handle_pr_webhook(ctx, repo, number, action, sha, head_branch, from_fork).await;
         }
         Err(e) => return plain(StatusCode::BAD_REQUEST, &e),
     };
@@ -674,6 +838,208 @@ async fn github_hook(State(state): State<ApiState>, req: Request) -> Response {
     }
     ctx.wake.notify_waiters();
     (StatusCode::ACCEPTED, Json(json!({ "deployments": queued }))).into_response()
+}
+
+fn preview_child_app_name(pr: u64, app_name: &str) -> String {
+    let prefix = format!("pr-{pr}-");
+    let raw = format!("{prefix}{app_name}");
+    let mut cut: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' { c } else { '-' })
+        .take(40)
+        .collect();
+    while cut.ends_with('-') {
+        cut.pop();
+    }
+    if cut.len() < prefix.len() { format!("pr-{pr}-app").chars().take(40).collect() } else { cut }
+}
+
+async fn handle_pr_webhook(
+    ctx: &Ctx,
+    repo: String,
+    number: u64,
+    action: hook::PrAction,
+    sha: String,
+    head_branch: Option<String>,
+    from_fork: bool,
+) -> Response {
+    let apps = match ctx.db.apps() {
+        Ok(apps) => apps,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let tracked: Vec<App> = apps
+        .into_iter()
+        .filter(|a| {
+            a.pr_previews_enabled
+                && a.source_kind == "git"
+                && hook::repo_of_git_url(&a.source).as_deref() == Some(repo.as_str())
+        })
+        .collect();
+    if tracked.is_empty() {
+        return plain(StatusCode::OK, "nenhum app com pr_previews_enabled acompanha este repositório");
+    }
+
+    if matches!(action, hook::PrAction::Close) {
+        let mut closed = Vec::new();
+        for app in tracked {
+            if let Ok(Some(prev)) = ctx.db.delete_pr_preview(app.id, number as i64) {
+                if let (Some(zone_id), Some(rec_id)) = (app.cf_zone_id.as_deref(), prev.cf_record_id.as_deref()) {
+                    if let Ok((_, _, _, cf)) = cf_client_from_db(&ctx.db) {
+                        let _ = cf.delete_record(zone_id, rec_id).await;
+                    }
+                    let _ = ctx.db.delete_cloudflare_dns_record_by_cf_id(rec_id);
+                }
+                if let Some(prev_app_id) = prev.preview_app_id {
+                    let _ = ctx.db.enqueue_destroy(prev_app_id);
+                }
+                closed.push(json!({ "app": app.name, "pr": number }));
+            }
+        }
+        ctx.wake.notify_waiters();
+        return (StatusCode::OK, Json(json!({ "closed": closed }))).into_response();
+    }
+
+    let zones = ctx.db.cloudflare_zones().unwrap_or_default();
+    let empty_map = BTreeMap::new();
+    let branch_label = head_branch.unwrap_or_else(|| format!("fork-pr-{number}"));
+    let pr_ref = format!("refs/pull/{number}/head");
+    let mut queued = Vec::new();
+
+    for app in tracked {
+        let child_name = preview_child_app_name(number, &app.name);
+        let subdomain = app
+            .cf_zone_id
+            .as_deref()
+            .and_then(|zid| zones.iter().find(|z| z.zone_id == zid))
+            .map(|z| cloudflare::flat_preview_hostname(number, &app.name, &z.name));
+
+        let patch = if from_fork {
+            AppPatch {
+                name: Some(&child_name),
+                source_kind: Some("git"),
+                source: Some(&app.source),
+                git_ref: PatchField::Value(&pr_ref),
+                port: PatchField::from_nullable(app.port),
+                domain: PatchField::from_nullable(subdomain.as_deref()),
+                env: PatchField::Value(&empty_map),
+                build_env: PatchField::Value(&empty_map),
+                build_secrets: PatchField::Value(&empty_map),
+                git_token: PatchField::Null,
+                auto_deploy: PatchField::Value(false),
+                health_path: PatchField::Value(&app.health_path),
+                health_timeout_secs: PatchField::Value(app.health_timeout_secs),
+                health_status_max: PatchField::Value(app.health_status_max),
+                drain_secs: PatchField::Value(app.drain_secs),
+                environment_id: PatchField::Null,
+                build_pack: PatchField::Value(&app.build_pack),
+                base_directory: PatchField::from_nullable(app.base_directory.as_deref()),
+                publish_directory: PatchField::from_nullable(app.publish_directory.as_deref()),
+                secret_provider_id: PatchField::Null,
+                secret_namespace: PatchField::Null,
+                secret_mode: PatchField::Value("native"),
+                secret_offline_policy: PatchField::Value("cache"),
+                pr_previews_enabled: PatchField::Value(false),
+                github_app_id: PatchField::from_nullable(app.github_app_id),
+                ..Default::default()
+            }
+        } else {
+            AppPatch {
+                name: Some(&child_name),
+                source_kind: Some("git"),
+                source: Some(&app.source),
+                git_ref: PatchField::Value(&pr_ref),
+                port: PatchField::from_nullable(app.port),
+                domain: PatchField::from_nullable(subdomain.as_deref()),
+                env: PatchField::Value(&app.env),
+                build_env: PatchField::Value(&app.build_env),
+                build_secrets: PatchField::Value(&app.build_secrets),
+                git_token: PatchField::from_nullable(app.git_token.as_deref()),
+                auto_deploy: PatchField::Value(false),
+                health_path: PatchField::Value(&app.health_path),
+                health_timeout_secs: PatchField::Value(app.health_timeout_secs),
+                health_status_max: PatchField::Value(app.health_status_max),
+                drain_secs: PatchField::Value(app.drain_secs),
+                environment_id: PatchField::from_nullable(app.environment_id),
+                build_pack: PatchField::Value(&app.build_pack),
+                base_directory: PatchField::from_nullable(app.base_directory.as_deref()),
+                publish_directory: PatchField::from_nullable(app.publish_directory.as_deref()),
+                secret_provider_id: PatchField::from_nullable(app.secret_provider_id),
+                secret_namespace: PatchField::from_nullable(app.secret_namespace.as_deref()),
+                secret_mode: PatchField::Value(&app.secret_mode),
+                secret_offline_policy: PatchField::Value(&app.secret_offline_policy),
+                cf_zone_id: PatchField::from_nullable(app.cf_zone_id.as_deref()),
+                cf_tunnel_enabled: PatchField::Value(app.cf_tunnel_enabled),
+                cf_access_enabled: PatchField::Value(app.cf_access_enabled),
+                cf_purge_on_deploy: PatchField::Value(false),
+                github_app_id: PatchField::from_nullable(app.github_app_id),
+                pr_previews_enabled: PatchField::Value(false),
+                node_id: PatchField::from_nullable(app.node_id),
+                ..Default::default()
+            }
+        };
+
+        let Ok(preview_app) = ctx.db.upsert_patch_checked(&child_name, &patch, validate_merged_app) else {
+            continue;
+        };
+        let Ok(prev) = ctx.db.upsert_pr_preview(
+            app.id,
+            number as i64,
+            &branch_label,
+            &sha,
+            from_fork,
+            subdomain.as_deref(),
+            None,
+            Some(preview_app.id),
+            "queued",
+        ) else {
+            continue;
+        };
+
+        let mut cf_record_id = None;
+        if let (Some(sub), Some(zone_id)) = (subdomain.as_deref(), app.cf_zone_id.as_deref())
+            && let Ok((_, _, state_val, cf)) = cf_client_from_db(&ctx.db)
+            && let Some(cname_target) = state_val.get("cname_target").and_then(|v| v.as_str())
+            && let Ok(rec) = cf.ensure_record(zone_id, "CNAME", sub, cname_target, true).await
+        {
+            let _ = ctx.db.upsert_cloudflare_dns_record(
+                zone_id,
+                &rec.id,
+                Some(app.id),
+                Some(prev.id),
+                "CNAME",
+                sub,
+                cname_target,
+                true,
+            );
+            cf_record_id = Some(rec.id.clone());
+            let _ = ctx.db.upsert_pr_preview(
+                app.id,
+                number as i64,
+                &branch_label,
+                &sha,
+                from_fork,
+                Some(sub),
+                Some(&rec.id),
+                Some(preview_app.id),
+                "queued",
+            );
+        }
+
+        if let Ok(dep_id) = ctx.db.enqueue(preview_app.id, Some(&sha)) {
+            queued.push(json!({
+                "app": app.name,
+                "preview_app": preview_app.name,
+                "preview_app_id": preview_app.id,
+                "deployment_id": dep_id,
+                "subdomain": subdomain,
+                "cf_record_id": cf_record_id,
+                "from_fork": from_fork,
+            }));
+        }
+    }
+    ctx.wake.notify_waiters();
+    (StatusCode::ACCEPTED, Json(json!({ "previews": queued }))).into_response()
 }
 
 async fn upsert_app(
@@ -721,6 +1087,17 @@ async fn upsert_app(
         images_to_keep: input.images_to_keep,
         compose_yaml: input.compose_yaml.as_deref(),
         registry_id: input.registry_id,
+        secret_provider_id: input.secret_provider_id,
+        secret_namespace: input.secret_namespace.as_deref(),
+        secret_mode: input.secret_mode.as_deref(),
+        secret_offline_policy: input.secret_offline_policy.as_deref(),
+        cf_zone_id: input.cf_zone_id.as_deref(),
+        cf_tunnel_enabled: input.cf_tunnel_enabled,
+        cf_access_enabled: input.cf_access_enabled,
+        cf_purge_on_deploy: input.cf_purge_on_deploy,
+        github_app_id: input.github_app_id,
+        pr_previews_enabled: input.pr_previews_enabled,
+        node_id: input.node_id,
     };
     let app = ctx.db.upsert_patch_checked(&input.name, &patch, validate_merged_app).map_err(map_app_write_err)?;
     if let Some(Extension(p)) = principal {
@@ -775,6 +1152,17 @@ async fn patch_app(
         images_to_keep: input.images_to_keep,
         compose_yaml: input.compose_yaml.as_deref(),
         registry_id: input.registry_id,
+        secret_provider_id: input.secret_provider_id,
+        secret_namespace: input.secret_namespace.as_deref(),
+        secret_mode: input.secret_mode.as_deref(),
+        secret_offline_policy: input.secret_offline_policy.as_deref(),
+        cf_zone_id: input.cf_zone_id.as_deref(),
+        cf_tunnel_enabled: input.cf_tunnel_enabled,
+        cf_access_enabled: input.cf_access_enabled,
+        cf_purge_on_deploy: input.cf_purge_on_deploy,
+        github_app_id: input.github_app_id,
+        pr_previews_enabled: input.pr_previews_enabled,
+        node_id: input.node_id,
     };
     let Some(app) = ctx.db.patch_app_checked(id, &patch, validate_merged_app).map_err(map_app_write_err)? else {
         return Err(not_found("app"));
@@ -889,6 +1277,11 @@ async fn cleanup(State(ctx): State<Ctx>, body: Option<Json<CleanupInput>>) -> Re
     let threshold = std::env::var("CAIS_CLEANUP_DISK_PCT").ok().and_then(|v| v.parse::<u8>().ok()).or(Some(80));
     let report =
         deploy::docker_cleanup(&ctx, threshold, force).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    for node in ctx.db.nodes()? {
+        if let Ok(client) = AgentClient::new(&node.agent_url, &node.token) {
+            let _ = client.cleanup(force).await;
+        }
+    }
     Ok(Json(report))
 }
 
@@ -2344,8 +2737,1080 @@ async fn list_uptime_history(
     Ok(Json(ctx.db.uptime_history(id, 200)?))
 }
 
-async fn list_integrations() -> Json<Vec<serde_json::Value>> {
-    Json(Vec::new())
+// ---------- Integrações (Cloudflare Suite, Secrets/KeyHybrid, GitHub App, Tailscale, Nodes & MCP) ----------
+
+fn cf_client_from_cfg(cfg: &serde_json::Value) -> Result<cloudflare::CloudflareClient, ApiError> {
+    let token = cfg.get("token").and_then(|v| v.as_str()).ok_or_else(|| bad("token Cloudflare ausente".into()))?;
+    match cfg.get("api_base").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some(base) => cloudflare::CloudflareClient::with_base(token, base).map_err(bad),
+        None => cloudflare::CloudflareClient::new(token).map_err(bad),
+    }
+}
+
+fn cf_client_from_db(
+    db: &Db,
+) -> Result<(crate::db::Integration, serde_json::Value, serde_json::Value, cloudflare::CloudflareClient), ApiError> {
+    let integ = db
+        .integration_by_kind("cloudflare")?
+        .filter(|i| i.enabled)
+        .ok_or_else(|| bad("integração Cloudflare não está conectada".into()))?;
+    let cfg: serde_json::Value = serde_json::from_str(&integ.config_json).unwrap_or_else(|_| json!({}));
+    let state: serde_json::Value = serde_json::from_str(&integ.state_json).unwrap_or_else(|_| json!({}));
+    let client = cf_client_from_cfg(&cfg)?;
+    Ok((integ, cfg, state, client))
+}
+
+fn mask_integration(i: crate::db::Integration) -> serde_json::Value {
+    let state: serde_json::Value = serde_json::from_str(&i.state_json).unwrap_or_else(|_| json!({}));
+    json!({
+        "id": i.id,
+        "kind": i.kind,
+        "name": i.name,
+        "enabled": i.enabled,
+        "state_json": i.state_json,
+        "state": state,
+        "created_at": i.created_at,
+        "updated_at": i.updated_at,
+    })
+}
+
+async fn list_integrations(State(ctx): State<Ctx>) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let list = ctx.db.integrations()?.into_iter().map(mask_integration).collect();
+    Ok(Json(list))
+}
+
+async fn cloudflare_template_url() -> Json<serde_json::Value> {
+    Json(json!({ "url": cloudflare::api_token_template_url("Cais PaaS") }))
+}
+
+#[derive(Deserialize)]
+struct CfConnectInput {
+    token: String,
+    name: Option<String>,
+    api_base: Option<String>,
+}
+
+fn validate_optional_api_base(raw: Option<&str>, prod_default_prefix: &str) -> Result<Option<String>, ApiError> {
+    let Some(base) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let ok = base.starts_with(prod_default_prefix)
+        || (cfg!(test) && (base.starts_with("http://127.0.0.1:") || base.starts_with("http://localhost:")));
+    if !ok {
+        return Err(bad("api_base inválido".into()));
+    }
+    Ok(Some(base.trim_end_matches('/').to_string()))
+}
+
+async fn cloudflare_connect(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<CfConnectInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = input.token.trim();
+    if token.is_empty() {
+        return Err(bad("informe o API Token da Cloudflare".into()));
+    }
+    let api_base = validate_optional_api_base(input.api_base.as_deref(), "https://api.cloudflare.com")?;
+    let cfg = json!({ "token": token, "api_base": api_base });
+    let cf = cf_client_from_cfg(&cfg)?;
+    let discovery = cf.verify_and_discover().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+
+    let mut zone_rows = Vec::with_capacity(discovery.zones.len());
+    for z in &discovery.zones {
+        let count = cf.list_records(&z.id, None).await.map(|r| r.len() as u32).unwrap_or(0);
+        zone_rows.push(CloudflareZoneCache {
+            zone_id: z.id.clone(),
+            account_id: z.account_id.clone(),
+            name: z.name.clone(),
+            plan: z.plan.clone(),
+            record_count: count,
+            synced_at: String::new(),
+        });
+    }
+    ctx.db.replace_cloudflare_zones(&zone_rows)?;
+    let primary_acc =
+        discovery.accounts.first().map(|a| a.id.clone()).or_else(|| zone_rows.first().map(|z| z.account_id.clone()));
+    let state = json!({
+        "token_status": discovery.token_status,
+        "account_id": primary_acc,
+        "accounts": discovery.accounts,
+        "warnings": discovery.warnings,
+        "zones_count": zone_rows.len(),
+        "dns_limit": cloudflare::CF_FREE_DNS_LIMIT,
+        "upload_limit_mb": cloudflare::CF_FREE_UPLOAD_LIMIT_MB,
+    });
+    let name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Cloudflare");
+    let saved = ctx.db.upsert_integration("cloudflare", name, &cfg.to_string(), &state.to_string(), true)?;
+    ctx.db.set_setting("cloudflare_token", token)?;
+    let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.connect", name, "", None);
+    let mut out = mask_integration(saved);
+    out["zones"] = json!(ctx.db.cloudflare_zones()?);
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ZonesQuery {
+    refresh: Option<bool>,
+}
+
+async fn cloudflare_zones(
+    State(ctx): State<Ctx>,
+    Query(q): Query<ZonesQuery>,
+) -> Result<Json<Vec<CloudflareZoneCache>>, ApiError> {
+    if q.refresh.unwrap_or(false)
+        && let Ok((_, _, _, cf)) = cf_client_from_db(&ctx.db)
+        && let Ok(discovery) = cf.verify_and_discover().await
+    {
+        let mut rows = Vec::with_capacity(discovery.zones.len());
+        for z in &discovery.zones {
+            let count = cf.list_records(&z.id, None).await.map(|r| r.len() as u32).unwrap_or(0);
+            rows.push(CloudflareZoneCache {
+                zone_id: z.id.clone(),
+                account_id: z.account_id.clone(),
+                name: z.name.clone(),
+                plan: z.plan.clone(),
+                record_count: count,
+                synced_at: String::new(),
+            });
+        }
+        let _ = ctx.db.replace_cloudflare_zones(&rows);
+    }
+    Ok(Json(ctx.db.cloudflare_zones()?))
+}
+
+fn resolve_cf_account(
+    ctx_db: &Db,
+    state: &serde_json::Value,
+    requested: Option<&str>,
+    zone_id: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(acc) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(acc.to_string());
+    }
+    if let Some(zid) = zone_id
+        && let Ok(zones) = ctx_db.cloudflare_zones()
+        && let Some(z) = zones.into_iter().find(|z| z.zone_id == zid && !z.account_id.is_empty())
+    {
+        return Ok(z.account_id);
+    }
+    if let Some(acc) = state.get("account_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Ok(acc.to_string());
+    }
+    Err(bad("account_id Cloudflare não identificado; informe account_id ou selecione uma zona".into()))
+}
+
+fn resolve_cf_zone(db: &Db, requested_zone_id: Option<&str>) -> Result<CloudflareZoneCache, ApiError> {
+    let zones = db.cloudflare_zones()?;
+    if let Some(zid) = requested_zone_id.map(str::trim).filter(|s| !s.is_empty()) {
+        zones
+            .into_iter()
+            .find(|z| z.zone_id == zid)
+            .ok_or_else(|| bad(format!("zona Cloudflare '{zid}' não encontrada")))
+    } else {
+        zones.into_iter().next().ok_or_else(|| bad("nenhuma zona Cloudflare disponível".into()))
+    }
+}
+
+fn merge_trusted_proxies(db: &Db, cidrs: &[&str]) -> Result<(), ApiError> {
+    let cur = db.setting(TRUSTED_PROXIES_KEY)?.unwrap_or_default();
+    let mut items: Vec<String> = cur.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    for cidr in cidrs {
+        if !items.iter().any(|x| x == cidr) {
+            items.push((*cidr).to_string());
+        }
+    }
+    db.set_setting(TRUSTED_PROXIES_KEY, &items.join(","))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CfTunnelInput {
+    zone_id: Option<String>,
+    account_id: Option<String>,
+    name: Option<String>,
+}
+
+async fn cloudflare_tunnel_setup(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<CfTunnelInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (integ, mut cfg, mut state, cf) = cf_client_from_db(&ctx.db)?;
+    let account_id = resolve_cf_account(&ctx.db, &state, input.account_id.as_deref(), input.zone_id.as_deref())?;
+    let t_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("cais-tunnel");
+    let tunnel = cf.create_tunnel(&account_id, t_name).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+
+    let mut hostnames = Vec::new();
+    for app in ctx.db.apps()? {
+        if let Some(d) = app.domain {
+            hostnames.push(d);
+        }
+        for ad in ctx.db.app_domains(app.id)? {
+            hostnames.push(ad.domain);
+        }
+    }
+    if hostnames.is_empty()
+        && let Ok(z) = resolve_cf_zone(&ctx.db, input.zone_id.as_deref())
+    {
+        hostnames.push(format!("*.{}", z.name));
+    }
+    let proxy_port: u16 =
+        std::env::var("CAIS_PROXY_HTTP").ok().and_then(|s| s.rsplit(':').next()?.parse().ok()).unwrap_or(80);
+    cf.update_tunnel_ingress(&account_id, &tunnel.id, proxy_port, &hostnames)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+
+    merge_trusted_proxies(&ctx.db, cloudflare::CLOUDFLARE_TRUSTED_CIDRS)?;
+    let cname_target = format!("{}.cfargotunnel.com", tunnel.id);
+
+    let mut cloudflared_image = "cloudflare/cloudflared:latest".to_string();
+    if let Some(ref tun_tok) = tunnel.token {
+        cfg["tunnel_token"] = json!(tun_tok);
+        let spec = cloudflare::CloudflareClient::cloudflared_container_spec(tun_tok);
+        cloudflared_image = spec.image;
+        // Só inicia o sidecar automaticamente se docker estiver configurado explicitamente ou em produção.
+        if !cfg!(test) {
+            let env_path = ctx.data_dir.join("cloudflared.env");
+            let mut env_content = String::new();
+            for (k, v) in &spec.env {
+                env_content.push_str(&format!("{k}={}\n", v.expose()));
+            }
+            if deploy::write_env_file(&env_path, &env_content).await.is_ok() {
+                let _ = deploy::docker_output(&ctx, &["rm", "-f", "cais-cloudflared"]).await;
+                let mut args = vec![
+                    "run".to_string(),
+                    "-d".into(),
+                    "--name".into(),
+                    "cais-cloudflared".into(),
+                    "--restart".into(),
+                    "unless-stopped".into(),
+                    "--network".into(),
+                    "host".into(),
+                    "--env-file".into(),
+                    env_path.to_string_lossy().into_owned(),
+                    cloudflared_image.clone(),
+                ];
+                args.extend(spec.args);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _ = deploy::docker_output(&ctx, &refs).await;
+                let _ = tokio::fs::remove_file(&env_path).await;
+            }
+        }
+    }
+
+    state["account_id"] = json!(account_id);
+    state["tunnel_id"] = json!(tunnel.id);
+    state["tunnel_name"] = json!(tunnel.name);
+    state["cname_target"] = json!(cname_target);
+    state["has_tunnel"] = json!(true);
+    let _ = ctx.db.upsert_integration("cloudflare", &integ.name, &cfg.to_string(), &state.to_string(), true)?;
+    let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.tunnel", &tunnel.id, "", None);
+
+    Ok(Json(json!({
+        "ok": true,
+        "tunnel_id": tunnel.id,
+        "tunnel_name": tunnel.name,
+        "cname_target": cname_target,
+        "cloudflared_image": cloudflared_image,
+        "upload_limit_mb": cloudflare::CF_FREE_UPLOAD_LIMIT_MB,
+        "idle_timeout_secs": cloudflare::CF_IDLE_TIMEOUT_SECS,
+        "message": format!("Cloudflare Tunnel ativo ({cname_target}). Atenção: plano Free limita uploads a 100 MB (413)."),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CfR2Input {
+    bucket: String,
+    account_id: Option<String>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+}
+
+async fn cloudflare_r2_setup(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<CfR2Input>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let bucket = input.bucket.trim();
+    if bucket.is_empty()
+        || bucket.len() > 63
+        || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(bad("nome do bucket R2 inválido (use [a-z0-9-])".into()));
+    }
+    let (integ, cfg, mut state, cf) = cf_client_from_db(&ctx.db)?;
+    let account_id = resolve_cf_account(&ctx.db, &state, input.account_id.as_deref(), None)?;
+    cf.create_r2_bucket(&account_id, bucket).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let endpoint = cloudflare::r2_s3_endpoint(&account_id);
+
+    if let (Some(ak), Some(sk)) = (
+        input.access_key_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        input.secret_access_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let target_name = format!("r2-{bucket}");
+        let _ = ctx.db.create_backup_target(&target_name, "r2", Some(&endpoint), "auto", bucket, "", ak, sk);
+    }
+
+    state["account_id"] = json!(account_id);
+    state["r2_bucket"] = json!(bucket);
+    state["r2_endpoint"] = json!(endpoint);
+    let _ = ctx.db.upsert_integration("cloudflare", &integ.name, &cfg.to_string(), &state.to_string(), true)?;
+    let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.r2", bucket, "", None);
+
+    Ok(Json(json!({
+        "ok": true,
+        "bucket": bucket,
+        "endpoint": endpoint,
+        "free_gb": 10,
+        "message": format!("Bucket R2 '{bucket}' pronto em {endpoint} (10 GB grátis, egress $0). Configure alerta de billing no painel Cloudflare."),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CfOriginCaInput {
+    #[allow(dead_code)]
+    zone_id: Option<String>,
+    domains: Vec<String>,
+}
+
+async fn cloudflare_origin_ca(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<CfOriginCaInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if input.domains.is_empty() {
+        return Err(bad("informe ao menos um domínio para Origin CA".into()));
+    }
+    let mut clean_domains = Vec::with_capacity(input.domains.len());
+    for raw in &input.domains {
+        let d = raw.trim().to_ascii_lowercase();
+        if !crate::tls::valid_name_or_wildcard(&d) {
+            return Err(bad(format!("domínio inválido para Origin CA: {d}")));
+        }
+        clean_domains.push(d);
+    }
+    let (integ, cfg, mut state, cf) = cf_client_from_db(&ctx.db)?;
+    let issued = cf.issue_origin_ca(&clean_domains).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let combined_pem = format!("{}\n{}", issued.certificate_pem.trim(), issued.private_key_pem.trim());
+    let not_after = now_unix_secs().max(0) as u64 + 5475 * 86_400;
+    for d in &clean_domains {
+        ctx.db.upsert_ssl_certificate(d, &combined_pem, not_after)?;
+    }
+
+    state["origin_ca_domains"] = json!(clean_domains);
+    state["origin_ca_expires_on"] = json!(issued.expires_on);
+    let _ = ctx.db.upsert_integration("cloudflare", &integ.name, &cfg.to_string(), &state.to_string(), true)?;
+    let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.origin_ca", &clean_domains.join(","), "", None);
+
+    Ok(Json(json!({
+        "ok": true,
+        "id": issued.id,
+        "domains": clean_domains,
+        "expires_on": issued.expires_on,
+        "message": format!("Origin CA (15 anos) emitido e instalado no Cais para {} domínio(s)", clean_domains.len()),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CfAccessToggleInput {
+    enabled: bool,
+    domain: String,
+    zone_id: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    allowed_emails: Vec<String>,
+}
+
+async fn cloudflare_access_toggle(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<CfAccessToggleInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let domain = input.domain.trim().to_ascii_lowercase();
+    if domain.is_empty() {
+        return Err(bad("informe o domínio para Cloudflare Zero Trust Access".into()));
+    }
+    let (integ, cfg, mut state, cf) = cf_client_from_db(&ctx.db)?;
+    let account_id = resolve_cf_account(&ctx.db, &state, None, input.zone_id.as_deref())?;
+
+    if !state.get("access_apps").is_some_and(serde_json::Value::is_object) {
+        state["access_apps"] = json!({});
+    }
+    if input.enabled {
+        let mut allowed: Vec<String> =
+            input.allowed_emails.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        if allowed.is_empty() {
+            allowed = ctx.db.users()?.into_iter().map(|u| u.email).collect();
+        }
+        if allowed.is_empty() {
+            return Err(bad(
+                "informe allowed_emails ou cadastre ao menos um usuário no Cais antes de ativar o Cloudflare Access"
+                    .into(),
+            ));
+        }
+        let app_name = input.name.as_deref().unwrap_or(&domain);
+        let created = cf
+            .create_access_app_with_policy(&account_id, &domain, app_name, &allowed)
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+        if !created.aud.is_empty() && ctx.db.setting("cf_access_aud")?.unwrap_or_default().is_empty() {
+            let _ = ctx.db.set_setting("cf_access_aud", &created.aud);
+        }
+        state["access_apps"][&domain] = json!({ "id": created.id, "aud": created.aud });
+        let _ = ctx.db.upsert_integration("cloudflare", &integ.name, &cfg.to_string(), &state.to_string(), true)?;
+        let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.access.enable", &domain, "", None);
+        Ok(Json(json!({
+            "ok": true,
+            "enabled": true,
+            "domain": domain,
+            "access_app_id": created.id,
+            "aud": created.aud,
+            "message": format!("Cloudflare Access ativado para {domain} (até 50 usuários grátis)"),
+        })))
+    } else {
+        if let Some(access_id) =
+            state["access_apps"].get(&domain).and_then(|v| v.get("id")).and_then(|v| v.as_str()).map(str::to_string)
+        {
+            cf.delete_access_app(&account_id, &access_id).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+            if let Some(obj) = state["access_apps"].as_object_mut() {
+                obj.remove(&domain);
+            }
+            let _ = ctx.db.upsert_integration("cloudflare", &integ.name, &cfg.to_string(), &state.to_string(), true)?;
+        }
+        let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.access.disable", &domain, "", None);
+        Ok(Json(json!({
+            "ok": true,
+            "enabled": false,
+            "domain": domain,
+            "message": format!("Cloudflare Access desativado para {domain}"),
+        })))
+    }
+}
+
+#[derive(Deserialize)]
+struct CfDnsSyncInput {
+    zone_id: Option<String>,
+    domain: Option<String>,
+    content: Option<String>,
+    proxied: Option<bool>,
+}
+
+async fn cloudflare_dns_sync(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<CfDnsSyncInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (_, _, state, cf) = cf_client_from_db(&ctx.db)?;
+    let zone = resolve_cf_zone(&ctx.db, input.zone_id.as_deref())?;
+    let proxied = input.proxied.unwrap_or(true);
+    let cname_target = state.get("cname_target").and_then(|v| v.as_str()).map(str::to_string);
+    let mut synced = Vec::new();
+
+    let mut targets: Vec<(Option<i64>, String)> = Vec::new();
+    if let Some(d) = input.domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        targets.push((None, d.to_ascii_lowercase()));
+    } else {
+        for app in ctx.db.apps()? {
+            if let Some(d) = app.domain
+                && (d == zone.name || d.ends_with(&format!(".{}", zone.name)))
+            {
+                targets.push((Some(app.id), d));
+            }
+        }
+    }
+
+    if !targets.is_empty() {
+        let (rtype, target_content) = if let Some(c) = input.content.as_deref().filter(|s| !s.is_empty()) {
+            ("A", c.to_string())
+        } else if let Some(ref cname) = cname_target {
+            ("CNAME", cname.clone())
+        } else {
+            return Err(bad(
+                "configure o Cloudflare Tunnel ou informe 'content' (IP público) para sincronizar DNS".into()
+            ));
+        };
+        for (app_id, dom) in targets {
+            let rec = cf
+                .ensure_record(&zone.zone_id, rtype, &dom, &target_content, proxied)
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+            ctx.db.upsert_cloudflare_dns_record(
+                &zone.zone_id,
+                &rec.id,
+                app_id,
+                None,
+                &rec.rtype,
+                &rec.name,
+                &rec.content,
+                rec.proxied,
+            )?;
+            synced.push(rec);
+        }
+    }
+    cf.purge_cache(&zone.zone_id, None).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let total_records = cf.list_records(&zone.zone_id, None).await.map(|r| r.len() as u32).unwrap_or(zone.record_count);
+    let mut zones = ctx.db.cloudflare_zones()?;
+    if let Some(z) = zones.iter_mut().find(|z| z.zone_id == zone.zone_id) {
+        z.record_count = total_records;
+    }
+    ctx.db.replace_cloudflare_zones(&zones)?;
+    let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.dns_sync", &zone.name, "", None);
+
+    Ok(Json(json!({
+        "ok": true,
+        "zone": zone.name,
+        "record_count": total_records,
+        "synced_records": synced,
+        "message": format!("DNS sincronizado e cache purgado na zona {} ({total_records}/{} registros)", zone.name, cloudflare::CF_FREE_DNS_LIMIT),
+    })))
+}
+
+async fn delete_cloudflare(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Ok((_, _, state, cf)) = cf_client_from_db(&ctx.db)
+        && let (Some(acc_id), Some(tun_id)) = (
+            state.get("account_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+            state.get("tunnel_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+        )
+    {
+        let _ = cf.delete_tunnel(acc_id, tun_id).await;
+    }
+    let deleted = ctx.db.delete_integrations_by_kind("cloudflare")?;
+    let _ = ctx.db.set_setting("cloudflare_token", "");
+    let _ = ctx.db.record_audit(&p.actor, "integration.cloudflare.disconnect", "cloudflare", "", None);
+    Ok(Json(json!({ "deleted": deleted > 0 })))
+}
+
+// ---- Secrets Providers & KeyHybrid ----
+
+#[derive(Serialize)]
+struct SecretProviderView {
+    id: i64,
+    name: String,
+    kind: String,
+    enabled: bool,
+    capabilities: Option<crate::secrets::ProviderCapabilities>,
+    created_at: String,
+}
+
+fn mask_secret_provider(row: crate::db::SecretProviderRow) -> SecretProviderView {
+    let capabilities = ProviderKind::parse(&row.kind)
+        .ok()
+        .and_then(|k| build_provider(&row.id.to_string(), k, &row.config_json).ok())
+        .map(|p| {
+            let _ = (p.id(), p.kind());
+            p.capabilities()
+        });
+    SecretProviderView {
+        id: row.id,
+        name: row.name,
+        kind: row.kind,
+        enabled: row.enabled,
+        capabilities,
+        created_at: row.created_at,
+    }
+}
+
+fn normalize_provider_config(kind: ProviderKind, mut cfg: serde_json::Value) -> Result<String, ApiError> {
+    if let Some(obj) = cfg.as_object_mut() {
+        let url_val =
+            obj.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(u) = url_val {
+            match kind {
+                ProviderKind::Infisical | ProviderKind::Doppler => {
+                    obj.entry("api_base".to_string()).or_insert_with(|| json!(u));
+                }
+                _ => {
+                    obj.entry("endpoint".to_string()).or_insert_with(|| json!(u));
+                }
+            }
+        }
+        obj.retain(|_, v| !v.is_null());
+    }
+    let cfg_json = cfg.to_string();
+    let _ = build_provider("0", kind, &cfg_json).map_err(bad)?;
+    Ok(cfg_json)
+}
+
+#[derive(Deserialize)]
+struct SecretProviderInput {
+    name: String,
+    kind: String,
+    config: serde_json::Value,
+    enabled: Option<bool>,
+}
+
+async fn list_secret_providers(State(ctx): State<Ctx>) -> Result<Json<Vec<SecretProviderView>>, ApiError> {
+    Ok(Json(ctx.db.secret_providers()?.into_iter().map(mask_secret_provider).collect()))
+}
+
+async fn create_secret_provider(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<SecretProviderInput>,
+) -> Result<Json<SecretProviderView>, ApiError> {
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(bad("nome do provedor inválido".into()));
+    }
+    let kind = ProviderKind::parse(&input.kind).map_err(bad)?;
+    let cfg_json = normalize_provider_config(kind, input.config)?;
+    let kind_str = match kind {
+        ProviderKind::KeyHybrid => "keyhybrid",
+        ProviderKind::Infisical => "infisical",
+        ProviderKind::Doppler => "doppler",
+        ProviderKind::HashiCorpVault => "hashicorp_vault",
+        ProviderKind::OnePassword => "onepassword",
+        ProviderKind::NativeVault => "native",
+    };
+    let created =
+        ctx.db.create_secret_provider(name, kind_str, &cfg_json, input.enabled.unwrap_or(true)).map_err(|e| {
+            if let rusqlite::Error::SqliteFailure(err, _) = e
+                && err.code == rusqlite::ErrorCode::ConstraintViolation
+            {
+                return ApiError(StatusCode::CONFLICT, "já existe um provedor de secrets com este nome".into());
+            }
+            e.into()
+        })?;
+    let _ = ctx.db.record_audit(&p.actor, "secret_provider.create", &created.name, &created.kind, None);
+    Ok(Json(mask_secret_provider(created)))
+}
+
+async fn delete_secret_provider(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !ctx.db.delete_secret_provider(id)? {
+        return Err(not_found("provedor de secrets"));
+    }
+    let _ = ctx.db.record_audit(&p.actor, "secret_provider.delete", &format!("provider:{id}"), "", None);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn test_secret_provider(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let row = ctx.db.secret_provider(id)?.ok_or_else(|| not_found("provedor de secrets"))?;
+    let kind = ProviderKind::parse(&row.kind).map_err(bad)?;
+    let prov = build_provider(&row.id.to_string(), kind, &row.config_json).map_err(bad)?;
+    prov.health().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "ok": true, "status": "connected" })))
+}
+
+#[derive(Deserialize)]
+struct ProviderKeysQuery {
+    namespace: Option<String>,
+}
+
+async fn list_secret_provider_keys(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Query(q): Query<ProviderKeysQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let row = ctx.db.secret_provider(id)?.ok_or_else(|| not_found("provedor de secrets"))?;
+    let kind = ProviderKind::parse(&row.kind).map_err(bad)?;
+    let prov = build_provider(&row.id.to_string(), kind, &row.config_json).map_err(bad)?;
+    let ns = q.namespace.as_deref().unwrap_or("");
+    let metas = prov.list_keys(ns).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let keys: Vec<String> = metas.iter().map(|m| m.key.clone()).collect();
+    Ok(Json(json!({ "keys": keys, "items": metas })))
+}
+
+#[derive(Deserialize, Default)]
+struct ManagedKeyHybridInput {
+    name: Option<String>,
+    endpoint: Option<String>,
+    token: Option<String>,
+    ca_pem: Option<String>,
+    container_proxy_base: Option<String>,
+}
+
+async fn setup_managed_keyhybrid(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    body: Option<Json<ManagedKeyHybridInput>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let input = body.map(|b| b.0).unwrap_or_default();
+    let endpoint = input
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("CAIS_KEYHYBRID_ENDPOINT").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if std::path::Path::new("/run/keyhybrid/keyhybrid.sock").exists() {
+                "unix:///run/keyhybrid/keyhybrid.sock".to_string()
+            } else {
+                "http://127.0.0.1:8090".to_string()
+            }
+        });
+    let token = input
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("CAIS_KEYHYBRID_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+        .ok_or_else(|| {
+            bad("informe o token escopado `kh_st_...` do KeyHybrid (ou defina CAIS_KEYHYBRID_TOKEN)".into())
+        })?;
+    let cfg = json!({
+        "endpoint": endpoint,
+        "token": token,
+        "ca_pem": input.ca_pem,
+        "container_proxy_base": input.container_proxy_base,
+    });
+    let cfg_json = normalize_provider_config(ProviderKind::KeyHybrid, cfg)?;
+    let prov = build_provider("kh", ProviderKind::KeyHybrid, &cfg_json).map_err(bad)?;
+    prov.health().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+
+    let base_name = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("KeyHybrid Gerenciado");
+    let created = match ctx.db.create_secret_provider(base_name, "keyhybrid", &cfg_json, true) {
+        Ok(r) => r,
+        Err(rusqlite::Error::SqliteFailure(err, _)) if err.code == rusqlite::ErrorCode::ConstraintViolation => {
+            ctx.db.create_secret_provider(&format!("{base_name}-{}", now_unix_secs()), "keyhybrid", &cfg_json, true)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let state = json!({ "provider_id": created.id, "endpoint": endpoint, "managed": true });
+    let _ = ctx.db.upsert_integration(
+        "keyhybrid",
+        &created.name,
+        &json!({ "provider_id": created.id }).to_string(),
+        &state.to_string(),
+        true,
+    )?;
+    let _ = ctx.db.record_audit(&p.actor, "integration.keyhybrid.setup", &created.name, "", None);
+
+    Ok(Json(json!({
+        "ok": true,
+        "provider": mask_secret_provider(created),
+        "message": "KeyHybrid conectado e verificado com suporte a Zero-Exposure Proxy e SSE secret.updated",
+    })))
+}
+
+async fn sync_app_secrets(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    if app.secret_mode == "native" {
+        return Err(bad(
+            "este app está em modo 'native'; selecione 'pull' ou 'zero_exposure' e um provedor primeiro".into()
+        ));
+    }
+    if ctx.db.pr_preview_by_preview_app(app.id)?.is_some_and(|prev| prev.from_fork) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "preview de fork não pode sincronizar segredos externos".into()));
+    }
+    let (vars, _) = deploy::resolve_external_secrets(&ctx, &app, None, false)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let keys: Vec<String> = vars.keys().cloned().collect();
+    let _ = ctx.db.record_audit(&p.actor, "app.secrets.sync", &app.name, &format!("{} chaves", keys.len()), None);
+    Ok(Json(json!({ "ok": true, "mode": app.secret_mode, "count": keys.len(), "keys": keys })))
+}
+
+// ---- GitHub App (Manifest Flow) & PR Previews ----
+
+async fn github_manifest(State(state): State<ApiState>, req: Request) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = &state.ctx;
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1:8700");
+    let proto = req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("https");
+    let base_url = match ctx.db.setting(HOOK_DOMAIN_KEY)?.filter(|d| !d.is_empty()) {
+        Some(dom) => format!("https://{dom}"),
+        None => format!("{proto}://{host}"),
+    };
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("entropia: {e}")))?;
+    let state_tok = hex(&raw[..12]);
+    let wh_secret = format!("whsec_{}", hex(&raw[12..]));
+    let app_name = format!("cais-{}", &state_tok[..8]);
+    let manifest = github_app::manifest_json(&app_name, &base_url, &wh_secret);
+    let html = github_app::manifest_auto_submit_html(&state_tok, &manifest);
+
+    let now = now_unix_secs();
+    {
+        let mut guard = state.pending_gh_states.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, exp)| *exp > now);
+        guard.insert(state_tok.clone(), (wh_secret, now + 900));
+    }
+
+    Ok(Json(json!({
+        "html": html,
+        "action_url": format!("https://github.com/settings/apps/new?state={state_tok}"),
+        "state": state_tok,
+        "manifest": manifest,
+    })))
+}
+
+#[derive(Deserialize)]
+struct GhCallbackQuery {
+    code: String,
+    state: String,
+    installation_id: Option<i64>,
+    #[serde(default)]
+    api_base: Option<String>,
+}
+
+async fn github_callback(State(state): State<ApiState>, Query(q): Query<GhCallbackQuery>) -> Response {
+    let now = now_unix_secs();
+    let expected = {
+        let mut guard = state.pending_gh_states.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, exp)| *exp > now);
+        guard.remove(q.state.trim())
+    };
+    let Some((expected_wh_secret, _)) = expected else {
+        return ApiError(StatusCode::BAD_REQUEST, "state do GitHub App Manifest inválido ou expirado".into())
+            .into_response();
+    };
+    let api_base = match validate_optional_api_base(q.api_base.as_deref(), "https://api.github.com") {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    let creds = match github_app::exchange_manifest_code(&q.code, api_base.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => return ApiError(StatusCode::BAD_GATEWAY, e).into_response(),
+    };
+    let wh = if creds.webhook_secret.is_empty() { expected_wh_secret } else { creds.webhook_secret };
+    let created = match state.ctx.db.create_github_app(
+        creds.id,
+        &creds.slug,
+        &creds.name,
+        &creds.pem,
+        &wh,
+        &creds.client_id,
+        &creds.client_secret,
+        &creds.html_url,
+        q.installation_id,
+    ) {
+        Ok(row) => row,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let _ = state.ctx.db.upsert_integration(
+        "github_app",
+        &created.name,
+        &json!({ "github_app_db_id": created.id }).to_string(),
+        &json!({ "app_id": created.app_id, "slug": created.slug, "html_url": created.html_url }).to_string(),
+        true,
+    );
+    Html(format!(
+        "<!doctype html><html><meta charset=\"utf-8\"><body><h2>GitHub App '{}' conectado ao Cais</h2><p><a href=\"/integrations\">Voltar para Integrações</a></p></body></html>",
+        escape_html(&created.name)
+    ))
+    .into_response()
+}
+
+#[derive(Serialize)]
+struct GithubAppView {
+    id: i64,
+    app_id: i64,
+    slug: String,
+    name: String,
+    html_url: String,
+    installation_id: Option<i64>,
+    has_client_secret: bool,
+    created_at: String,
+}
+
+async fn list_github_apps(State(ctx): State<Ctx>) -> Result<Json<Vec<GithubAppView>>, ApiError> {
+    let list = ctx
+        .db
+        .github_apps()?
+        .into_iter()
+        .map(|g| GithubAppView {
+            id: g.id,
+            app_id: g.app_id,
+            slug: g.slug,
+            name: g.name,
+            html_url: g.html_url,
+            installation_id: g.installation_id,
+            has_client_secret: !g.client_secret.is_empty(),
+            created_at: g.created_at,
+        })
+        .collect();
+    Ok(Json(list))
+}
+
+async fn delete_github_app(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !ctx.db.delete_github_app(id)? {
+        return Err(not_found("GitHub App"));
+    }
+    let _ = ctx.db.record_audit(&p.actor, "integration.github_app.delete", &format!("github_app:{id}"), "", None);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_app_previews(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<crate::db::PrPreview>>, ApiError> {
+    if ctx.db.app(id)?.is_none() {
+        return Err(not_found("app"));
+    }
+    Ok(Json(ctx.db.pr_previews(Some(id))?))
+}
+
+// ---- Multi-Server (`cais agent`), Tailscale Mesh & MCP ----
+
+#[derive(Serialize)]
+struct NodeView {
+    id: i64,
+    name: String,
+    address: String,
+    agent_url: String,
+    tailscale_ip: Option<String>,
+    role: String,
+    status: String,
+    last_seen_at: Option<String>,
+    created_at: String,
+}
+
+fn mask_node(n: crate::db::NodeRow) -> NodeView {
+    NodeView {
+        id: n.id,
+        name: n.name,
+        address: n.address,
+        agent_url: n.agent_url,
+        tailscale_ip: n.tailscale_ip,
+        role: n.role,
+        status: n.status,
+        last_seen_at: n.last_seen_at,
+        created_at: n.created_at,
+    }
+}
+
+#[derive(Deserialize)]
+struct NodeInput {
+    name: String,
+    address: String,
+    agent_url: String,
+    token: String,
+    tailscale_ip: Option<String>,
+    role: Option<String>,
+}
+
+async fn list_nodes(State(ctx): State<Ctx>) -> Result<Json<Vec<NodeView>>, ApiError> {
+    Ok(Json(ctx.db.nodes()?.into_iter().map(mask_node).collect()))
+}
+
+async fn create_node(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<NodeInput>,
+) -> Result<Json<NodeView>, ApiError> {
+    let name = input.name.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(bad("nome do nó inválido".into()));
+    }
+    if input.address.trim().is_empty() || input.token.trim().is_empty() {
+        return Err(bad("address e token do agente são obrigatórios".into()));
+    }
+    let _ = AgentClient::new(&input.agent_url, &input.token).map_err(bad)?;
+    let ts_ip = match input.tailscale_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ip) => Some(tailscale::validate_tailscale_ip(ip).map_err(bad)?.to_string()),
+        None => None,
+    };
+    let role = input.role.as_deref().unwrap_or("deployment").trim();
+    if !matches!(role, "deployment" | "build" | "both") {
+        return Err(bad("role deve ser 'deployment', 'build' ou 'both'".into()));
+    }
+    let node = ctx
+        .db
+        .create_node(
+            name,
+            input.address.trim(),
+            input.agent_url.trim().trim_end_matches('/'),
+            input.token.trim(),
+            ts_ip.as_deref(),
+            role,
+        )
+        .map_err(|e| {
+            if let rusqlite::Error::SqliteFailure(err, _) = e
+                && err.code == rusqlite::ErrorCode::ConstraintViolation
+            {
+                return ApiError(StatusCode::CONFLICT, "já existe um nó com este nome".into());
+            }
+            e.into()
+        })?;
+    let _ = ctx.db.record_audit(&p.actor, "node.create", &node.name, &node.role, None);
+    Ok(Json(mask_node(node)))
+}
+
+async fn delete_node(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !ctx.db.delete_node(id)? {
+        return Err(not_found("nó"));
+    }
+    let _ = ctx.db.record_audit(&p.actor, "node.delete", &format!("node:{id}"), "", None);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn check_node(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<serde_json::Value>, ApiError> {
+    let node = ctx.db.node(id)?.ok_or_else(|| not_found("nó"))?;
+    let client = AgentClient::new(&node.agent_url, &node.token).map_err(bad)?;
+    match client.health().await {
+        Ok(health) => {
+            let metrics = client.metrics().await.ok();
+            let _ = ctx.db.update_node_status(id, "online", None);
+            Ok(Json(json!({ "ok": true, "status": "online", "health": health, "metrics": metrics })))
+        }
+        Err(e) => {
+            let _ = ctx.db.update_node_status(id, "offline", None);
+            Err(ApiError(StatusCode::BAD_GATEWAY, e))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TailscaleBootstrapInput {
+    auth_key: String,
+    hostname: String,
+    tags: Option<serde_json::Value>,
+    control_url: Option<String>,
+}
+
+async fn tailscale_bootstrap_script(
+    Json(input): Json<TailscaleBootstrapInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tags: Vec<String> = match input.tags {
+        Some(serde_json::Value::String(s)) => {
+            s.split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect()
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            arr.into_iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let script =
+        tailscale::bootstrap_node_script(&input.auth_key, &input.hostname, &tags, input.control_url.as_deref())
+            .map_err(bad)?;
+    Ok(Json(json!({ "script": script })))
+}
+
+async fn mcp_endpoint(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let mp = McpPrincipal { actor: p.actor, role: p.role, scope: p.scope };
+    let integrations = ctx.db.integrations().unwrap_or_default().into_iter().map(mask_integration).collect::<Vec<_>>();
+    Json(handle_mcp_request_with_integrations(&ctx, &mp, serde_json::Value::Array(integrations), body).await)
 }
 
 // ---------- Status Page HTML Pública (6 idiomas) & SPA Embarcado ----------
@@ -2480,6 +3945,8 @@ pub fn router(ctx: Ctx) -> Router {
         ctx: ctx.clone(),
         hook_slots: Arc::new(Semaphore::new(HOOK_GLOBAL_MAX)),
         hook_ip_slots: IpConnLimiter::new(HOOK_PER_IP_MAX),
+        pending_gh_states: Arc::new(Mutex::new(HashMap::new())),
+        cf_jwks: Arc::new(OnceLock::new()),
     };
     let api = Router::new()
         .route("/auth/me", get(auth_me))
@@ -2496,6 +3963,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/apps", get(list_apps).post(upsert_app))
         .route("/apps/{id}", get(get_app).patch(patch_app).delete(delete_app))
         .route("/apps/{id}/env", patch(patch_app_env))
+        .route("/apps/{id}/secrets/sync", post(sync_app_secrets))
+        .route("/apps/{id}/previews", get(list_app_previews))
         .route("/apps/{id}/deployments", get(list_app_deployments))
         .route("/apps/{id}/deploy", post(deploy_app))
         .route("/apps/{id}/rollback/{dep_id}", post(rollback_app))
@@ -2543,15 +4012,38 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/uptime/{id}", delete(delete_uptime))
         .route("/uptime/{id}/history", get(list_uptime_history))
         .route("/integrations", get(list_integrations))
+        .route("/integrations/cloudflare", delete(delete_cloudflare))
+        .route("/integrations/cloudflare/template-url", get(cloudflare_template_url))
+        .route("/integrations/cloudflare/connect", post(cloudflare_connect))
+        .route("/integrations/cloudflare/zones", get(cloudflare_zones))
+        .route("/integrations/cloudflare/tunnel/setup", post(cloudflare_tunnel_setup))
+        .route("/integrations/cloudflare/r2/setup", post(cloudflare_r2_setup))
+        .route("/integrations/cloudflare/origin-ca", post(cloudflare_origin_ca))
+        .route("/integrations/cloudflare/access/toggle", post(cloudflare_access_toggle))
+        .route("/integrations/cloudflare/dns/sync", post(cloudflare_dns_sync))
+        .route("/integrations/github/manifest", get(github_manifest))
+        .route("/integrations/github/apps", get(list_github_apps))
+        .route("/integrations/github/{id}", delete(delete_github_app))
+        .route("/integrations/tailscale/bootstrap-script", post(tailscale_bootstrap_script))
+        .route("/secrets/providers", get(list_secret_providers).post(create_secret_provider))
+        .route("/secrets/providers/{id}", delete(delete_secret_provider))
+        .route("/secrets/providers/{id}/test", post(test_secret_provider))
+        .route("/secrets/providers/{id}/keys", get(list_secret_provider_keys))
+        .route("/secrets/keyhybrid/setup-managed", post(setup_managed_keyhybrid))
+        .route("/nodes", get(list_nodes).post(create_node))
+        .route("/nodes/{id}", delete(delete_node))
+        .route("/nodes/{id}/check", post(check_node))
         .route("/cleanup", post(cleanup))
         .route("/settings", get(get_settings).put(put_settings))
-        .layer(middleware::from_fn_with_state(ctx, auth));
+        .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/status", get(status_page))
-        // Login e terminal WebSocket tratam auth própria (query ?token= apenas no terminal).
+        // Login, GitHub App callback (state nonce) e terminal WebSocket tratam auth própria.
         .route("/api/auth/login", post(auth_login))
+        .route("/api/integrations/github/callback", get(github_callback))
         .route("/api/apps/{id}/terminal", get(terminal_ws))
+        .route("/mcp", post(mcp_endpoint).route_layer(middleware::from_fn_with_state(state.clone(), auth)))
         // Fora do middleware de token: quem autentica aqui é a assinatura HMAC da entrega.
         .route(HOOK_PATH, post(github_hook))
         .nest("/api", api)
@@ -2659,7 +4151,17 @@ mod tests {
         let (addr, _, _tx) = spawn_api().await;
         let (s, v) = req_json(addr, "GET", "/api/settings", Some(ADMIN_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(v, json!({ "hook_domain": null, "hook_url": null, "language": "pt-BR", "trusted_proxies": null }));
+        assert_eq!(
+            v,
+            json!({
+                "hook_domain": null,
+                "hook_url": null,
+                "language": "pt-BR",
+                "trusted_proxies": null,
+                "cf_access_team_domain": null,
+                "cf_access_aud": null
+            })
+        );
 
         let (s, _) = req_json(
             addr,
@@ -2696,7 +4198,9 @@ mod tests {
                 "hook_domain": "hooks.exemplo.com",
                 "hook_url": "https://hooks.exemplo.com/hooks/github",
                 "language": "pt-BR",
-                "trusted_proxies": null
+                "trusted_proxies": null,
+                "cf_access_team_domain": null,
+                "cf_access_aud": null
             })
         );
 
@@ -3544,5 +5048,637 @@ mod tests {
         assert!(seen_text.contains("terminal-bye"), "stdout ausente: {seen_text}");
         assert!(seen_close, "frame WS Close ausente após término do processo");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloudflare_suite_github_app_pr_preview_fork_isolation_secrets_nodes_and_mcp_routes() {
+        use axum::{
+            Json as AxJson, Router as AxRouter,
+            routing::{delete as ax_delete, get as ax_get, post as ax_post, put as ax_put},
+        };
+
+        let rc_cert = rcgen::generate_simple_self_signed(["*.example.com".to_string()]).unwrap();
+        let origin_cert_pem = rc_cert.cert.pem();
+
+        let mock_router = AxRouter::new()
+            .route("/client/v4/user/tokens/verify", ax_get(|| async { AxJson(json!({"success": true, "result": {"status": "active"}})) }))
+            .route("/client/v4/accounts", ax_get(|| async { AxJson(json!({"success": true, "result": [{"id": "acc1", "name": "Conta"}]})) }))
+            .route("/client/v4/zones", ax_get(|| async { AxJson(json!({"success": true, "result": [{"id": "z1", "name": "example.com", "account": {"id": "acc1"}, "plan": {"legacy_id": "free"}}]})) }))
+            .route(
+                "/client/v4/zones/z1/dns_records",
+                ax_get(|| async { AxJson(json!({"success": true, "result": []})) })
+                    .post(|AxJson(body): AxJson<serde_json::Value>| async move {
+                        AxJson(json!({"success": true, "result": {"id": "rec-99", "type": body["type"], "name": body["name"], "content": body["content"], "proxied": body["proxied"]}}))
+                    }),
+            )
+            .route("/client/v4/zones/z1/dns_records/rec-99", ax_delete(|| async { AxJson(json!({"success": true, "result": {"id": "rec-99"}})) }))
+            .route("/client/v4/zones/z1/purge_cache", ax_post(|| async { AxJson(json!({"success": true, "result": {"id": "z1"}})) }))
+            .route("/client/v4/accounts/acc1/cfd_tunnel", ax_post(|| async { AxJson(json!({"success": true, "result": {"id": "tun1", "name": "cais-tunnel", "token": "tun-secret-token"}})) }))
+            .route("/client/v4/accounts/acc1/cfd_tunnel/tun1", ax_delete(|| async { AxJson(json!({"success": true, "result": {"id": "tun1"}})) }))
+            .route("/client/v4/accounts/acc1/cfd_tunnel/tun1/configurations", ax_put(|| async { AxJson(json!({"success": true, "result": {}})) }))
+            .route("/client/v4/accounts/acc1/r2/buckets", ax_post(|| async { AxJson(json!({"success": true, "result": {}})) }))
+            .route("/client/v4/certificates", ax_post(move || {
+                let pem = origin_cert_pem.clone();
+                async move { AxJson(json!({"success": true, "result": {"id": "orig1", "certificate": pem, "expires_on": "2041-12-01T00:00:00Z"}})) }
+            }))
+            .route("/client/v4/accounts/acc1/access/apps", ax_post(|| async { AxJson(json!({"success": true, "result": {"id": "accapp1", "aud": "aud-123"}})) }))
+            .route("/client/v4/accounts/acc1/access/apps/accapp1", ax_delete(|| async { AxJson(json!({"success": true, "result": {"id": "accapp1"}})) }))
+            .route("/client/v4/accounts/acc1/access/apps/accapp1/policies", ax_post(|| async { AxJson(json!({"success": true, "result": {"id": "pol1"}})) }))
+            .route("/gh/app-manifests/mock_code/conversions", ax_post(|| async {
+                AxJson(json!({
+                    "id": 7771,
+                    "slug": "cais-preview-bot",
+                    "name": "Cais Preview Bot",
+                    "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",
+                    "webhook_secret": "whsec_gh_manifest",
+                    "client_id": "Iv1.123",
+                    "client_secret": "cs_secret",
+                    "html_url": "https://github.com/apps/cais-preview-bot"
+                }))
+            }))
+            .route("/api/keyhybrid/health", ax_get(|| async { AxJson(json!({"ok": true})) }))
+            .route("/api/keyhybrid/keys", ax_get(|| async { AxJson(json!([{"alias": "OPENAI_API_KEY", "kind": "ai", "namespace": "app/prod", "version": 1}])) }))
+            .route("/agent/health", ax_get(|| async { AxJson(json!({"ok": true, "docker_version": "28.0.1"})) }))
+            .route("/agent/metrics", ax_get(|| async { AxJson(json!({"cpu_pct": 12.0, "memory_used_mb": 256, "memory_total_mb": 2048, "disk_used_gb": 5.0, "disk_total_gb": 50.0, "uptime_secs": 100})) }))
+            .route("/agent/cleanup", ax_post(|| async { AxJson(json!({"ran": true, "containers_pruned": "", "images_pruned": "", "builder_pruned": ""})) }));
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("cais-r4b-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let hash = token_hash(ADMIN_TOKEN);
+        db.set_setting(TOKEN_HASH_KEY, &hash).unwrap();
+        let (ctx, _tx) = deploy::test_ctx(db, dir.clone());
+        *ctx.admin_token_hash.write().unwrap() = Some(hash);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let r = router(ctx.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, r.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        // Cloudflare suite
+        let (s, tpl) =
+            req_json(addr, "GET", "/api/integrations/cloudflare/template-url", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(tpl["url"].as_str().unwrap().contains("dash.cloudflare.com/profile/api-tokens"));
+
+        let (s, cf_conn) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/connect",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "token": "cf-tok-secret", "api_base": format!("http://{mock_addr}/client/v4") })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{cf_conn}");
+        assert_eq!(cf_conn["zones"][0]["zone_id"], "z1");
+
+        let (s, zones) = req_json(addr, "GET", "/api/integrations/cloudflare/zones", Some(ADMIN_TOKEN), None).await;
+        assert_eq!((s, zones[0]["name"].as_str()), (StatusCode::OK, Some("example.com")));
+
+        let (s, tun) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/tunnel/setup",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "zone_id": "z1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{tun}");
+        assert_eq!(tun["cname_target"], "tun1.cfargotunnel.com");
+        assert!(!tun.to_string().contains("tun-secret-token"));
+
+        let (s, r2) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/r2/setup",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "bucket": "cais-bkp" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{r2}");
+        assert_eq!(r2["endpoint"], "https://acc1.r2.cloudflarestorage.com");
+
+        let (s, orig) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/origin-ca",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "domains": ["*.example.com"] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{orig}");
+        assert!(!orig.to_string().contains("PRIVATE KEY"));
+        assert_eq!(ctx.db.custom_certificates().unwrap().len(), 1);
+
+        // Sem usuários nem allowed_emails, Access toggle deve falhar fechado (400).
+        let (s_acc_deny, _) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/access/toggle",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "enabled": true, "domain": "panel.example.com", "zone_id": "z1" })),
+        )
+        .await;
+        assert_eq!(s_acc_deny, StatusCode::BAD_REQUEST);
+
+        let (s, acc_on) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/access/toggle",
+            Some(ADMIN_TOKEN),
+            Some(json!({
+                "enabled": true,
+                "domain": "panel.example.com",
+                "zone_id": "z1",
+                "allowed_emails": ["ops@example.com"]
+            })),
+        )
+        .await;
+        assert_eq!((s, acc_on["enabled"].as_bool()), (StatusCode::OK, Some(true)));
+        let (s, acc_off) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/access/toggle",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "enabled": false, "domain": "panel.example.com", "zone_id": "z1" })),
+        )
+        .await;
+        assert_eq!((s, acc_off["enabled"].as_bool()), (StatusCode::OK, Some(false)));
+
+        let (s, dns) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/cloudflare/dns/sync",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "zone_id": "z1", "domain": "api.example.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{dns}");
+        assert_eq!(ctx.db.cloudflare_dns_records(None, None).unwrap().len(), 1);
+
+        // Integrações mascaradas não expõem config_enc/token
+        let (s, integs) = req_json(addr, "GET", "/api/integrations", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!integs.to_string().contains("cf-tok-secret"));
+
+        // GitHub App Manifest Flow + Callback público validado por state nonce
+        let (s, mf) = req_json(addr, "GET", "/api/integrations/github/manifest", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK, "{mf}");
+        let gh_state = mf["state"].as_str().unwrap();
+        let (s_cb, cb_body) = req_raw(
+            addr,
+            "GET",
+            &format!("/api/integrations/github/callback?code=mock_code&state={gh_state}&installation_id=888&api_base=http://{mock_addr}/gh"),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(s_cb, StatusCode::OK, "{cb_body}");
+        let (s, gh_list) = req_json(addr, "GET", "/api/integrations/github/apps", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(gh_list.as_array().unwrap().len(), 1);
+        assert!(!gh_list.to_string().contains("PRIVATE KEY"));
+        let gh_db_id = gh_list[0]["id"].as_i64().unwrap();
+
+        // KeyHybrid + Providers + Secrets Sync
+        let (s, kh) = req_json(
+            addr,
+            "POST",
+            "/api/secrets/keyhybrid/setup-managed",
+            Some(ADMIN_TOKEN),
+            Some(json!({
+                "name": "kh-main",
+                "endpoint": format!("http://{mock_addr}"),
+                "token": "kh_st_0123456789abcde_fedcba9876543210"
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{kh}");
+        let kh_id = kh["provider"]["id"].as_i64().unwrap();
+        assert_eq!(kh["provider"]["capabilities"]["supports_proxy"], true);
+
+        let (s, p_test) =
+            req_json(addr, "POST", &format!("/api/secrets/providers/{kh_id}/test"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!((s, p_test["ok"].as_bool()), (StatusCode::OK, Some(true)));
+        let (s, p_keys) = req_json(
+            addr,
+            "GET",
+            &format!("/api/secrets/providers/{kh_id}/keys?namespace=app/prod"),
+            Some(ADMIN_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!((s, p_keys["keys"][0].as_str()), (StatusCode::OK, Some("OPENAI_API_KEY")));
+
+        // App com secrets zero_exposure + pr_previews_enabled + fork PR isolation
+        ctx.db.upsert_shared_env("global", "SHARED_PROD_KEY", "super-global-secret", true).unwrap();
+        let (s, app_v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({
+                "name": "myapp",
+                "git_url": "https://github.com/org/repo",
+                "port": 3000,
+                "env": { "APP_SECRET": "app-secret-123" },
+                "build_secrets": { "NPM_TOKEN": "npm-secret-456" },
+                "secret_provider_id": kh_id,
+                "secret_namespace": "app/prod",
+                "secret_mode": "zero_exposure",
+                "cf_zone_id": "z1",
+                "github_app_id": gh_db_id,
+                "pr_previews_enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{app_v}");
+        let app_id = app_v["id"].as_i64().unwrap();
+
+        let (s, sync_v) =
+            req_json(addr, "POST", &format!("/api/apps/{app_id}/secrets/sync"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK, "{sync_v}");
+        assert!(!sync_v.to_string().contains("kh_st_0123456789"));
+
+        let pr_open = json!({
+            "action": "opened",
+            "number": 42,
+            "pull_request": {
+                "head": { "ref": "feat/fork", "sha": "0123456789abcdef0123456789abcdef01234567", "repo": { "full_name": "stranger/repo" } },
+                "base": { "ref": "main", "sha": "fedcba9876543210fedcba9876543210fedcba98", "repo": { "full_name": "org/repo" } }
+            }
+        })
+        .to_string();
+        let sig = format!("sha256={}", hex(&hook::hmac_sha256(b"whsec_gh_manifest", pr_open.as_bytes())));
+        let (s_pr, pr_resp) = req_raw(
+            addr,
+            "POST",
+            HOOK_PATH,
+            &[("content-type", "application/json"), ("x-github-event", "pull_request"), ("x-hub-signature-256", &sig)],
+            pr_open.as_bytes(),
+        )
+        .await;
+        assert_eq!(s_pr, StatusCode::ACCEPTED, "{pr_resp}");
+        assert!(pr_resp.contains("pr-42-myapp.example.com"), "{pr_resp}");
+
+        // Isolamento estrito de fork: child preview tem zero env/build_secrets/environment_id/secret_provider!
+        let prev_child = ctx.db.apps().unwrap().into_iter().find(|a| a.name == "pr-42-myapp").unwrap();
+        assert!(prev_child.env.is_empty());
+        assert!(prev_child.build_secrets.is_empty());
+        assert_eq!(prev_child.environment_id, None);
+        assert_eq!(prev_child.secret_provider_id, None);
+        assert_eq!(prev_child.secret_mode, "native");
+
+        let (s, prevs) = req_json(addr, "GET", &format!("/api/apps/{app_id}/previews"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!((s, prevs[0]["from_fork"].as_bool()), (StatusCode::OK, Some(true)));
+
+        let pr_close = json!({
+            "action": "closed",
+            "number": 42,
+            "pull_request": {
+                "head": { "ref": "feat/fork", "sha": "0123456789abcdef0123456789abcdef01234567", "repo": { "full_name": "stranger/repo" } },
+                "base": { "ref": "main", "sha": "fedcba9876543210fedcba9876543210fedcba98", "repo": { "full_name": "org/repo" } }
+            }
+        })
+        .to_string();
+        let sig_c = format!("sha256={}", hex(&hook::hmac_sha256(b"whsec_gh_manifest", pr_close.as_bytes())));
+        let (s_cl, _) = req_raw(
+            addr,
+            "POST",
+            HOOK_PATH,
+            &[
+                ("content-type", "application/json"),
+                ("x-github-event", "pull_request"),
+                ("x-hub-signature-256", &sig_c),
+            ],
+            pr_close.as_bytes(),
+        )
+        .await;
+        assert_eq!(s_cl, StatusCode::OK);
+        assert!(ctx.db.pr_previews(Some(app_id)).unwrap().is_empty());
+
+        // Nodes + Tailscale + MCP + Cleanup
+        let (s, node_v) = req_json(
+            addr,
+            "POST",
+            "/api/nodes",
+            Some(ADMIN_TOKEN),
+            Some(json!({
+                "name": "worker-1",
+                "address": "100.64.0.5",
+                "agent_url": format!("http://{mock_addr}"),
+                "token": "agent-tok-secret",
+                "tailscale_ip": "100.64.0.5",
+                "role": "both"
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{node_v}");
+        let nid = node_v["id"].as_i64().unwrap();
+        let (s, chk) = req_json(addr, "POST", &format!("/api/nodes/{nid}/check"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!((s, chk["status"].as_str()), (StatusCode::OK, Some("online")));
+        assert!(chk["metrics"]["cpu_pct"].is_number());
+
+        let (s, ts_scr) = req_json(
+            addr,
+            "POST",
+            "/api/integrations/tailscale/bootstrap-script",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "auth_key": "tskey-auth-abc", "hostname": "worker-1", "tags": "tag:prod,tag:cais" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{ts_scr}");
+        assert!(ts_scr["script"].as_str().unwrap().contains("--advertise-tags='tag:prod,tag:cais'"));
+
+        let (s, mcp_tools) = req_json(
+            addr,
+            "POST",
+            "/mcp",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(mcp_tools["result"]["tools"].as_array().unwrap().len(), 9);
+
+        // RBAC por tool em POST /mcp com tokens 'read' e 'deploy' via HTTP
+        let (su, _) = req_json(
+            addr,
+            "POST",
+            "/api/users",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "email": "mcp@cais.local", "name": "MCP", "password": "Password#1234", "role": "owner" })),
+        )
+        .await;
+        assert_eq!(su, StatusCode::OK);
+        let (_, ro_v) = req_json(
+            addr,
+            "POST",
+            "/api/tokens",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "mcp-ro", "scope": "read" })),
+        )
+        .await;
+        let ro_tok = ro_v["token"].as_str().unwrap();
+        let (_, dep_v) = req_json(
+            addr,
+            "POST",
+            "/api/tokens",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "mcp-dep", "scope": "deploy" })),
+        )
+        .await;
+        let dep_tok = dep_v["token"].as_str().unwrap();
+
+        let (s_ro_list, ro_list) = req_json(
+            addr,
+            "POST",
+            "/mcp",
+            Some(ro_tok),
+            Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })),
+        )
+        .await;
+        assert_eq!(s_ro_list, StatusCode::OK);
+        assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 9);
+        let (s_ro_apps, ro_apps) = req_json(
+            addr,
+            "POST",
+            "/mcp",
+            Some(ro_tok),
+            Some(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "list_apps", "arguments": {} } })),
+        )
+        .await;
+        assert_eq!(s_ro_apps, StatusCode::OK);
+        assert!(ro_apps.get("result").is_some(), "{ro_apps}");
+        let (s_ro_deny, ro_deny) = req_json(
+            addr,
+            "POST",
+            "/mcp",
+            Some(ro_tok),
+            Some(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "trigger_deploy", "arguments": { "app_id": app_id } } })),
+        )
+        .await;
+        assert_eq!(s_ro_deny, StatusCode::OK);
+        assert_eq!(ro_deny["error"]["code"], -32003, "{ro_deny}");
+
+        let (s_dep_ok, dep_ok) = req_json(
+            addr,
+            "POST",
+            "/mcp",
+            Some(dep_tok),
+            Some(json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "trigger_deploy", "arguments": { "app_id": app_id } } })),
+        )
+        .await;
+        assert_eq!(s_dep_ok, StatusCode::OK);
+        assert!(dep_ok.get("result").is_some(), "{dep_ok}");
+        let (s_dep_deny, dep_deny) = req_json(
+            addr,
+            "POST",
+            "/mcp",
+            Some(dep_tok),
+            Some(json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "trigger_backup", "arguments": { "target_id": 1 } } })),
+        )
+        .await;
+        assert_eq!(s_dep_deny, StatusCode::OK);
+        assert_eq!(dep_deny["error"]["code"], -32003, "{dep_deny}");
+
+        let (s, _) = req_json(addr, "POST", "/api/cleanup", Some(ADMIN_TOKEN), Some(json!({ "force": true }))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/nodes/{nid}"), Some(ADMIN_TOKEN), None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/secrets/providers/{kh_id}"), Some(ADMIN_TOKEN), None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/integrations/github/{gh_db_id}"), Some(ADMIN_TOKEN), None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            req_json(addr, "DELETE", "/api/integrations/cloudflare", Some(ADMIN_TOKEN), None).await.0,
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloudflare_access_sso_jwt_middleware_validates_jwt_and_enforces_rbac() {
+        use axum::{Json as AxJson, Router as AxRouter, routing::get as ax_get};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use rustls::SignatureScheme;
+
+        const TEST_PKCS8_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDFK96L7c/LEv4J
+5hWKK9Taxr5YEv95Kdb/Pp/pJ2+t/MKH+hksyk0hSGk8Qm5+eInHKA/GKCTAcr+H
+u4rTRWYyoFB4X40MpWLVrjK1YmBklWBBa3p33BuIQAXror5ukyti/E0zCV5SdZV/
+OegcHJ5JuXlkAcHkerjDRD6CDod2Em8SWcQh3z+ryMk7s8Rr78fIg/oG7Emxgiza
+qry07vsaS7i6uUo2NDCMouI4J4UH2UvrMeFU5gFf7ufcuZsqqDTYuk3RU3nkHorv
+3wpQt0btGWzw0tKdy5N4XeJB1trKto8LXHai5nourlVX+iC5moKkRjJV2mb+qky+
+bGr4SbkNAgMBAAECggEAMNyjRQgFE608OVXEhr4//It+BjOHDg65Uf3CATSdr39Q
+8gOfk4L6xEG+molX+o2Cj1E1P4UZPnvxTQDD8YFkRy2FY59CRB0ENjH6LQsZGjQO
+a4foDKYGSKidDv0AtkRQXzJpKzmqH0M2bhX6mGTbMSf+ljL9StLC0NkrqG1TUoXl
+Wtg1xmT/Hurqoa6ZKqy3ZxTUTuXtmVUaIBZgjCQoaN5qQUK60GvqEKnJj3jtr6ui
+9zi+QmU7gDGOGega9PFGjVY9WIyUKZtR2Q2Nr4OmWULGj2+lYYjVLBz9c/hbXRhV
+NbHigYVU99QEiCRbvkKHwHb5cXlYHwVND9cZxh7R3QKBgQDv4wkSM85Sp+cus+Up
+nXmDE3wrgcrQv1sMzKOVKJKRWZVBFTsh/kpSubdLR5bS3K64Yqj5YvYQjK3jx9+6
+ooZ2482wHf1jzEVUF1RyYn9EPmeeHedndDB1brvxDsBPBip6vrH9KUgFSOtffhv8
+xJDEik5cXqszaIIbBJHGES5N0wKBgQDSalJG/LKICpx96XflrKcxt2gwULty/9Ld
+9ZaJYOBuh0bVuP3JFsDcQRpekZJ9iy/UusZTQSb4MgSHwTYrSvwwEXErJDaY41n8
+wUD0cKYZNWJByvTM2ysAtE6k0JMw78npPFWbCv/wwd7Sqpz+26v4iIwBZnCjapEb
+0FQ2EpYxnwKBgA2L/7YkcNFgJAESLa3U88jAL/HxCXgSZlzprY891FEbAv/C6Cz6
+RE45qK06pLzRs5g8EhjLSuQSXbuQTQUoKnnKUZJRjz60iXG/Q4iWIWPENmvKeofw
+GtB26WwqjheoXHvECx8l1qhdvtUMtR3oJ9jBir1Sp05m53oJHwZVcAz7AoGBALQn
+tCpzUaiI7VQhATb0jHJUxjAX72aXAsRn8WvONlpsGIoEycXSZW4vj5RIr1QuR9Wr
+1QKTVfpLWPWix+5pVWMSjAKUDur4PaPbEvI3QP90ZZxPWSnMvRTtTChxLJVJuWao
+8eK9mEVauJ1G1wSesK8qujS4sNg59eQKiw+A+nehAoGBAI3LiKmKvEUlVLpnmYhH
+C5f9i9X4K3pO+TrZbcTM1pH1QAUH2m8CYbhdeYTTjvBwZZqYn0v6MBoGCLrjZ327
+nzKxxVHEvSMpnTWyYuTw5pH975NF+eu+oAfEC33i5SA8LgNksWm41VHttKO2EtKv
+GlvqZdKBzKerbVBRqaVezOeV
+-----END PRIVATE KEY-----";
+
+        fn read_tlv(data: &[u8]) -> (u8, &[u8], &[u8]) {
+            let tag = data[0];
+            let (len, hdr) = if data[1] < 0x80 {
+                (data[1] as usize, 2)
+            } else if data[1] == 0x81 {
+                (data[2] as usize, 3)
+            } else {
+                (((data[2] as usize) << 8) | data[3] as usize, 4)
+            };
+            (tag, &data[hdr..hdr + len], &data[hdr + len..])
+        }
+
+        let der = PrivateKeyDer::from_pem_slice(TEST_PKCS8_PEM.as_bytes()).unwrap();
+        let key = ring::default_provider().key_provider.load_private_key(der).unwrap();
+        let spki = key.public_key().unwrap();
+        let (_, spki_body, _) = read_tlv(spki.as_ref());
+        let (_, _, rest) = read_tlv(spki_body);
+        let (_, bits, _) = read_tlv(rest);
+        let (_, rsa_body, _) = read_tlv(&bits[1..]);
+        let (_, n, rest2) = read_tlv(rsa_body);
+        let (_, e, _) = read_tlv(rest2);
+        let jwks = json!({
+            "keys": [{
+                "kty": "RSA", "alg": "RS256", "kid": "cf-k1",
+                "n": URL_SAFE_NO_PAD.encode(n.strip_prefix(&[0]).unwrap_or(n)),
+                "e": URL_SAFE_NO_PAD.encode(e.strip_prefix(&[0]).unwrap_or(e)),
+            }]
+        });
+
+        let jwks_srv =
+            AxRouter::new().route("/cdn-cgi/access/certs", ax_get(move || async move { AxJson(jwks.clone()) }));
+        let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_addr = jwks_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(jwks_listener, jwks_srv).await;
+        });
+
+        let sign_jwt = |claims: serde_json::Value| {
+            let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg": "RS256", "kid": "cf-k1"})).unwrap());
+            let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+            let msg = format!("{hdr}.{pay}");
+            let sig = key.choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256]).unwrap().sign(msg.as_bytes()).unwrap();
+            format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig))
+        };
+
+        let (addr, _ctx, _tx) = spawn_api().await;
+
+        // Rejeita http://, path, query e credenciais em cf_access_team_domain; normaliza https://dominio/
+        for bad_dom in [
+            "http://evil.example.com",
+            "https://org.cloudflareaccess.com/evil?x=1",
+            "https://user@org.cloudflareaccess.com",
+        ] {
+            assert_eq!(
+                req_json(
+                    addr,
+                    "PUT",
+                    "/api/settings",
+                    Some(ADMIN_TOKEN),
+                    Some(json!({ "cf_access_team_domain": bad_dom }))
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST,
+                "{bad_dom}"
+            );
+        }
+        let (s_norm, norm_v) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "cf_access_team_domain": "https://Org.CloudflareAccess.com/" })),
+        )
+        .await;
+        assert_eq!(
+            (s_norm, norm_v["cf_access_team_domain"].as_str()),
+            (StatusCode::OK, Some("org.cloudflareaccess.com"))
+        );
+
+        let team_url = format!("http://{jwks_addr}");
+        let (s, _) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "cf_access_team_domain": team_url, "cf_access_aud": "aud-cais" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = req_json(
+            addr,
+            "POST",
+            "/api/users",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "email": "dev@cais.local", "name": "Dev", "password": "Password#1234", "role": "member" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let now = now_unix_secs() as u64;
+        let ok_jwt = sign_jwt(
+            json!({ "sub": "u1", "email": "dev@cais.local", "iss": team_url, "aud": "aud-cais", "exp": now + 300 }),
+        );
+        let (s_get, _) = req_raw(addr, "GET", "/api/apps", &[("cf-access-jwt-assertion", &ok_jwt)], &[]).await;
+        assert_eq!(s_get, StatusCode::OK);
+
+        // Member autenticado via Access SSO continua bloqueado de alterar infra/settings.
+        let (s_mem_deny, _) = req_raw(
+            addr,
+            "POST",
+            "/api/nodes",
+            &[("cf-access-jwt-assertion", &ok_jwt), ("content-type", "application/json")],
+            b"{\"name\":\"x\"}",
+        )
+        .await;
+        assert_eq!(s_mem_deny, StatusCode::FORBIDDEN);
+
+        let bad_aud = sign_jwt(
+            json!({ "sub": "u1", "email": "dev@cais.local", "iss": team_url, "aud": "outro", "exp": now + 300 }),
+        );
+        assert_eq!(
+            req_raw(addr, "GET", "/api/apps", &[("cf-access-jwt-assertion", &bad_aud)], &[]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let unknown = sign_jwt(
+            json!({ "sub": "u2", "email": "stranger@evil.com", "iss": team_url, "aud": "aud-cais", "exp": now + 300 }),
+        );
+        assert_eq!(
+            req_raw(addr, "GET", "/api/apps", &[("cf-access-jwt-assertion", &unknown)], &[]).await.0,
+            StatusCode::FORBIDDEN
+        );
     }
 }
