@@ -1,0 +1,58 @@
+name: QA
+
+# Revisão automática de PR por dois revisores (modelos diferentes) que confirmam os
+# achados um do outro. O status "QA" no commit só fica verde quando os dois aprovam.
+# Roda em paralelo com o CI: o PR só fica todo verde quando os dois terminam.
+#
+# Segurança: `pull_request_target` sempre roda o arquivo da `main`, então o autor do PR
+# não consegue editar o revisor para se aprovar. O job nunca baixa nem executa o código
+# do PR (só lê o diff pela API): ele tem a chave do modelo e roda no runner próprio.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Número do PR
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  revisar:
+    name: Revisar com 2 revisores
+    # Repo público: PR vindo de fork não é revisado (a chave e o custo ficam protegidos).
+    # Runner do GitHub: runner próprio não atende repo público.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    # Pior caso do script: 2 fases × 2 tentativas × 300 s = 20 min. Com folga, o próprio
+    # script grava o status "error" antes de o job ser morto (morto, ficaria pendente).
+    timeout-minutes: 25
+    # Push novo no PR cancela a revisão anterior.
+    concurrency:
+      group: qa-${{ inputs.pr || github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # Só a pasta do revisor, da branch padrão. O código do PR não é baixado.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/qa
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Revisar o PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY_QA }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr || github.event.pull_request.number }}
+          QA_MODELO_A: google/gemini-4-hydrogen
+          QA_MODELO_B: deepseek/deepseek-v4.1-flash-1017
+          # sombra: status + comentário; valendo: também aprova / pede mudanças no review.
+          QA_MODO: sombra
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/qa/revisar.mjs
