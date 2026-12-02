@@ -2379,7 +2379,7 @@ async fn notify_pr_preview_result(db: &Db, preview_app_id: i64, succeeded: bool)
             prev.branch,
             url,
             url,
-            &prev.sha.chars().take(7).collect::<String>()
+            prev.sha.chars().take(7).collect::<String>()
         );
         let _ =
             crate::integrations::github_app::upsert_pr_comment(tok.expose(), &repo, prev.pr_number as u64, &body, None)
