@@ -1432,10 +1432,8 @@ fn normalize_origin_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
     } else {
-        return None;
+        ("http", trimmed.strip_prefix("http://")?)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
     if authority.is_empty() || authority.contains('@') || authority.bytes().any(|b| b.is_ascii_whitespace()) {
@@ -4673,6 +4671,18 @@ fn status_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'sta
     }
 }
 
+/// Faixa da página de status quando não há o que mostrar: (nenhum monitor ativo, falha ao ler).
+fn status_empty_labels(lang: &str) -> (&'static str, &'static str) {
+    match lang {
+        "en" => ("No active monitors", "Could not read monitors"),
+        "zh-CN" => ("没有启用的监控项", "无法读取监控项"),
+        "hi" => ("कोई सक्रिय मॉनिटर नहीं है", "मॉनिटर पढ़े नहीं जा सके"),
+        "es" => ("Ningún monitor activo", "No se pudieron leer los monitores"),
+        "fr" => ("Aucun moniteur actif", "Impossible de lire les moniteurs"),
+        _ => ("Nenhum monitor ativo", "Não foi possível ler os monitores"),
+    }
+}
+
 #[derive(Deserialize)]
 struct StatusQuery {
     lang: Option<String>,
@@ -4682,10 +4692,17 @@ async fn status_page(State(ctx): State<Ctx>, Query(q): Query<StatusQuery>) -> Ht
     let db_lang = ctx.db.setting("language").ok().flatten().unwrap_or_else(|| "pt-BR".into());
     let lang = q.lang.as_deref().filter(|l| is_valid_language(l)).unwrap_or(db_lang.as_str());
     let (title, ok_banner, down_banner, col_name, col_lat, footer) = status_labels(lang);
-    let checks = ctx.db.uptime_checks().unwrap_or_default();
-    let any_down = checks.iter().any(|c| c.enabled && c.last_status == "down");
-    let banner = if any_down { down_banner } else { ok_banner };
-    let banner_cls = if any_down { "bad" } else { "ok" };
+    let (empty_banner, error_banner) = status_empty_labels(lang);
+    // Sem monitor ativo ou com falha de leitura a página não pode afirmar "tudo operacional".
+    let (checks, banner, banner_cls) = match ctx.db.uptime_checks() {
+        Err(e) => {
+            log!("cais: status page não leu os monitores: {e}");
+            (Vec::new(), error_banner, "bad")
+        }
+        Ok(c) if !c.iter().any(|c| c.enabled) => (c, empty_banner, "empty"),
+        Ok(c) if c.iter().any(|c| c.enabled && c.last_status == "down") => (c, down_banner, "bad"),
+        Ok(c) => (c, ok_banner, "ok"),
+    };
 
     let mut rows = String::new();
     for c in &checks {
@@ -4699,7 +4716,7 @@ async fn status_page(State(ctx): State<Ctx>, Query(q): Query<StatusQuery>) -> Ht
     }
 
     let html = format!(
-        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><title>{title}</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:2rem}}.wrap{{max-width:760px;margin:0 auto}}.brand-head{{display:flex;align-items:center;gap:.75rem;margin-bottom:1.25rem}}.brand-head h1{{margin:0}}.banner{{padding:1rem 1.25rem;border-radius:10px;font-weight:600;margin-bottom:1.5rem}}.banner.ok{{background:#064e3b;color:#a7f3d0}}.banner.bad{{background:#7f1d1d;color:#fecaca}}table{{width:100%;border-collapse:collapse;background:#111827;border-radius:10px;overflow:hidden}}th,td{{text-align:left;padding:.85rem 1rem;border-bottom:1px solid #1f2937}}.pill{{padding:.2rem .6rem;border-radius:999px;font-size:.8rem;text-transform:uppercase}}.pill.up{{background:#065f46;color:#d1fae5}}.pill.down{{background:#991b1b;color:#fee2e2}}.pill.unknown{{background:#374151;color:#d1d5db}}.foot{{margin-top:1rem;color:#94a3b8;font-size:.85rem}}</style></head><body><div class=\"wrap\"><div class=\"brand-head\"><svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\" fill=\"none\" aria-hidden=\"true\"><rect x=\"0.5\" y=\"0.5\" width=\"31\" height=\"31\" rx=\"7.5\" fill=\"#0f0f0f\" stroke=\"#ffffff\" stroke-opacity=\"0.14\"/><path d=\"M9 10h14v4H13v4h8v4H9V10z\" fill=\"#ffffff\"/><circle cx=\"22\" cy=\"22\" r=\"3\" fill=\"#1a9e5c\"/></svg><h1>{title}</h1></div><div class=\"banner {banner_cls}\">{banner}</div><table><thead><tr><th>{col_name}</th><th>Tipo</th><th>Status</th><th>{col_lat}</th></tr></thead><tbody>{rows}</tbody></table><p class=\"foot\">{footer}</p></div></body></html>"
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><title>{title}</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:2rem}}.wrap{{max-width:760px;margin:0 auto}}.brand-head{{display:flex;align-items:center;gap:.75rem;margin-bottom:1.25rem}}.brand-head h1{{margin:0}}.banner{{padding:1rem 1.25rem;border-radius:10px;font-weight:600;margin-bottom:1.5rem}}.banner.ok{{background:#064e3b;color:#a7f3d0}}.banner.bad{{background:#7f1d1d;color:#fecaca}}.banner.empty{{background:#1f2937;color:#d1d5db}}table{{width:100%;border-collapse:collapse;background:#111827;border-radius:10px;overflow:hidden}}th,td{{text-align:left;padding:.85rem 1rem;border-bottom:1px solid #1f2937}}.pill{{padding:.2rem .6rem;border-radius:999px;font-size:.8rem;text-transform:uppercase}}.pill.up{{background:#065f46;color:#d1fae5}}.pill.down{{background:#991b1b;color:#fee2e2}}.pill.unknown{{background:#374151;color:#d1d5db}}.foot{{margin-top:1rem;color:#94a3b8;font-size:.85rem}}</style></head><body><div class=\"wrap\"><div class=\"brand-head\"><svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\" fill=\"none\" aria-hidden=\"true\"><rect x=\"0.5\" y=\"0.5\" width=\"31\" height=\"31\" rx=\"7.5\" fill=\"#0f0f0f\" stroke=\"#ffffff\" stroke-opacity=\"0.14\"/><path d=\"M9 10h14v4H13v4h8v4H9V10z\" fill=\"#ffffff\"/><circle cx=\"22\" cy=\"22\" r=\"3\" fill=\"#1a9e5c\"/></svg><h1>{title}</h1></div><div class=\"banner {banner_cls}\">{banner}</div><table><thead><tr><th>{col_name}</th><th>Tipo</th><th>Status</th><th>{col_lat}</th></tr></thead><tbody>{rows}</tbody></table><p class=\"foot\">{footer}</p></div></body></html>"
     );
     Html(html)
 }
@@ -5647,6 +5664,21 @@ mod tests {
     #[tokio::test]
     async fn paas_endpoints_spa_status_6_langs_and_custom_tls_work() {
         let (addr, ctx, _tx) = spawn_api().await;
+
+        // Sem monitor a página não afirma que está tudo operacional.
+        let (st, html) = req_raw(addr, "GET", "/status", &[], &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(html.contains("Nenhum monitor ativo"), "{html}");
+        assert!(!html.contains("Todos os sistemas operacionais"), "{html}");
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/uptime",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "painel", "target": "http://127.0.0.1:1/healthz" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
 
         // Settings i18n + Status Page em 6 idiomas.
         for (lang, expected_word) in [
