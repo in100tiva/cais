@@ -91,11 +91,11 @@ impl NativeVault {
 
         let kek = Zeroizing::new(Self::generate_dek()?);
         let hex = hex_encode(kek.as_slice());
-        let line = Zeroizing::new(format!("{}\n", &*hex));
+        let line = Zeroizing::new(format!("{}\n", *hex));
 
         let mut rand_bytes = [0u8; 8];
         getrandom::fill(&mut rand_bytes).map_err(|e| format!("sem fonte de aleatoriedade: {e}"))?;
-        let tmp_name = format!(".master.key.tmp.{}.{}", std::process::id(), &*hex_encode(&rand_bytes));
+        let tmp_name = format!(".master.key.tmp.{}.{}", std::process::id(), *hex_encode(&rand_bytes));
         let tmp_path = data_dir.join(tmp_name);
 
         let mut opts = OpenOptions::new();
@@ -471,7 +471,7 @@ mod tests {
 
         // Quando CREDENTIALS_DIRECTORY/cais-master.key existe, ela tem prioridade máxima.
         let cred_hex = hex_encode(&[0xabu8; 32]);
-        std::fs::write(creds_dir.join("cais-master.key"), format!("{}\n", &*cred_hex)).unwrap();
+        std::fs::write(creds_dir.join("cais-master.key"), format!("{}\n", *cred_hex)).unwrap();
         let v_cred = NativeVault::open_with_env(&dir, Some(&creds_dir), Some(&explicit_file)).unwrap();
         assert!(v_cred.unwrap_dek("app:raw", &wrapped).is_err());
 
