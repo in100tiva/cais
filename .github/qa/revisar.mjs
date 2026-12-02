@@ -108,7 +108,7 @@ export function consolidar({ achadosA, achadosB, avalDeB, avalDeA }) {
   };
 }
 
-const celula = (t) => String(t).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+const celula = (t) => String(t).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
 export function montarComentario({ veredito, confirmados, disputados, sugestoes, resumoA, resumoB, modelos, custo, sha, linhas, runUrl, modo }) {
   const p = ['<!-- qa-revisao -->', `## QA — ${ROTULO[veredito]}`, '', '### Achados graves confirmados', ''];
