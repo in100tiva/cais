@@ -11,9 +11,11 @@ import type { AppView, Deployment } from "../../types";
 export function TabLogsDeploys({
   app,
   onReloadApp,
+  canEdit = true,
 }: {
   app: AppView;
   onReloadApp: () => void;
+  canEdit?: boolean;
 }): JSX.Element {
   const { t } = useI18n();
   const [deploys, setDeploys] = useState<Deployment[]>([]);
@@ -287,7 +289,7 @@ export function TabLogsDeploys({
                             <Icon name="logs" size={13} />
                             <span>{t("appLogs.viewLogs")}</span>
                           </button>
-                          {(dep.status === "queued" || dep.status === "running") && (
+                          {canEdit && (dep.status === "queued" || dep.status === "running") && (
                             <button
                               type="button"
                               class="btn btn-danger btn-sm"
@@ -296,7 +298,7 @@ export function TabLogsDeploys({
                               {t("appLogs.cancelDeploy")}
                             </button>
                           )}
-                          {dep.status === "succeeded" && dep.kind === "deploy" && (
+                          {canEdit && dep.status === "succeeded" && dep.kind === "deploy" && (
                             <button
                               type="button"
                               class="btn btn-sm"

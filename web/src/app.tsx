@@ -1,9 +1,11 @@
 import type { JSX } from "preact";
-import { useCallback, useEffect, useLayoutEffect, useState } from "preact/hooks";
-import { apiFetch, apiJson, clearStoredToken, onUnauthorized } from "./api";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { apiFetch, apiJson, clearStoredToken, onUnauthorized, setStoredToken } from "./api";
 import { Layout, type ThemeMode } from "./components/Layout";
 import { ToastContainer } from "./components/Toast";
 import { applyBackendLocale, useI18n } from "./i18n";
+import { canAccessSettings } from "./lib/rbac";
+import { AccountPage } from "./pages/AccountPage";
 import { AlertsPage } from "./pages/AlertsPage";
 import { AppDetailPage } from "./pages/AppDetailPage";
 import { AppsPage } from "./pages/AppsPage";
@@ -14,7 +16,13 @@ import { IntegrationsPage } from "./pages/IntegrationsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TemplatesPage } from "./pages/TemplatesPage";
-import type { AuthMeResponse, SettingsData, UserInfo } from "./types";
+import type {
+  AuthMeResponse,
+  MfaChallengeState,
+  OAuthExchangeResponse,
+  SettingsData,
+  UserInfo,
+} from "./types";
 
 const THEME_KEY = "cais_theme";
 
@@ -45,6 +53,9 @@ export function App(): JSX.Element {
   const [authenticated, setAuthenticated] = useState(false);
   const [user, setUser] = useState<UserInfo | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [mfaChallenge, setMfaChallenge] = useState<MfaChallengeState | null>(null);
+  const bootHandledRef = useRef(false);
 
   useLayoutEffect(() => {
     persistTheme(theme);
@@ -66,14 +77,30 @@ export function App(): JSX.Element {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  const syncSettingsLocale = useCallback(async () => {
+  const syncSettingsLocale = useCallback(async (current: UserInfo | null | undefined) => {
+    if (!canAccessSettings(current)) return;
     try {
       const s = await apiFetch<SettingsData>("/api/settings", { skipAuthRedirect: true });
       if (s?.language) applyBackendLocale(s.language);
     } catch {
-      // ignorar se indisponível antes de autenticar
+      // ignorar se indisponível ou se cargo não acessa /api/settings
     }
   }, []);
+
+  const hydrateUserMe = useCallback(async () => {
+    try {
+      const me = await apiFetch<AuthMeResponse>("/api/auth/me", { skipAuthRedirect: true });
+      if (me?.authenticated) {
+        setUser(me.user ?? null);
+        setAuthenticated(true);
+        void syncSettingsLocale(me.user ?? null);
+        return true;
+      }
+    } catch {
+      // ignorar
+    }
+    return false;
+  }, [syncSettingsLocale]);
 
   useEffect(() => {
     onUnauthorized(() => {
@@ -85,12 +112,72 @@ export function App(): JSX.Element {
   }, [t]);
 
   useEffect(() => {
+    if (bootHandledRef.current) return;
+    bootHandledRef.current = true;
+
+    const searchParams = new URLSearchParams(window.location.search);
+    const queryErr = searchParams.get("auth_error");
+    if (queryErr) {
+      setAuthError(queryErr);
+      searchParams.delete("auth_error");
+      const nextSearch = searchParams.toString();
+      const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", cleanUrl);
+    }
+
+    const rawHash = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "";
+    const hashParams = new URLSearchParams(rawHash);
+    const oauthTicket = hashParams.get("oauth_ticket");
+    const mfaToken = hashParams.get("mfa_challenge");
+
+    if (oauthTicket || mfaToken) {
+      const cleanUrl = `${window.location.pathname}${window.location.search}`;
+      window.history.replaceState(null, "", cleanUrl);
+    }
+
+    if (oauthTicket) {
+      apiJson<OAuthExchangeResponse>(
+        "POST",
+        "/api/auth/oauth/exchange",
+        { ticket: oauthTicket },
+        { skipAuthRedirect: true },
+      )
+        .then(async (res) => {
+          if (!res?.token) {
+            setAuthenticated(false);
+            setAuthNotice(t("auth.errOAuthFailed"));
+            return;
+          }
+          setStoredToken(res.token, true);
+          setUser(res.user ?? null);
+          setAuthenticated(true);
+          await hydrateUserMe();
+        })
+        .catch((err) => {
+          setAuthenticated(false);
+          setAuthNotice((err as Error)?.message || t("auth.errOAuthFailed"));
+        })
+        .finally(() => setCheckingAuth(false));
+      return;
+    }
+
+    if (mfaToken) {
+      setMfaChallenge({
+        challenge: mfaToken,
+        provider: hashParams.get("provider") || undefined,
+        email: hashParams.get("email") || undefined,
+      });
+      setAuthenticated(false);
+      setCheckingAuth(false);
+      return;
+    }
+
     apiFetch<AuthMeResponse>("/api/auth/me", { skipAuthRedirect: true })
       .then((res) => {
         if (res?.authenticated) {
           setAuthenticated(true);
           setUser(res.user ?? null);
-          void syncSettingsLocale();
+          void syncSettingsLocale(res.user ?? null);
         } else {
           setAuthenticated(false);
         }
@@ -99,7 +186,7 @@ export function App(): JSX.Element {
         setAuthenticated(false);
       })
       .finally(() => setCheckingAuth(false));
-  }, [syncSettingsLocale]);
+  }, [hydrateUserMe, syncSettingsLocale, t]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -111,9 +198,11 @@ export function App(): JSX.Element {
 
   const handleLoginSuccess = (loggedUser: UserInfo | null) => {
     setAuthNotice(null);
+    setAuthError(null);
+    setMfaChallenge(null);
     setUser(loggedUser);
     setAuthenticated(true);
-    void syncSettingsLocale();
+    void hydrateUserMe();
   };
 
   const handleLogout = async () => {
@@ -143,6 +232,9 @@ export function App(): JSX.Element {
           onToggleTheme={toggleTheme}
           onSuccess={handleLoginSuccess}
           initialNotice={authNotice}
+          authError={authError}
+          mfaChallenge={mfaChallenge}
+          onClearMfaChallenge={() => setMfaChallenge(null)}
         />
         <ToastContainer />
       </>
@@ -153,23 +245,31 @@ export function App(): JSX.Element {
 
   let page: JSX.Element;
   if (appDetailMatch) {
-    page = <AppDetailPage appId={Number(appDetailMatch[1])} onNavigate={navigate} />;
+    page = <AppDetailPage appId={Number(appDetailMatch[1])} user={user} onNavigate={navigate} />;
   } else if (path === "/apps") {
-    page = <AppsPage onNavigate={navigate} />;
+    page = <AppsPage user={user} onNavigate={navigate} />;
   } else if (path === "/databases") {
-    page = <DatabasesPage />;
+    page = <DatabasesPage user={user} />;
   } else if (path === "/templates") {
-    page = <TemplatesPage onNavigate={navigate} />;
+    page = <TemplatesPage user={user} onNavigate={navigate} />;
   } else if (path === "/backups") {
-    page = <BackupsPage />;
+    page = <BackupsPage user={user} />;
   } else if (path === "/alerts") {
-    page = <AlertsPage />;
+    page = <AlertsPage user={user} />;
   } else if (path === "/integrations") {
-    page = <IntegrationsPage />;
+    page = <IntegrationsPage user={user} />;
+  } else if (path === "/account") {
+    page = <AccountPage user={user} onUserUpdated={setUser} onNavigate={navigate} />;
   } else if (path === "/settings") {
-    page = <SettingsPage currentUser={user} onUserUpdated={setUser} />;
+    page = (
+      <SettingsPage
+        currentUser={user}
+        onUserUpdated={setUser}
+        onNavigate={navigate}
+      />
+    );
   } else {
-    page = <DashboardPage onNavigate={navigate} />;
+    page = <DashboardPage user={user} onNavigate={navigate} />;
   }
 
   return (

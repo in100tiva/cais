@@ -7,7 +7,8 @@ import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
-import type { BackupRun, BackupSchedule, BackupTarget } from "../types";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { BackupRun, BackupSchedule, BackupTarget, UserInfo } from "../types";
 
 function formatBytes(bytes?: number | null): string {
   if (bytes == null) return "-";
@@ -16,8 +17,13 @@ function formatBytes(bytes?: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function BackupsPage(): JSX.Element {
+export function BackupsPage({ user }: { user: UserInfo | null }): JSX.Element {
   const { t } = useI18n();
+  const canCreate = hasPerm(user, "backups", "create");
+  const canRun = hasPerm(user, "backups", "update");
+  const canDelete = hasPerm(user, "backups", "delete");
+  const canRestore = canDelete;
+  const readOnly = isReadOnlyRole(user);
   const [tab, setTab] = useState<"targets" | "schedules" | "runs">("targets");
   const [targets, setTargets] = useState<BackupTarget[]>([]);
   const [schedules, setSchedules] = useState<BackupSchedule[]>([]);
@@ -186,10 +192,18 @@ export function BackupsPage(): JSX.Element {
           <h1 class="page-title serif-title">{t("backups.title")}</h1>
           <p class="page-subtitle">{t("backups.subtitle")}</p>
         </div>
-        <button type="button" class="btn btn-sm" onClick={() => void load()}>
-          <Icon name="refresh" size={14} />
-          <span>{t("common.refresh")}</span>
-        </button>
+        <div class="header-actions">
+          {readOnly && (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          )}
+          <button type="button" class="btn btn-sm" onClick={() => void load()}>
+            <Icon name="refresh" size={14} />
+            <span>{t("common.refresh")}</span>
+          </button>
+        </div>
       </div>
 
       <div class="tabs">
@@ -221,6 +235,7 @@ export function BackupsPage(): JSX.Element {
 
       {tab === "targets" && (
         <div class="stack tab-panel" key="targets">
+          {canCreate && (
           <div class="card stack">
             <div>
               <div class="kicker">01 · {t("backups.tabTargets")}</div>
@@ -318,6 +333,7 @@ export function BackupsPage(): JSX.Element {
               </div>
             </form>
           </div>
+          )}
 
           {targets.length === 0 ? (
             <div class="card">
@@ -346,21 +362,25 @@ export function BackupsPage(): JSX.Element {
                       <td class="mono">{tgt.bucket || tgt.prefix || "-"}</td>
                       <td>
                         <div class="row" style={{ gap: "6px" }}>
-                          <button
-                            type="button"
-                            class="btn btn-sm"
-                            onClick={() => void handleTestTarget(tgt.id)}
-                          >
-                            {t("common.test")}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-icon btn-sm"
-                            aria-label={t("common.delete")}
-                            onClick={() => void handleDeleteTarget(tgt.id)}
-                          >
-                            <Icon name="trash" size={14} />
-                          </button>
+                          {canCreate && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => void handleTestTarget(tgt.id)}
+                            >
+                              {t("common.test")}
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-icon btn-sm"
+                              aria-label={t("common.delete")}
+                              onClick={() => void handleDeleteTarget(tgt.id)}
+                            >
+                              <Icon name="trash" size={14} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -374,6 +394,7 @@ export function BackupsPage(): JSX.Element {
 
       {tab === "schedules" && (
         <div class="stack tab-panel" key="schedules">
+          {canCreate && (
           <div class="card stack">
             <div>
               <div class="kicker">02 · {t("backups.tabSchedules")}</div>
@@ -470,6 +491,7 @@ export function BackupsPage(): JSX.Element {
               </div>
             </form>
           </div>
+          )}
 
           {schedules.length === 0 ? (
             <div class="card">
@@ -506,18 +528,22 @@ export function BackupsPage(): JSX.Element {
                       </td>
                       <td>
                         <div class="row" style={{ gap: "6px" }}>
-                          <button type="button" class="btn btn-sm" onClick={() => void handleRunNow(sch.id)}>
-                            <Icon name="play" size={13} />
-                            <span>{t("common.runNow")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-icon btn-sm"
-                            aria-label={t("common.delete")}
-                            onClick={() => void handleDeleteSchedule(sch.id)}
-                          >
-                            <Icon name="trash" size={14} />
-                          </button>
+                          {canRun && (
+                            <button type="button" class="btn btn-sm" onClick={() => void handleRunNow(sch.id)}>
+                              <Icon name="play" size={13} />
+                              <span>{t("common.runNow")}</span>
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-icon btn-sm"
+                              aria-label={t("common.delete")}
+                              onClick={() => void handleDeleteSchedule(sch.id)}
+                            >
+                              <Icon name="trash" size={14} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -575,7 +601,7 @@ export function BackupsPage(): JSX.Element {
                         </td>
                         <td class="mono tabular-nums">{formatBytes(run.size_bytes)}</td>
                         <td>
-                          {run.status === "succeeded" && (
+                          {canRestore && run.status === "succeeded" && (
                             <button
                               type="button"
                               class="btn btn-sm"

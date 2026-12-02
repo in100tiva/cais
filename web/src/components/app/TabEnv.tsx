@@ -34,9 +34,15 @@ function parseDotEnv(raw: string): { pairs: Record<string, string>; badLine: str
 export function TabEnv({
   app,
   onUpdated,
+  canEdit = true,
+  canManageShared = true,
+  canFetchSecrets = true,
 }: {
   app: AppView;
   onUpdated: (app: AppView) => void;
+  canEdit?: boolean;
+  canManageShared?: boolean;
+  canFetchSecrets?: boolean;
 }): JSX.Element {
   const { t } = useI18n();
   const [cat, setCat] = useState<EnvCategory>("runtime");
@@ -61,13 +67,14 @@ export function TabEnv({
   const [syncing, setSyncing] = useState(false);
 
   const loadShared = useCallback(async () => {
+    if (!canFetchSecrets) return;
     const [sRes, pRes] = await Promise.allSettled([
       apiFetch<unknown>("/api/shared-envs"),
       apiFetch<unknown>("/api/secrets/providers"),
     ]);
     if (sRes.status === "fulfilled") setSharedEnvs(extractArray<SharedEnv>(sRes.value, ["shared_envs"]));
     if (pRes.status === "fulfilled") setProviders(extractArray<SecretProviderItem>(pRes.value, ["providers"]));
-  }, []);
+  }, [canFetchSecrets]);
 
   useEffect(() => {
     void loadShared();
@@ -251,7 +258,7 @@ export function TabEnv({
               {t("appEnv.secretProviderTitle")}
             </h3>
           </div>
-          {secretMode !== "native" && (
+          {canEdit && secretMode !== "native" && (
             <button
               type="button"
               class="btn btn-sm"
@@ -272,6 +279,7 @@ export function TabEnv({
                 value={secretMode}
                 options={secretModeOptions}
                 onChange={setSecretMode}
+                disabled={!canEdit}
                 ariaLabel={t("appEnv.secretModeLabel")}
               />
             </div>
@@ -281,7 +289,7 @@ export function TabEnv({
                 value={secretProviderId}
                 options={providerOptions}
                 onChange={setSecretProviderId}
-                disabled={secretMode === "native"}
+                disabled={!canEdit || secretMode === "native"}
                 searchable={providerOptions.length >= 8}
                 ariaLabel={t("appEnv.providerSelectLabel")}
               />
@@ -290,7 +298,7 @@ export function TabEnv({
               <label class="field-label">{t("appEnv.namespaceLabel")}</label>
               <input
                 class="input mono"
-                disabled={secretMode === "native"}
+                disabled={!canEdit || secretMode === "native"}
                 placeholder={t("appEnv.namespacePlaceholder")}
                 value={secretNamespace}
                 onInput={(e) => setSecretNamespace((e.target as HTMLInputElement).value)}
@@ -302,7 +310,7 @@ export function TabEnv({
                 value={offlinePolicy}
                 options={offlinePolicyOptions}
                 onChange={setOfflinePolicy}
-                disabled={secretMode === "native"}
+                disabled={!canEdit || secretMode === "native"}
                 ariaLabel={t("appEnv.offlinePolicyLabel")}
               />
             </div>
@@ -314,11 +322,13 @@ export function TabEnv({
             </div>
           )}
 
-          <div class="row" style={{ justifyContent: "flex-end" }}>
-            <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
-              {t("appEnv.saveBindingBtn")}
-            </button>
-          </div>
+          {canEdit && (
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
+                {t("appEnv.saveBindingBtn")}
+              </button>
+            </div>
+          )}
         </form>
       </div>
 
@@ -362,6 +372,7 @@ export function TabEnv({
               {t("appEnv.currentKeys", { count: currentKeys.length })}
             </h3>
           </div>
+          {canEdit && (
           <form class="row" onSubmit={handleAddSingle}>
             <input
               class="input mono"
@@ -383,6 +394,7 @@ export function TabEnv({
               {t("appEnv.addVar")}
             </button>
           </form>
+          )}
 
           {currentKeys.length === 0 ? (
             <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -401,15 +413,17 @@ export function TabEnv({
                         {t("appEnv.valueHidden")}
                       </td>
                       <td style={{ textAlign: "right" }}>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          disabled={saving}
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleUnset(k)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            disabled={saving}
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleUnset(k)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -419,6 +433,7 @@ export function TabEnv({
           )}
         </div>
 
+        {canEdit && (
         <div class="card stack">
           <div>
             <div class="kicker">BULK · DOTENV</div>
@@ -444,6 +459,7 @@ export function TabEnv({
             </button>
           </div>
         </div>
+        )}
       </div>
 
       <div class="card stack">
@@ -453,6 +469,7 @@ export function TabEnv({
             {t("appEnv.sharedTitle")}
           </h3>
         </div>
+        {canManageShared && (
         <form class="row" onSubmit={handleCreateShared}>
           <input
             class="input mono"
@@ -484,6 +501,7 @@ export function TabEnv({
             <span>{t("appEnv.addShared")}</span>
           </button>
         </form>
+        )}
 
         {sharedEnvs.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -505,14 +523,16 @@ export function TabEnv({
                       {t("appEnv.valueHidden")}
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon btn-sm"
-                        aria-label={t("common.delete")}
-                        onClick={() => void handleDeleteShared(item.id)}
-                      >
-                        <Icon name="trash" size={14} />
-                      </button>
+                      {canManageShared && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon btn-sm"
+                          aria-label={t("common.delete")}
+                          onClick={() => void handleDeleteShared(item.id)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

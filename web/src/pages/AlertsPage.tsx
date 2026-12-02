@@ -7,10 +7,15 @@ import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
-import type { AppView, NotificationChannel, NotificationKind, UptimeCheck } from "../types";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { AppView, NotificationChannel, NotificationKind, UptimeCheck, UserInfo } from "../types";
 
-export function AlertsPage(): JSX.Element {
+export function AlertsPage({ user }: { user: UserInfo | null }): JSX.Element {
   const { t } = useI18n();
+  const canCreate = hasPerm(user, "alerts", "create");
+  const canUpdate = hasPerm(user, "alerts", "update");
+  const canDelete = hasPerm(user, "alerts", "delete");
+  const readOnly = isReadOnlyRole(user);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [monitors, setMonitors] = useState<UptimeCheck[]>([]);
   const [apps, setApps] = useState<AppView[]>([]);
@@ -181,6 +186,12 @@ export function AlertsPage(): JSX.Element {
           <p class="page-subtitle">{t("alerts.subtitle")}</p>
         </div>
         <div class="header-actions">
+          {readOnly && (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          )}
           <a href="/status" target="_blank" rel="noopener noreferrer" class="btn btn-sm">
             <Icon name="external" size={14} />
             <span>{t("alerts.openStatusPage")}</span>
@@ -195,6 +206,7 @@ export function AlertsPage(): JSX.Element {
             {t("alerts.channelsTitle")}
           </h2>
         </div>
+        {canCreate && (
         <form class="stack" onSubmit={handleAddChannel}>
           <div class="grid-2">
             <div class="field">
@@ -389,6 +401,7 @@ export function AlertsPage(): JSX.Element {
             </button>
           </div>
         </form>
+        )}
 
         {channels.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -412,21 +425,25 @@ export function AlertsPage(): JSX.Element {
                     </td>
                     <td style={{ textAlign: "right" }}>
                       <div class="row" style={{ justifyContent: "flex-end", gap: "6px" }}>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onClick={() => void handleTestChannel(ch.id)}
-                        >
-                          {t("common.test")}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleDeleteChannel(ch.id)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {canUpdate && (
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => void handleTestChannel(ch.id)}
+                          >
+                            {t("common.test")}
+                          </button>
+                        )}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDeleteChannel(ch.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -444,6 +461,7 @@ export function AlertsPage(): JSX.Element {
             {t("alerts.uptimeTitle")}
           </h2>
         </div>
+        {canCreate && (
         <form class="stack" onSubmit={handleAddMonitor}>
           <div class="grid-4">
             <div class="field">
@@ -506,6 +524,7 @@ export function AlertsPage(): JSX.Element {
             </button>
           </div>
         </form>
+        )}
 
         {monitors.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -554,14 +573,16 @@ export function AlertsPage(): JSX.Element {
                         </div>
                       </td>
                       <td>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleDeleteMonitor(mon.id)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDeleteMonitor(mon.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

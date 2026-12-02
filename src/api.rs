@@ -12,7 +12,9 @@ use crate::hook;
 use crate::integrations::{cloudflare, github_app, tailscale};
 use crate::mcp::{McpPrincipal, handle_mcp_request_with_integrations};
 use crate::notify::{NotifyEvent, send_notification};
+use crate::oauth;
 use crate::proxy::{self, IpConnLimiter, TRUSTED_PROXIES_KEY};
+use crate::rbac;
 use crate::s3::S3Config;
 use crate::scheduler;
 use crate::secrets::{ProviderKind, build_provider};
@@ -20,12 +22,12 @@ use crate::templates::{self, TemplateParams};
 use crate::totp;
 use crate::vault::SecretScrubber;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Extension, FromRef, Path, Query, Request, State};
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, Extension, FromRef, OriginalUri, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use rustls::crypto::ring;
@@ -64,6 +66,50 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+const MAX_PENDING_AUTH_ENTRIES: usize = 512;
+
+#[derive(Clone)]
+struct PendingOAuthState {
+    provider: oauth::Provider,
+    code_verifier: String,
+    redirect_uri: String,
+    origin: String,
+    expires_at: i64,
+}
+
+#[derive(Clone)]
+struct PendingOAuthTicket {
+    user_id: i64,
+    provider: String,
+    expires_at: i64,
+}
+
+#[derive(Clone)]
+struct Pending2faChallenge {
+    user_id: i64,
+    provider: String,
+    attempts: u8,
+    expires_at: i64,
+}
+
+fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    val: V,
+    now: i64,
+    expires_of: impl Fn(&V) -> i64,
+) {
+    map.retain(|_, v| expires_of(v) > now);
+    while map.len() >= MAX_PENDING_AUTH_ENTRIES {
+        if let Some(oldest_k) = map.iter().min_by_key(|(_, v)| expires_of(v)).map(|(k, _)| k.clone()) {
+            map.remove(&oldest_k);
+        } else {
+            break;
+        }
+    }
+    map.insert(key, val);
+}
+
 #[derive(Clone)]
 struct ApiState {
     ctx: Ctx,
@@ -71,6 +117,13 @@ struct ApiState {
     hook_ip_slots: IpConnLimiter,
     pending_gh_states: Arc<Mutex<HashMap<String, (String, i64)>>>,
     cf_jwks: Arc<OnceLock<cloudflare::CloudflareClient>>,
+    oauth_http: reqwest::Client,
+    oauth_endpoints_override: Option<HashMap<String, oauth::OAuthEndpoints>>,
+    bootstrap_owner_override: Option<String>,
+    pending_oauth_states: Arc<Mutex<HashMap<String, PendingOAuthState>>>,
+    pending_oauth_tickets: Arc<Mutex<HashMap<String, PendingOAuthTicket>>>,
+    pending_2fa_challenges: Arc<Mutex<HashMap<String, Pending2faChallenge>>>,
+    login_totp_failures: Arc<Mutex<HashMap<i64, (u8, i64)>>>,
 }
 
 impl FromRef<ApiState> for Ctx {
@@ -128,36 +181,46 @@ struct Principal {
     role: String,
     scope: String,
     token_raw: Option<String>,
+    is_api_token: bool,
+}
+
+fn user_payload(db: &Db, u: &User) -> serde_json::Value {
+    let role = rbac::normalize_role(&u.role).unwrap_or("intern");
+    let providers = db.providers_for_user(u.id).unwrap_or_default();
+    let recovery_codes_remaining = db.recovery_codes_remaining(u.id).unwrap_or(0);
+    json!({
+        "id": u.id,
+        "email": u.email,
+        "name": u.name,
+        "role": role,
+        "status": u.status,
+        "avatar_url": u.avatar_url,
+        "providers": providers,
+        "totp_enabled": u.totp_enabled,
+        "recovery_codes_remaining": recovery_codes_remaining,
+        "is_legacy_token": false,
+        "permissions": rbac::permissions_for_role(role),
+        "last_login_at": u.last_login_at,
+        "created_at": u.created_at,
+    })
 }
 
 impl Principal {
-    fn is_read_only(&self) -> bool {
-        self.scope == "read"
-    }
-
-    fn can_admin(&self) -> bool {
-        matches!(self.role.as_str(), "owner" | "admin") && matches!(self.scope.as_str(), "admin" | "write")
-    }
-
-    fn can_deploy(&self) -> bool {
-        matches!(self.scope.as_str(), "admin" | "write" | "deploy")
-    }
-
-    fn user_json(&self) -> serde_json::Value {
+    fn user_json(&self, db: &Db) -> serde_json::Value {
         match &self.user {
-            Some(u) => json!({
-                "id": u.id,
-                "email": u.email,
-                "name": u.name,
-                "role": u.role,
-                "totp_enabled": u.totp_enabled,
-            }),
+            Some(u) => user_payload(db, u),
             None => json!({
                 "id": 0,
                 "email": "admin@local",
                 "name": "Admin",
                 "role": "owner",
+                "status": "active",
+                "avatar_url": null,
+                "providers": [],
                 "totp_enabled": false,
+                "recovery_codes_remaining": 0,
+                "is_legacy_token": true,
+                "permissions": rbac::permissions_for_role("owner"),
             }),
         }
     }
@@ -189,24 +252,27 @@ fn resolve_bearer(ctx: &Ctx, presented: &str) -> Option<Principal> {
             role: "owner".into(),
             scope: "admin".into(),
             token_raw: Some(presented.to_string()),
+            is_api_token: false,
         });
     }
     let now = now_unix_secs();
     if let Ok(Some(user)) = ctx.db.lookup_session(&presented_hash, now) {
         let actor = user.email.clone();
-        let role = user.role.clone();
+        let role = rbac::normalize_role(&user.role).unwrap_or("intern").to_string();
+        let scope = rbac::effective_scope_for_role(&role).to_string();
         return Some(Principal {
             actor,
             user: Some(user),
             role,
-            scope: "admin".into(),
+            scope,
             token_raw: Some(presented.into()),
+            is_api_token: false,
         });
     }
     if let Ok(Some((user, scope, _))) = ctx.db.lookup_api_token(&presented_hash, now) {
         let actor = user.email.clone();
-        let role = user.role.clone();
-        return Some(Principal { actor, user: Some(user), role, scope, token_raw: None });
+        let role = rbac::normalize_role(&user.role).unwrap_or("intern").to_string();
+        return Some(Principal { actor, user: Some(user), role, scope, token_raw: None, is_api_token: true });
     }
     None
 }
@@ -245,48 +311,29 @@ async fn auth(State(state): State<ApiState>, mut req: Request, next: Next) -> Re
             return ApiError(StatusCode::FORBIDDEN, "usuário Cloudflare Access não cadastrado no Cais".into())
                 .into_response();
         };
-        Principal {
-            actor: user.email.clone(),
-            role: user.role.clone(),
-            user: Some(user),
-            scope: "admin".into(),
-            token_raw: None,
-        }
+        let role = rbac::normalize_role(&user.role).unwrap_or("intern").to_string();
+        let scope = rbac::effective_scope_for_role(&role).to_string();
+        Principal { actor: user.email.clone(), role, user: Some(user), scope, token_raw: None, is_api_token: false }
     } else {
         return ApiError(StatusCode::UNAUTHORIZED, "token ausente ou inválido".into()).into_response();
     };
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    if method != Method::GET && method != Method::HEAD && path != "/mcp" {
-        if principal.is_read_only() {
-            return ApiError(StatusCode::FORBIDDEN, "token com permissão apenas de leitura".into()).into_response();
+    let raw_path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|u| u.0.path().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let full_path = if raw_path == "/mcp" || raw_path == "/api" || raw_path.starts_with("/api/") {
+        raw_path
+    } else {
+        format!("/api{raw_path}")
+    };
+    if full_path == "/mcp" {
+        if rbac::normalize_role(&principal.role).is_none() {
+            return ApiError(StatusCode::FORBIDDEN, "permissão insuficiente".into()).into_response();
         }
-        if principal.scope == "deploy" {
-            let deploy_ok = path.ends_with("/deploy")
-                || path.ends_with("/start")
-                || path.ends_with("/stop")
-                || path.ends_with("/restart")
-                || path.contains("/rollback/")
-                || path.ends_with("/cancel")
-                || path.ends_with("/logout");
-            if !deploy_ok {
-                return ApiError(StatusCode::FORBIDDEN, "token com escopo apenas de deploy".into()).into_response();
-            }
-        }
-        if principal.role == "member"
-            && (path.ends_with("/users")
-                || path.ends_with("/settings")
-                || path.ends_with("/tokens")
-                || path.starts_with("/api/tokens")
-                || path.starts_with("/integrations")
-                || path.starts_with("/api/integrations")
-                || path.starts_with("/secrets")
-                || path.starts_with("/api/secrets")
-                || path.starts_with("/nodes")
-                || path.starts_with("/api/nodes"))
-        {
-            return ApiError(StatusCode::FORBIDDEN, "permissão de administrador necessária".into()).into_response();
-        }
+    } else if !rbac::can_http(&principal.role, &principal.scope, &method, &full_path) {
+        return ApiError(StatusCode::FORBIDDEN, "permissão insuficiente para este recurso".into()).into_response();
     }
     req.extensions_mut().insert(principal);
     next.run(req).await
@@ -1350,7 +1397,7 @@ async fn deployment_logs(
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(30)).text("ping")))
 }
 
-// ---------- Auth multiusuário, TOTP, API tokens & Audit ----------
+// ---------- Auth multiusuário, OAuth2 + PKCE, 2FA, RBAC, Membros & API Tokens ----------
 
 #[derive(Deserialize)]
 struct LoginInput {
@@ -1366,15 +1413,223 @@ fn random_hex(bytes_len: usize) -> Result<String, ApiError> {
     Ok(hex(&buf))
 }
 
-async fn auth_me(Extension(p): Extension<Principal>) -> Json<serde_json::Value> {
-    Json(json!({ "authenticated": true, "user": p.user_json() }))
+fn pct_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
-async fn auth_login(State(ctx): State<Ctx>, Json(input): Json<LoginInput>) -> Response {
+fn normalize_origin_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() || authority.contains('@') || authority.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
+fn sanitize_host_header(raw: &str) -> Option<String> {
+    let first = raw.split(',').next().unwrap_or("").trim();
+    if first.is_empty()
+        || first.contains('/')
+        || first.contains('@')
+        || first.contains('?')
+        || first.contains('#')
+        || first.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+fn public_origin_from(env_public_url: Option<&str>, hook_domain: Option<&str>, headers: &HeaderMap) -> String {
+    if let Some(url) = env_public_url
+        && let Some(origin) = normalize_origin_url(url)
+    {
+        return origin;
+    }
+    if let Some(domain) = hook_domain {
+        let d = domain.trim();
+        if !d.is_empty() {
+            if let Some(origin) = normalize_origin_url(d) {
+                return origin;
+            }
+            return format!("https://{}", d.trim_end_matches('/'));
+        }
+    }
+    let host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_host_header)
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()).and_then(sanitize_host_header))
+        .unwrap_or_else(|| "127.0.0.1:8700".to_string());
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|p| matches!(*p, "http" | "https"))
+        .unwrap_or_else(|| {
+            if host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]") {
+                "http"
+            } else {
+                "https"
+            }
+        });
+    format!("{proto}://{host}")
+}
+
+fn public_origin(ctx: &Ctx, headers: &HeaderMap) -> String {
+    let env_url = std::env::var("CAIS_PUBLIC_URL").ok();
+    let hook_dom = ctx.db.setting(HOOK_DOMAIN_KEY).ok().flatten();
+    public_origin_from(env_url.as_deref(), hook_dom.as_deref(), headers)
+}
+
+fn oauth_callback_url(origin: &str, provider: oauth::Provider) -> String {
+    format!("{origin}/api/auth/oauth/{}/callback", provider.as_str())
+}
+
+fn issue_user_session(ctx: &Ctx, user: &User) -> Result<String, ApiError> {
+    let raw_suffix = random_hex(24)?;
+    let raw_token = format!("cais_sess_{raw_suffix}");
+    let expires_at = now_unix_secs() + 7 * 86_400;
+    ctx.db.create_session(user.id, &token_hash(&raw_token), expires_at)?;
+    Ok(raw_token)
+}
+
+fn verify_user_totp_or_recovery(db: &Db, user: &User, raw_code: &str, now: i64) -> Result<(bool, bool), ApiError> {
+    let code = raw_code.trim();
+    if code.is_empty() {
+        return Ok((false, false));
+    }
+    if let Some(secret) = user.totp_secret.as_deref()
+        && totp::verify_totp(secret, code, now.max(0) as u64).unwrap_or(false)
+    {
+        return Ok((true, false));
+    }
+    let rec_hash = totp::hash_recovery_code(code);
+    if db.consume_recovery_code(user.id, &rec_hash)? {
+        return Ok((true, true));
+    }
+    Ok((false, false))
+}
+
+#[derive(Clone)]
+struct ResolvedOAuthConfig {
+    provider: oauth::Provider,
+    enabled: bool,
+    client_id: String,
+    client_secret: String,
+    has_client_secret: bool,
+    from_env: bool,
+    exists_in_db: bool,
+    env_secret: Option<String>,
+}
+
+fn oauth_env_keys(provider: oauth::Provider) -> (&'static str, &'static str) {
+    match provider {
+        oauth::Provider::Github => ("CAIS_OAUTH_GITHUB_CLIENT_ID", "CAIS_OAUTH_GITHUB_CLIENT_SECRET"),
+        oauth::Provider::Google => ("CAIS_OAUTH_GOOGLE_CLIENT_ID", "CAIS_OAUTH_GOOGLE_CLIENT_SECRET"),
+    }
+}
+
+fn resolve_oauth_config_from(
+    provider: oauth::Provider,
+    db_row: Option<crate::db::OAuthProviderConfig>,
+    env_id: Option<&str>,
+    env_secret: Option<&str>,
+) -> ResolvedOAuthConfig {
+    let clean_env_id = env_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let clean_env_secret = env_secret.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    if let Some(cfg) = db_row {
+        return ResolvedOAuthConfig {
+            provider,
+            enabled: cfg.enabled,
+            client_id: cfg.client_id,
+            client_secret: cfg.client_secret,
+            has_client_secret: cfg.has_client_secret,
+            from_env: false,
+            exists_in_db: true,
+            env_secret: clean_env_secret,
+        };
+    }
+
+    if let Some(cid) = clean_env_id {
+        let has_sec = clean_env_secret.is_some();
+        return ResolvedOAuthConfig {
+            provider,
+            enabled: has_sec,
+            client_id: cid,
+            client_secret: clean_env_secret.clone().unwrap_or_default(),
+            has_client_secret: has_sec,
+            from_env: true,
+            exists_in_db: false,
+            env_secret: clean_env_secret,
+        };
+    }
+
+    ResolvedOAuthConfig {
+        provider,
+        enabled: false,
+        client_id: String::new(),
+        client_secret: String::new(),
+        has_client_secret: false,
+        from_env: false,
+        exists_in_db: false,
+        env_secret: clean_env_secret,
+    }
+}
+
+fn resolve_oauth_config(ctx: &Ctx, provider: oauth::Provider) -> Result<ResolvedOAuthConfig, ApiError> {
+    let db_row = ctx.db.oauth_provider(provider.as_str())?;
+    let (id_key, sec_key) = oauth_env_keys(provider);
+    let env_id = std::env::var(id_key).ok();
+    let env_sec = std::env::var(sec_key).ok();
+    Ok(resolve_oauth_config_from(provider, db_row, env_id.as_deref(), env_sec.as_deref()))
+}
+
+fn oauth_config_json(cfg: &ResolvedOAuthConfig, origin: &str) -> serde_json::Value {
+    json!({
+        "provider": cfg.provider.as_str(),
+        "enabled": cfg.enabled,
+        "client_id": cfg.client_id,
+        "has_client_secret": cfg.has_client_secret,
+        "callback_url": oauth_callback_url(origin, cfg.provider),
+        "from_env": cfg.from_env,
+    })
+}
+
+async fn auth_me(State(ctx): State<Ctx>, Extension(p): Extension<Principal>) -> Json<serde_json::Value> {
+    Json(json!({ "authenticated": true, "user": p.user_json(&ctx.db) }))
+}
+
+async fn rbac_matrix() -> Json<rbac::RoleMatrix> {
+    Json(rbac::role_matrix())
+}
+
+async fn auth_login(State(state): State<ApiState>, Json(input): Json<LoginInput>) -> Response {
+    let ctx = &state.ctx;
     if let Some(tok) = input.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(p) = resolve_bearer(&ctx, tok) {
+        if let Some(p) = resolve_bearer(ctx, tok) {
             let _ = ctx.db.record_audit(&p.actor, "auth.login", "token", "", None);
-            return (StatusCode::OK, Json(json!({ "token": tok, "user": p.user_json() }))).into_response();
+            return (StatusCode::OK, Json(json!({ "token": tok, "user": p.user_json(&ctx.db) }))).into_response();
         }
         return ApiError(StatusCode::UNAUTHORIZED, "token inválido".into()).into_response();
     }
@@ -1401,40 +1656,45 @@ async fn auth_login(State(ctx): State<Ctx>, Json(input): Json<LoginInput>) -> Re
             )
                 .into_response();
         }
+        {
+            let mut guard = state.login_totp_failures.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, (_, exp)| *exp > now);
+            if guard.get(&user.id).is_some_and(|(attempts, exp)| *attempts >= 5 && *exp > now) {
+                return ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "muitas tentativas TOTP inválidas; aguarde alguns minutos".into(),
+                )
+                .into_response();
+            }
+        }
         let ok = user
             .totp_secret
             .as_deref()
             .and_then(|s| totp::verify_totp(s, code, now.max(0) as u64).ok())
             .unwrap_or(false);
         if !ok {
+            let mut guard = state.login_totp_failures.lock().unwrap_or_else(|e| e.into_inner());
+            let next = guard.get(&user.id).filter(|(_, exp)| *exp > now).map_or(1, |(a, _)| a.saturating_add(1));
+            insert_bounded(&mut guard, user.id, (next, now + 300), now, |v| v.1);
+            if next >= 5 {
+                return ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "muitas tentativas TOTP inválidas; aguarde alguns minutos".into(),
+                )
+                .into_response();
+            }
             return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "código TOTP inválido", "totp_required": true })))
                 .into_response();
         }
+        state.login_totp_failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&user.id);
     }
 
-    let Ok(raw_suffix) = random_hex(24) else {
-        return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "falha de entropia".into()).into_response();
+    let raw_token = match issue_user_session(ctx, &user) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
     };
-    let raw_token = format!("cais_sess_{raw_suffix}");
-    let expires_at = now + 7 * 86_400;
-    if let Err(e) = ctx.db.create_session(user.id, &token_hash(&raw_token), expires_at) {
-        return ApiError::from(e).into_response();
-    }
     let _ = ctx.db.record_audit(&user.email, "auth.login", "session", "", None);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "token": raw_token,
-            "user": {
-                "id": user.id,
-                "email": user.email,
-                "name": user.name,
-                "role": user.role,
-                "totp_enabled": user.totp_enabled,
-            }
-        })),
-    )
-        .into_response()
+    (StatusCode::OK, Json(json!({ "token": raw_token, "user": user_payload(&ctx.db, &user) }))).into_response()
 }
 
 async fn auth_logout(
@@ -1448,13 +1708,410 @@ async fn auth_logout(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn auth_providers(State(ctx): State<Ctx>) -> Result<Json<serde_json::Value>, ApiError> {
+    let gh = resolve_oauth_config(&ctx, oauth::Provider::Github)?;
+    let gg = resolve_oauth_config(&ctx, oauth::Provider::Google)?;
+    let has_users = ctx.db.has_users()?;
+    Ok(Json(json!({
+        "github": gh.enabled && !gh.client_id.is_empty() && gh.has_client_secret,
+        "google": gg.enabled && !gg.client_id.is_empty() && gg.has_client_secret,
+        "has_users": has_users,
+    })))
+}
+
+async fn get_oauth_config(State(ctx): State<Ctx>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    let origin = public_origin(&ctx, &headers);
+    let mut list = Vec::with_capacity(2);
+    for prov in [oauth::Provider::Github, oauth::Provider::Google] {
+        let cfg = resolve_oauth_config(&ctx, prov)?;
+        list.push(oauth_config_json(&cfg, &origin));
+    }
+    Ok(Json(json!({ "providers": list })))
+}
+
+#[derive(Deserialize)]
+struct OAuthConfigInput {
+    enabled: bool,
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+async fn put_oauth_config(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(input): Json<OAuthConfigInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let prov = oauth::Provider::parse(&provider).map_err(bad)?;
+    let current = resolve_oauth_config(&ctx, prov)?;
+    let client_id = input.client_id.trim();
+    let new_secret = input.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    if input.enabled {
+        if client_id.is_empty() {
+            return Err(bad("client_id é obrigatório para habilitar o provedor OAuth".into()));
+        }
+        if new_secret.is_none() && !current.has_client_secret {
+            return Err(bad("client_secret é obrigatório para habilitar o provedor OAuth".into()));
+        }
+    }
+
+    let secret_to_save = match new_secret {
+        Some(s) => Some(s),
+        None if !current.exists_in_db => current.env_secret.as_deref(),
+        None => None,
+    };
+    let saved = ctx.db.upsert_oauth_provider(prov.as_str(), client_id, secret_to_save, input.enabled)?;
+    let _ = ctx.db.record_audit(
+        &p.actor,
+        "oauth.config.update",
+        prov.as_str(),
+        if saved.enabled { "enabled" } else { "disabled" },
+        None,
+    );
+    let origin = public_origin(&ctx, &headers);
+    Ok(Json(json!({
+        "provider": saved.provider,
+        "enabled": saved.enabled,
+        "client_id": saved.client_id,
+        "has_client_secret": saved.has_client_secret,
+        "callback_url": oauth_callback_url(&origin, prov),
+        "from_env": false,
+    })))
+}
+
+fn redirect_302(url: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, url.to_string())]).into_response()
+}
+
+async fn oauth_start(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Response, ApiError> {
+    let prov = oauth::Provider::parse(&provider).map_err(bad)?;
+    let origin = public_origin(&state.ctx, &headers);
+    let cfg = resolve_oauth_config(&state.ctx, prov)?;
+    if !cfg.enabled || cfg.client_id.is_empty() || !cfg.has_client_secret {
+        return Ok(redirect_302(&format!("{origin}/?auth_error=provider_disabled")));
+    }
+
+    let state_tok = random_hex(24)?;
+    let (code_verifier, code_challenge) =
+        oauth::generate_pkce_pair().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let redirect_uri = oauth_callback_url(&origin, prov);
+    let now = now_unix_secs();
+
+    {
+        let mut guard = state.pending_oauth_states.lock().unwrap_or_else(|e| e.into_inner());
+        insert_bounded(
+            &mut guard,
+            state_tok.clone(),
+            PendingOAuthState {
+                provider: prov,
+                code_verifier,
+                redirect_uri: redirect_uri.clone(),
+                origin,
+                expires_at: now + 600,
+            },
+            now,
+            |v| v.expires_at,
+        );
+    }
+
+    let override_auth =
+        state.oauth_endpoints_override.as_ref().and_then(|m| m.get(prov.as_str())).map(|ep| ep.auth_url.as_str());
+    let auth_url =
+        oauth::build_authorize_url(prov, &cfg.client_id, &redirect_uri, &state_tok, &code_challenge, override_auth);
+    Ok(redirect_302(&auth_url))
+}
+
+fn allow_oauth_bootstrap(has_users: bool, bootstrap_env: Option<&str>, email: &str) -> bool {
+    match bootstrap_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expected) => expected.eq_ignore_ascii_case(email),
+        None => !has_users,
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn oauth_callback(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let origin = public_origin(&state.ctx, &headers);
+    let Ok(prov) = oauth::Provider::parse(&provider) else {
+        return redirect_302(&format!("{origin}/?auth_error=oauth_failed"));
+    };
+    if q.error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+        return redirect_302(&format!("{origin}/?auth_error=oauth_denied"));
+    }
+
+    let Some(state_str) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return redirect_302(&format!("{origin}/?auth_error=oauth_failed"));
+    };
+    let now = now_unix_secs();
+    let pending = {
+        let mut guard = state.pending_oauth_states.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        guard.remove(state_str)
+    };
+    let Some(pending) = pending.filter(|p| p.provider == prov && p.expires_at > now) else {
+        return redirect_302(&format!("{origin}/?auth_error=oauth_failed"));
+    };
+    let app_origin = &pending.origin;
+
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed"));
+    };
+    let Ok(cfg) = resolve_oauth_config(&state.ctx, prov) else {
+        return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed"));
+    };
+    if !cfg.enabled || cfg.client_id.is_empty() || cfg.client_secret.is_empty() {
+        return redirect_302(&format!("{app_origin}/?auth_error=provider_disabled"));
+    }
+
+    let ep_override = state.oauth_endpoints_override.as_ref().and_then(|m| m.get(prov.as_str()));
+    let profile = match oauth::exchange_and_fetch_profile(
+        &state.oauth_http,
+        prov,
+        &cfg.client_id,
+        &cfg.client_secret,
+        code,
+        &pending.redirect_uri,
+        &pending.code_verifier,
+        ep_override,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            if err.contains("unverified_email") {
+                return redirect_302(&format!("{app_origin}/?auth_error=unverified_email"));
+            }
+            return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed"));
+        }
+    };
+
+    if !profile.email_verified {
+        return redirect_302(&format!("{app_origin}/?auth_error=unverified_email"));
+    }
+
+    let db = &state.ctx.db;
+    let found = match db.find_user_by_identity(prov.as_str(), &profile.provider_user_id) {
+        Ok(Some(u)) => Some(u),
+        Ok(None) => match db.user_by_email(&profile.email) {
+            Ok(opt) => opt,
+            Err(_) => return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed")),
+        },
+        Err(_) => return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed")),
+    };
+
+    let user = match found {
+        Some(u) => u,
+        None => {
+            let has_users = db.has_users().unwrap_or(true);
+            let bootstrap_env =
+                state.bootstrap_owner_override.clone().or_else(|| std::env::var("CAIS_BOOTSTRAP_OWNER_EMAIL").ok());
+            if allow_oauth_bootstrap(has_users, bootstrap_env.as_deref(), &profile.email) {
+                match db.create_user_invited(
+                    &profile.email,
+                    &profile.name,
+                    "owner",
+                    "active",
+                    profile.avatar_url.as_deref(),
+                ) {
+                    Ok(u) => {
+                        let _ = db.record_audit(&u.email, "auth.oauth_bootstrap", prov.as_str(), "owner", None);
+                        u
+                    }
+                    Err(_) => return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed")),
+                }
+            } else {
+                let _ = db.record_audit(&profile.email, "auth.oauth_denied", prov.as_str(), "not_invited", None);
+                return redirect_302(&format!("{app_origin}/?auth_error=not_invited"));
+            }
+        }
+    };
+
+    if db.touch_oauth_login(user.id, Some(&profile.name), profile.avatar_url.as_deref()).is_err()
+        || db
+            .upsert_user_identity(
+                user.id,
+                prov.as_str(),
+                &profile.provider_user_id,
+                &profile.email,
+                profile.avatar_url.as_deref(),
+            )
+            .is_err()
+    {
+        return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed"));
+    }
+
+    if user.totp_enabled {
+        let Ok(challenge) = random_hex(24) else {
+            return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed"));
+        };
+        let mut guard = state.pending_2fa_challenges.lock().unwrap_or_else(|e| e.into_inner());
+        insert_bounded(
+            &mut guard,
+            challenge.clone(),
+            Pending2faChallenge {
+                user_id: user.id,
+                provider: prov.as_str().to_string(),
+                attempts: 0,
+                expires_at: now + 300,
+            },
+            now,
+            |v| v.expires_at,
+        );
+        return redirect_302(&format!(
+            "{app_origin}/#mfa_challenge={challenge}&provider={}&email={}",
+            prov.as_str(),
+            pct_encode(&user.email)
+        ));
+    }
+
+    let Ok(ticket) = random_hex(24) else {
+        return redirect_302(&format!("{app_origin}/?auth_error=oauth_failed"));
+    };
+    {
+        let mut guard = state.pending_oauth_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        insert_bounded(
+            &mut guard,
+            ticket.clone(),
+            PendingOAuthTicket { user_id: user.id, provider: prov.as_str().to_string(), expires_at: now + 60 },
+            now,
+            |v| v.expires_at,
+        );
+    }
+    redirect_302(&format!("{app_origin}/#oauth_ticket={ticket}"))
+}
+
+#[derive(Deserialize)]
+struct OAuthExchangeInput {
+    ticket: String,
+}
+
+async fn oauth_exchange(
+    State(state): State<ApiState>,
+    Json(input): Json<OAuthExchangeInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ticket = input.ticket.trim();
+    if ticket.is_empty() {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "ticket OAuth inválido ou expirado".into()));
+    }
+    let now = now_unix_secs();
+    let entry = {
+        let mut guard = state.pending_oauth_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        guard.remove(ticket)
+    };
+    let Some(item) = entry.filter(|v| v.expires_at > now) else {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "ticket OAuth inválido ou expirado".into()));
+    };
+    let Some(user) = state.ctx.db.user_by_id(item.user_id)? else {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "usuário não encontrado".into()));
+    };
+    let raw_token = issue_user_session(&state.ctx, &user)?;
+    let _ = state.ctx.db.record_audit(&user.email, "auth.oauth_login", &item.provider, "session", None);
+    Ok(Json(json!({ "token": raw_token, "user": user_payload(&state.ctx.db, &user) })))
+}
+
+#[derive(Deserialize)]
+struct TwoFactorCompleteInput {
+    challenge: String,
+    code: String,
+}
+
+async fn two_fa_complete(
+    State(state): State<ApiState>,
+    Json(input): Json<TwoFactorCompleteInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let challenge = input.challenge.trim();
+    let code = input.code.trim();
+    if challenge.is_empty() || code.is_empty() {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "desafio ou código 2FA inválido".into()));
+    }
+    let now = now_unix_secs();
+    let user_id = {
+        let mut guard = state.pending_2fa_challenges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        guard.get(challenge).map(|v| v.user_id)
+    };
+    let Some(uid) = user_id else {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "desafio 2FA inválido ou expirado".into()));
+    };
+    let Some(user) = state.ctx.db.user_by_id(uid)? else {
+        state.pending_2fa_challenges.lock().unwrap_or_else(|e| e.into_inner()).remove(challenge);
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "usuário não encontrado".into()));
+    };
+
+    let (ok, used_recovery_code) = verify_user_totp_or_recovery(&state.ctx.db, &user, code, now)?;
+    if !ok {
+        let mut guard = state.pending_2fa_challenges.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(challenge) {
+            entry.attempts = entry.attempts.saturating_add(1);
+            if entry.attempts >= 5 {
+                guard.remove(challenge);
+                return Err(ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "código 2FA inválido; desafio expirado após 5 tentativas".into(),
+                ));
+            }
+        }
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "código 2FA inválido".into()));
+    }
+
+    let consumed = {
+        let mut guard = state.pending_2fa_challenges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(challenge)
+    };
+    let Some(item) = consumed.filter(|v| v.expires_at > now) else {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "desafio 2FA inválido ou expirado".into()));
+    };
+
+    let raw_token = issue_user_session(&state.ctx, &user)?;
+    let detail = if used_recovery_code { "recovery_code" } else { "totp" };
+    let _ = state.ctx.db.record_audit(&user.email, "auth.oauth_2fa_login", &item.provider, detail, None);
+    Ok(Json(json!({
+        "token": raw_token,
+        "user": user_payload(&state.ctx.db, &user),
+        "used_recovery_code": used_recovery_code,
+    })))
+}
+
+fn require_totp_session_user(p: &Principal) -> Result<&User, ApiError> {
+    if p.is_api_token {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "gerenciamento de 2FA requer sessão interativa (não permitido via API token)".into(),
+        ));
+    }
+    p.user.as_ref().ok_or_else(|| {
+        bad("crie um usuário antes de habilitar 2FA TOTP (não disponível para admin-token legado)".into())
+    })
+}
+
 async fn totp_setup(
     State(ctx): State<Ctx>,
     Extension(p): Extension<Principal>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let Some(user) = p.user else {
-        return Err(bad("crie um usuário antes de habilitar 2FA TOTP (não disponível para admin-token legado)".into()));
-    };
+    let user = require_totp_session_user(&p)?;
+    if user.totp_enabled {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "2FA TOTP já está habilitado; desative com código válido antes de reconfigurar".into(),
+        ));
+    }
     let secret = totp::generate_secret_base32().map_err(bad)?;
     ctx.db.set_user_totp_secret(user.id, &secret)?;
     let uri = totp::otpauth_uri("Cais", &user.email, &secret);
@@ -1462,68 +2119,205 @@ async fn totp_setup(
 }
 
 #[derive(Deserialize)]
-struct TotpVerifyInput {
+struct TotpCodeInput {
     code: String,
 }
 
 async fn totp_verify(
     State(ctx): State<Ctx>,
     Extension(p): Extension<Principal>,
-    Json(input): Json<TotpVerifyInput>,
+    Json(input): Json<TotpCodeInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let Some(user) = p.user else {
-        return Err(bad("usuário inválido para 2FA TOTP".into()));
-    };
+    let user = require_totp_session_user(&p)?;
+    if user.totp_enabled {
+        return Err(ApiError(StatusCode::CONFLICT, "2FA TOTP já está habilitado".into()));
+    }
     let secret = user.totp_secret.as_deref().ok_or_else(|| bad("execute totp/setup primeiro".into()))?;
     let ok = totp::verify_totp(secret, input.code.trim(), now_unix_secs().max(0) as u64).map_err(bad)?;
     if !ok {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "código TOTP inválido".into()));
     }
     ctx.db.enable_user_totp(user.id)?;
+    let codes = totp::generate_recovery_codes(8).map_err(bad)?;
+    let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    ctx.db.replace_recovery_codes(user.id, &hashes)?;
     let _ = ctx.db.record_audit(&p.actor, "auth.totp_enable", &user.email, "", None);
-    Ok(Json(json!({ "enabled": true })))
+    Ok(Json(json!({ "enabled": true, "recovery_codes": codes })))
+}
+
+async fn totp_disable(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<TotpCodeInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user = require_totp_session_user(&p)?;
+    if !user.totp_enabled {
+        return Err(bad("2FA TOTP não está habilitado".into()));
+    }
+    let (ok, _) = verify_user_totp_or_recovery(&ctx.db, user, &input.code, now_unix_secs())?;
+    if !ok {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "código TOTP ou de recuperação inválido".into()));
+    }
+    ctx.db.disable_user_totp(user.id)?;
+    let _ = ctx.db.record_audit(&p.actor, "auth.totp_disable", &user.email, "", None);
+    Ok(Json(json!({ "enabled": false })))
+}
+
+async fn totp_recovery_regenerate(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Json(input): Json<TotpCodeInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user = require_totp_session_user(&p)?;
+    if !user.totp_enabled {
+        return Err(bad("2FA TOTP precisa estar habilitado para regenerar códigos".into()));
+    }
+    let secret = user.totp_secret.as_deref().ok_or_else(|| bad("segredo TOTP ausente".into()))?;
+    let ok = totp::verify_totp(secret, input.code.trim(), now_unix_secs().max(0) as u64).map_err(bad)?;
+    if !ok {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "código TOTP inválido".into()));
+    }
+    let codes = totp::generate_recovery_codes(8).map_err(bad)?;
+    let hashes: Vec<String> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    ctx.db.replace_recovery_codes(user.id, &hashes)?;
+    let _ = ctx.db.record_audit(&p.actor, "auth.totp_recovery_regenerate", &user.email, "", None);
+    Ok(Json(json!({ "recovery_codes": codes })))
+}
+
+fn user_summary_json(u: &User, providers: Vec<String>) -> serde_json::Value {
+    let role = rbac::normalize_role(&u.role).unwrap_or("intern");
+    json!({
+        "id": u.id,
+        "email": u.email,
+        "name": u.name,
+        "role": role,
+        "status": u.status,
+        "avatar_url": u.avatar_url,
+        "providers": providers,
+        "totp_enabled": u.totp_enabled,
+        "last_login_at": u.last_login_at,
+        "created_at": u.created_at,
+    })
 }
 
 #[derive(Deserialize)]
 struct CreateUserInput {
     email: String,
     name: String,
-    password: String,
+    password: Option<String>,
     role: Option<String>,
 }
 
-async fn list_users(State(ctx): State<Ctx>) -> Result<Json<Vec<User>>, ApiError> {
-    Ok(Json(ctx.db.users()?))
+async fn list_users(State(ctx): State<Ctx>) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let users = ctx.db.users()?;
+    let mut prov_map = ctx.db.all_user_providers_map()?;
+    let out = users
+        .into_iter()
+        .map(|u| {
+            let provs = prov_map.remove(&u.id).unwrap_or_default();
+            user_summary_json(&u, provs)
+        })
+        .collect();
+    Ok(Json(out))
 }
 
 async fn create_user(
     State(ctx): State<Ctx>,
     Extension(p): Extension<Principal>,
     Json(input): Json<CreateUserInput>,
-) -> Result<Json<User>, ApiError> {
-    if !p.can_admin() {
-        return Err(ApiError(StatusCode::FORBIDDEN, "permissão de administrador necessária".into()));
-    }
+) -> Result<Json<serde_json::Value>, ApiError> {
     let email = input.email.trim().to_ascii_lowercase();
     if !email.contains('@') || email.len() > 200 {
         return Err(bad("email inválido".into()));
     }
-    if input.password.len() < 8 {
-        return Err(bad("senha deve ter pelo menos 8 caracteres".into()));
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(bad("nome é obrigatório".into()));
     }
-    let role = input.role.as_deref().unwrap_or("admin");
-    if !matches!(role, "owner" | "admin" | "member") {
-        return Err(bad("role inválida (use owner, admin ou member)".into()));
+    let raw_role = input.role.as_deref().unwrap_or("developer");
+    let role = rbac::normalize_role(raw_role)
+        .ok_or_else(|| bad("cargo inválido (use owner, admin, developer ou intern)".into()))?;
+    if !rbac::can_manage_user(&p.role, None, role) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "permissão insuficiente para criar usuário com este cargo".into()));
     }
-    let hash = totp::hash_password(&input.password).map_err(bad)?;
-    let user = ctx.db.create_user(&email, input.name.trim(), &hash, role).map_err(|e| match e {
+    let map_conflict = |e: rusqlite::Error| match e {
         rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation => {
             ApiError(StatusCode::CONFLICT, "email já cadastrado".into())
         }
         other => other.into(),
-    })?;
+    };
+    let user = match input.password {
+        Some(pw) => {
+            if pw.len() < 8 {
+                return Err(bad("senha deve ter pelo menos 8 caracteres".into()));
+            }
+            let hash = totp::hash_password(&pw).map_err(bad)?;
+            ctx.db.create_user(&email, name, &hash, role).map_err(map_conflict)?
+        }
+        None => ctx.db.create_user_invited(&email, name, role, "invited", None).map_err(map_conflict)?,
+    };
     let _ = ctx.db.record_audit(&p.actor, "user.create", &email, role, None);
-    Ok(Json(user))
+    Ok(Json(user_summary_json(&user, Vec::new())))
+}
+
+#[derive(Deserialize)]
+struct UpdateUserInput {
+    role: Option<String>,
+    name: Option<String>,
+}
+
+async fn update_user(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Json(input): Json<UpdateUserInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target = ctx.db.user_by_id(id)?.ok_or_else(|| not_found("usuário"))?;
+    let next_role = match input.role.as_deref() {
+        Some(raw) => Some(
+            rbac::normalize_role(raw)
+                .ok_or_else(|| bad("cargo inválido (use owner, admin, developer ou intern)".into()))?,
+        ),
+        None => None,
+    };
+    if let Some(ref n) = input.name
+        && n.trim().is_empty()
+    {
+        return Err(bad("nome não pode ser vazio".into()));
+    }
+    let effective_new = next_role.unwrap_or_else(|| rbac::normalize_role(&target.role).unwrap_or("intern"));
+    if !rbac::can_manage_user(&p.role, Some(&target.role), effective_new) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "permissão insuficiente para alterar este usuário".into()));
+    }
+    if target.role == "owner" && next_role.is_some_and(|r| r != "owner") && ctx.db.count_owners()? <= 1 {
+        return Err(ApiError(StatusCode::CONFLICT, "não é possível rebaixar o último proprietário (owner)".into()));
+    }
+    let updated = ctx.db.update_user(id, next_role, input.name.as_deref())?.ok_or_else(|| not_found("usuário"))?;
+    let providers = ctx.db.providers_for_user(updated.id)?;
+    let _ = ctx.db.record_audit(&p.actor, "user.update", &updated.email, &updated.role, None);
+    Ok(Json(user_summary_json(&updated, providers)))
+}
+
+async fn delete_user(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if p.user.as_ref().is_some_and(|u| u.id == id) {
+        return Err(bad("não é possível excluir o próprio usuário autenticado".into()));
+    }
+    let target = ctx.db.user_by_id(id)?.ok_or_else(|| not_found("usuário"))?;
+    if !rbac::can_manage_user(&p.role, Some(&target.role), &target.role) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "apenas um proprietário pode excluir outro proprietário".into()));
+    }
+    if target.role == "owner" && ctx.db.count_owners()? <= 1 {
+        return Err(ApiError(StatusCode::CONFLICT, "não é possível excluir o último proprietário (owner)".into()));
+    }
+    if !ctx.db.delete_user(id)? {
+        return Err(not_found("usuário"));
+    }
+    let _ = ctx.db.record_audit(&p.actor, "user.delete", &target.email, &target.role, None);
+    Ok(Json(json!({ "deleted": true })))
 }
 
 #[derive(Deserialize)]
@@ -1533,12 +2327,16 @@ struct CreateTokenInput {
     expires_days: Option<u64>,
 }
 
+fn is_admin_caller(p: &Principal) -> bool {
+    matches!(rbac::normalize_role(&p.role), Some("owner" | "admin")) && matches!(p.scope.as_str(), "admin" | "write")
+}
+
 async fn list_tokens(
     State(ctx): State<Ctx>,
     Extension(p): Extension<Principal>,
 ) -> Result<Json<Vec<crate::db::ApiToken>>, ApiError> {
     let uid = p.user.as_ref().map(|u| u.id);
-    Ok(Json(ctx.db.api_tokens(if p.can_admin() { None } else { uid })?))
+    Ok(Json(ctx.db.api_tokens(if is_admin_caller(&p) { None } else { uid })?))
 }
 
 async fn create_token(
@@ -1550,8 +2348,8 @@ async fn create_token(
     if !matches!(scope, "read" | "deploy" | "write" | "admin") {
         return Err(bad("scope inválido (use read, deploy, write ou admin)".into()));
     }
-    if !p.can_admin() && matches!(scope, "admin" | "write") {
-        return Err(ApiError(StatusCode::FORBIDDEN, "apenas administradores emitem tokens write/admin".into()));
+    if !rbac::can_create_token_scope(&p.role, &p.scope, scope) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "permissão insuficiente para emitir token com este escopo".into()));
     }
     let user_id = match p.user {
         Some(ref u) => u.id,
@@ -1574,8 +2372,17 @@ async fn delete_token(
     Extension(p): Extension<Principal>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !p.can_admin() {
-        return Err(ApiError(StatusCode::FORBIDDEN, "permissão de administrador necessária".into()));
+    if !is_admin_caller(&p) {
+        let Some(ref u) = p.user else {
+            return Err(ApiError(StatusCode::FORBIDDEN, "permissão insuficiente".into()));
+        };
+        let own = ctx.db.api_tokens(Some(u.id))?.into_iter().any(|t| t.id == id);
+        if !own {
+            if ctx.db.api_tokens(None)?.into_iter().any(|t| t.id == id) {
+                return Err(ApiError(StatusCode::FORBIDDEN, "não é permitido remover token de outro usuário".into()));
+            }
+            return Err(not_found("token"));
+        }
     }
     if !ctx.db.delete_api_token(id)? {
         return Err(not_found("token"));
@@ -1668,9 +2475,6 @@ async fn rollback_app(
     Extension(p): Extension<Principal>,
     Path((id, dep_id)): Path<(i64, i64)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !p.can_deploy() {
-        return Err(ApiError(StatusCode::FORBIDDEN, "permissão de deploy necessária".into()));
-    }
     if ctx.db.has_active_deployment(id)? {
         return Err(ApiError(StatusCode::CONFLICT, "há um deploy ativo em andamento".into()));
     }
@@ -1760,7 +2564,7 @@ async fn terminal_ws(
     let Some(principal) = candidate.and_then(|t| resolve_bearer(&ctx, t)) else {
         return ApiError(StatusCode::UNAUTHORIZED, "token ausente ou inválido".into()).into_response();
     };
-    if !matches!(principal.scope.as_str(), "write" | "admin") {
+    if !rbac::can_terminal(&principal.role, &principal.scope) {
         return ApiError(StatusCode::FORBIDDEN, "permissão insuficiente para abrir terminal".into()).into_response();
     }
     let app = match ctx.db.app(id) {
@@ -3941,19 +4745,42 @@ async fn spa_fallback(uri: Uri) -> Response {
 }
 
 pub fn router(ctx: Ctx) -> Router {
+    router_with_oauth_override(ctx, None, None)
+}
+
+fn router_with_oauth_override(
+    ctx: Ctx,
+    oauth_endpoints_override: Option<HashMap<String, oauth::OAuthEndpoints>>,
+    bootstrap_owner_override: Option<String>,
+) -> Router {
+    let oauth_http =
+        reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_else(|_| reqwest::Client::new());
     let state = ApiState {
         ctx: ctx.clone(),
         hook_slots: Arc::new(Semaphore::new(HOOK_GLOBAL_MAX)),
         hook_ip_slots: IpConnLimiter::new(HOOK_PER_IP_MAX),
         pending_gh_states: Arc::new(Mutex::new(HashMap::new())),
         cf_jwks: Arc::new(OnceLock::new()),
+        oauth_http,
+        oauth_endpoints_override,
+        bootstrap_owner_override,
+        pending_oauth_states: Arc::new(Mutex::new(HashMap::new())),
+        pending_oauth_tickets: Arc::new(Mutex::new(HashMap::new())),
+        pending_2fa_challenges: Arc::new(Mutex::new(HashMap::new())),
+        login_totp_failures: Arc::new(Mutex::new(HashMap::new())),
     };
     let api = Router::new()
         .route("/auth/me", get(auth_me))
         .route("/auth/logout", post(auth_logout))
         .route("/auth/totp/setup", post(totp_setup))
         .route("/auth/totp/verify", post(totp_verify))
+        .route("/auth/totp/disable", post(totp_disable))
+        .route("/auth/totp/recovery-codes/regenerate", post(totp_recovery_regenerate))
+        .route("/auth/oauth/config", get(get_oauth_config))
+        .route("/auth/oauth/config/{provider}", put(put_oauth_config))
+        .route("/rbac/matrix", get(rbac_matrix))
         .route("/users", get(list_users).post(create_user))
+        .route("/users/{id}", patch(update_user).delete(delete_user))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(delete_token))
         .route("/audit", get(list_audit_logs))
@@ -4039,8 +4866,13 @@ pub fn router(ctx: Ctx) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/status", get(status_page))
-        // Login, GitHub App callback (state nonce) e terminal WebSocket tratam auth própria.
+        // Login, OAuth2 passwordless, GitHub App callback (state nonce) e terminal WebSocket tratam auth própria.
+        .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/oauth/{provider}/start", get(oauth_start))
+        .route("/api/auth/oauth/{provider}/callback", get(oauth_callback))
+        .route("/api/auth/oauth/exchange", post(oauth_exchange))
+        .route("/api/auth/2fa/complete", post(two_fa_complete))
         .route("/api/integrations/github/callback", get(github_callback))
         .route("/api/apps/{id}/terminal", get(terminal_ws))
         .route("/mcp", post(mcp_endpoint).route_layer(middleware::from_fn_with_state(state.clone(), auth)))
@@ -5680,5 +6512,830 @@ GlvqZdKBzKerbVBRqaVezOeV
             req_raw(addr, "GET", "/api/apps", &[("cf-access-jwt-assertion", &unknown)], &[]).await.0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    async fn spawn_api_with_oauth_and_bootstrap(
+        overrides: HashMap<String, oauth::OAuthEndpoints>,
+        bootstrap_owner: Option<String>,
+    ) -> (SocketAddr, Ctx, tokio::sync::watch::Sender<bool>) {
+        let db = Db::open(":memory:").unwrap();
+        let hash = token_hash(ADMIN_TOKEN);
+        db.set_setting(TOKEN_HASH_KEY, &hash).unwrap();
+        let (ctx, shutdown_tx) = deploy::test_ctx(db, std::env::temp_dir());
+        *ctx.admin_token_hash.write().unwrap() = Some(hash);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_oauth_override(ctx.clone(), Some(overrides), bootstrap_owner);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        (addr, ctx, shutdown_tx)
+    }
+
+    async fn spawn_api_with_oauth(
+        overrides: HashMap<String, oauth::OAuthEndpoints>,
+    ) -> (SocketAddr, Ctx, tokio::sync::watch::Sender<bool>) {
+        spawn_api_with_oauth_and_bootstrap(overrides, None).await
+    }
+
+    async fn req_headers(addr: SocketAddr, method: &str, path: &str) -> (StatusCode, HeaderMap, String) {
+        let client: HyperClient<HttpConnector, Full<Bytes>> =
+            HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let req = hyper::Request::builder()
+            .method(method)
+            .uri(format!("http://{addr}{path}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let res = client.request(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let raw = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    fn extract_query_param(url: &str, key: &str) -> Option<String> {
+        let query = url.split('?').nth(1)?.split('#').next()?;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return Some(v.to_string());
+            }
+        }
+        None
+    }
+
+    fn extract_fragment_param(url: &str, key: &str) -> Option<String> {
+        let frag = url.split('#').nth(1)?;
+        for pair in frag.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return Some(v.to_string());
+            }
+        }
+        None
+    }
+
+    #[derive(Clone)]
+    struct MockOAuthState {
+        gh_emails: Arc<Mutex<serde_json::Value>>,
+        google_userinfo: Arc<Mutex<serde_json::Value>>,
+        seen_verifiers: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn spawn_mock_oauth_server(st: MockOAuthState) -> String {
+        use axum::extract::Form;
+        use axum::routing::{get as ax_get, post as ax_post};
+        use axum::{Json as AxJson, Router as AxRouter};
+
+        let app = AxRouter::new()
+            .route(
+                "/token",
+                ax_post(|State(s): State<MockOAuthState>, Form(form): Form<HashMap<String, String>>| async move {
+                    if let Some(v) = form.get("code_verifier") {
+                        s.seen_verifiers.lock().unwrap().push(v.clone());
+                    }
+                    let code = form.get("code").map(String::as_str).unwrap_or("");
+                    if code == "bad-code" {
+                        return (StatusCode::BAD_REQUEST, AxJson(json!({ "error": "invalid_grant" })));
+                    }
+                    (StatusCode::OK, AxJson(json!({ "access_token": format!("tok-{code}"), "token_type": "bearer" })))
+                }),
+            )
+            .route(
+                "/gh/user",
+                ax_get(|| async move {
+                    AxJson(json!({
+                        "id": 424242,
+                        "login": "octo-owner",
+                        "name": "Octo Owner",
+                        "avatar_url": "https://avatars.example.com/octo.png"
+                    }))
+                }),
+            )
+            .route(
+                "/gh/emails",
+                ax_get(|State(s): State<MockOAuthState>| async move { AxJson(s.gh_emails.lock().unwrap().clone()) }),
+            )
+            .route(
+                "/google/userinfo",
+                ax_get(
+                    |State(s): State<MockOAuthState>| async move { AxJson(s.google_userinfo.lock().unwrap().clone()) },
+                ),
+            )
+            .with_state(st);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn oauth_env_fallback_and_public_origin_normalization_work() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "127.0.0.1:8700".parse().unwrap());
+        assert_eq!(public_origin_from(None, None, &h), "http://127.0.0.1:8700");
+        assert_eq!(
+            public_origin_from(Some("https://painel.exemplo.com/extra/path/"), Some("hook.exemplo.com"), &h),
+            "https://painel.exemplo.com"
+        );
+        assert_eq!(public_origin_from(None, Some("hook.exemplo.com"), &h), "https://hook.exemplo.com");
+
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        h.insert(header::HOST, "cais.local".parse().unwrap());
+        assert_eq!(public_origin_from(None, None, &h), "https://cais.local");
+
+        let from_env = resolve_oauth_config_from(oauth::Provider::Github, None, Some("env-cid"), Some("env-sec"));
+        assert!(from_env.enabled);
+        assert!(from_env.from_env);
+        assert!(from_env.has_client_secret);
+        assert_eq!(from_env.client_id, "env-cid");
+    }
+
+    #[tokio::test]
+    async fn oauth_github_google_bootstrap_2fa_and_recovery_codes_flow() {
+        let mock_state = MockOAuthState {
+            gh_emails: Arc::new(Mutex::new(json!([
+                { "email": "owner@empresa.com", "primary": true, "verified": true }
+            ]))),
+            google_userinfo: Arc::new(Mutex::new(json!({
+                "sub": "google-dev-1",
+                "email": "dev@empresa.com",
+                "email_verified": true,
+                "name": "Dev Google",
+                "picture": "https://img.example.com/dev.png"
+            }))),
+            seen_verifiers: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mock_base = spawn_mock_oauth_server(mock_state.clone()).await;
+        let overrides = HashMap::from([
+            (
+                "github".to_string(),
+                oauth::OAuthEndpoints {
+                    auth_url: format!("{mock_base}/gh/auth"),
+                    token_url: format!("{mock_base}/token"),
+                    user_url: format!("{mock_base}/gh/user"),
+                    emails_url: Some(format!("{mock_base}/gh/emails")),
+                },
+            ),
+            (
+                "google".to_string(),
+                oauth::OAuthEndpoints {
+                    auth_url: format!("{mock_base}/gg/auth"),
+                    token_url: format!("{mock_base}/token"),
+                    user_url: format!("{mock_base}/google/userinfo"),
+                    emails_url: None,
+                },
+            ),
+        ]);
+        let (addr, ctx, _tx) = spawn_api_with_oauth(overrides).await;
+
+        // 1) Legacy admin@local em /api/auth/me e rejeição em /api/auth/totp/setup.
+        let (s_me_leg, me_leg) = req_json(addr, "GET", "/api/auth/me", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_me_leg, StatusCode::OK);
+        assert_eq!(me_leg["user"]["is_legacy_token"], true);
+        assert_eq!(me_leg["user"]["role"], "owner");
+        assert_eq!(me_leg["user"]["status"], "active");
+        assert_eq!(me_leg["user"]["providers"], json!([]));
+        assert_eq!(me_leg["user"]["recovery_codes_remaining"], 0);
+        assert!(me_leg["user"]["permissions"]["apps"].as_array().unwrap().contains(&json!("delete")));
+        assert_eq!(
+            req_json(addr, "POST", "/api/auth/totp/setup", Some(ADMIN_TOKEN), None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // 2) Estado inicial dos provedores e validação de configuração OAuth.
+        let (s_prov, prov0) = req_json(addr, "GET", "/api/auth/providers", None, None).await;
+        assert_eq!((s_prov, prov0), (StatusCode::OK, json!({ "github": false, "google": false, "has_users": false })));
+
+        let (s_start_dis, hdr_dis, _) = req_headers(addr, "GET", "/api/auth/oauth/github/start").await;
+        assert_eq!(s_start_dis, StatusCode::FOUND);
+        assert!(hdr_dis.get(header::LOCATION).unwrap().to_str().unwrap().ends_with("/?auth_error=provider_disabled"));
+
+        assert_eq!(
+            req_json(
+                addr,
+                "PUT",
+                "/api/auth/oauth/config/github",
+                Some(ADMIN_TOKEN),
+                Some(json!({ "enabled": true, "client_id": "gh-cid" })),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (s_cfg_gh, cfg_gh) = req_json(
+            addr,
+            "PUT",
+            "/api/auth/oauth/config/github",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "enabled": true, "client_id": "gh-cid", "client_secret": "gh-super-secret" })),
+        )
+        .await;
+        assert_eq!(s_cfg_gh, StatusCode::OK, "{cfg_gh}");
+        assert_eq!(cfg_gh["has_client_secret"], true);
+        assert_eq!(cfg_gh["from_env"], false);
+        assert!(cfg_gh.get("client_secret").is_none());
+
+        // Preserva secret existente quando client_secret é omitido.
+        let (s_cfg_gh2, cfg_gh2) = req_json(
+            addr,
+            "PUT",
+            "/api/auth/oauth/config/github",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "enabled": true, "client_id": "gh-cid-2" })),
+        )
+        .await;
+        assert_eq!(s_cfg_gh2, StatusCode::OK);
+        assert_eq!(cfg_gh2["has_client_secret"], true);
+
+        let (s_get_cfg, get_cfg) = req_json(addr, "GET", "/api/auth/oauth/config", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_get_cfg, StatusCode::OK);
+        assert_eq!(get_cfg["providers"].as_array().unwrap().len(), 2);
+        assert!(!serde_json::to_string(&get_cfg).unwrap().contains("gh-super-secret"));
+
+        // 3) Fluxo GitHub: erro oauth_denied, state inválido, e bootstrap do 1º owner sem session token na URL.
+        let (s_err, hdr_err, _) = req_headers(addr, "GET", "/api/auth/oauth/github/callback?error=access_denied").await;
+        assert_eq!(s_err, StatusCode::FOUND);
+        assert!(hdr_err.get(header::LOCATION).unwrap().to_str().unwrap().ends_with("/?auth_error=oauth_denied"));
+
+        let (s_badst, hdr_badst, _) =
+            req_headers(addr, "GET", "/api/auth/oauth/github/callback?code=c1&state=invalido").await;
+        assert_eq!(s_badst, StatusCode::FOUND);
+        assert!(hdr_badst.get(header::LOCATION).unwrap().to_str().unwrap().ends_with("/?auth_error=oauth_failed"));
+
+        let (s_start, hdr_start, _) = req_headers(addr, "GET", "/api/auth/oauth/github/start").await;
+        assert_eq!(s_start, StatusCode::FOUND);
+        let auth_loc = hdr_start.get(header::LOCATION).unwrap().to_str().unwrap();
+        assert!(auth_loc.contains("code_challenge_method=S256"), "{auth_loc}");
+        let st_gh = extract_query_param(auth_loc, "state").unwrap();
+
+        let (s_cb, hdr_cb, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/github/callback?code=gh1&state={st_gh}")).await;
+        assert_eq!(s_cb, StatusCode::FOUND);
+        let cb_loc = hdr_cb.get(header::LOCATION).unwrap().to_str().unwrap();
+        assert!(!cb_loc.contains("cais_sess_"), "session token nunca pode ir na URL");
+        let ticket = extract_fragment_param(cb_loc, "oauth_ticket").unwrap();
+
+        // Troca ticket single-use por sessão.
+        let (s_ex, ex_body) =
+            req_json(addr, "POST", "/api/auth/oauth/exchange", None, Some(json!({ "ticket": ticket }))).await;
+        assert_eq!(s_ex, StatusCode::OK, "{ex_body}");
+        let owner_sess = ex_body["token"].as_str().unwrap().to_string();
+        assert_eq!(ex_body["user"]["role"], "owner");
+        assert_eq!(ex_body["user"]["status"], "active");
+        assert_eq!(ex_body["user"]["providers"], json!(["github"]));
+        assert!(!mock_state.seen_verifiers.lock().unwrap().is_empty());
+
+        // Reuso do ticket falha com 401.
+        assert_eq!(
+            req_json(addr, "POST", "/api/auth/oauth/exchange", None, Some(json!({ "ticket": ticket }))).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 4) Google OAuth: não convidado (not_invited), e-mail não verificado (unverified_email) e convite ativado.
+        assert_eq!(
+            req_json(
+                addr,
+                "PUT",
+                "/api/auth/oauth/config/google",
+                Some(&owner_sess),
+                Some(json!({ "enabled": true, "client_id": "gg-cid", "client_secret": "gg-sec" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Não convidado -> not_invited + audit.
+        let (_, hdr_g1, _) = req_headers(addr, "GET", "/api/auth/oauth/google/start").await;
+        let st_g1 = extract_query_param(hdr_g1.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (s_gcb1, hdr_gcb1, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/google/callback?code=g1&state={st_g1}")).await;
+        assert_eq!(s_gcb1, StatusCode::FOUND);
+        assert!(hdr_gcb1.get(header::LOCATION).unwrap().to_str().unwrap().ends_with("/?auth_error=not_invited"));
+        assert!(ctx.db.audit_logs(20).unwrap().iter().any(|a| a.action == "auth.oauth_denied"));
+
+        // E-mail não verificado -> unverified_email.
+        *mock_state.google_userinfo.lock().unwrap() = json!({
+            "sub": "google-dev-1",
+            "email": "dev@empresa.com",
+            "email_verified": false,
+            "name": "Dev Unverified"
+        });
+        let (_, hdr_g2, _) = req_headers(addr, "GET", "/api/auth/oauth/google/start").await;
+        let st_g2 = extract_query_param(hdr_g2.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (_, hdr_gcb2, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/google/callback?code=g2&state={st_g2}")).await;
+        assert!(hdr_gcb2.get(header::LOCATION).unwrap().to_str().unwrap().ends_with("/?auth_error=unverified_email"));
+
+        // Convida dev sem senha -> ativa no login Google.
+        let (s_inv, inv_u) = req_json(
+            addr,
+            "POST",
+            "/api/users",
+            Some(&owner_sess),
+            Some(json!({ "email": "dev@empresa.com", "name": "Dev", "role": "developer" })),
+        )
+        .await;
+        assert_eq!(s_inv, StatusCode::OK, "{inv_u}");
+        assert_eq!(inv_u["status"], "invited");
+
+        // Conta convidada sem senha nunca aceita login por senha.
+        assert_eq!(
+            req_json(
+                addr,
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(json!({ "email": "dev@empresa.com", "password": "" })),
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        *mock_state.google_userinfo.lock().unwrap() = json!({
+            "sub": "google-dev-1",
+            "email": "dev@empresa.com",
+            "email_verified": true,
+            "name": "Dev Google",
+            "picture": "https://img.example.com/dev.png"
+        });
+        let (_, hdr_g3, _) = req_headers(addr, "GET", "/api/auth/oauth/google/start").await;
+        let st_g3 = extract_query_param(hdr_g3.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (_, hdr_gcb3, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/google/callback?code=g3&state={st_g3}")).await;
+        let t_dev =
+            extract_fragment_param(hdr_gcb3.get(header::LOCATION).unwrap().to_str().unwrap(), "oauth_ticket").unwrap();
+        let (s_ex_dev, ex_dev) =
+            req_json(addr, "POST", "/api/auth/oauth/exchange", None, Some(json!({ "ticket": t_dev }))).await;
+        assert_eq!(s_ex_dev, StatusCode::OK);
+        let dev_sess = ex_dev["token"].as_str().unwrap().to_string();
+        assert_eq!(ex_dev["user"]["status"], "active");
+        assert_eq!(ex_dev["user"]["providers"], json!(["google"]));
+        assert_eq!(ex_dev["user"]["role"], "developer");
+
+        // 5) 2FA TOTP completo + 8 recovery codes + challenge pós-OAuth + bloqueio após 5 tentativas + regenerate + disable.
+        let (s_set, setup_v) = req_json(addr, "POST", "/api/auth/totp/setup", Some(&dev_sess), None).await;
+        assert_eq!(s_set, StatusCode::OK);
+        let secret = setup_v["secret"].as_str().unwrap().to_string();
+        let code = totp::totp_at(&secret, now_unix_secs().max(0) as u64).unwrap();
+        let (s_ver, ver_v) =
+            req_json(addr, "POST", "/api/auth/totp/verify", Some(&dev_sess), Some(json!({ "code": code }))).await;
+        assert_eq!(s_ver, StatusCode::OK, "{ver_v}");
+        assert_eq!(ver_v["enabled"], true);
+        let rec_codes: Vec<String> =
+            ver_v["recovery_codes"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(rec_codes.len(), 8);
+
+        let (_, dev_me) = req_json(addr, "GET", "/api/auth/me", Some(&dev_sess), None).await;
+        assert_eq!(dev_me["user"]["totp_enabled"], true);
+        assert_eq!(dev_me["user"]["recovery_codes_remaining"], 8);
+
+        // Novo login Google exige #mfa_challenge=... e bloqueia após 5 tentativas erradas.
+        let (_, hdr_mfa1, _) = req_headers(addr, "GET", "/api/auth/oauth/google/start").await;
+        let st_mfa1 = extract_query_param(hdr_mfa1.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (_, hdr_mcb1, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/google/callback?code=g4&state={st_mfa1}")).await;
+        let mcb1_loc = hdr_mcb1.get(header::LOCATION).unwrap().to_str().unwrap();
+        let ch1 = extract_fragment_param(mcb1_loc, "mfa_challenge").unwrap();
+        assert_eq!(extract_fragment_param(mcb1_loc, "provider").as_deref(), Some("google"));
+        assert_eq!(extract_fragment_param(mcb1_loc, "email").as_deref(), Some("dev%40empresa.com"));
+
+        for _ in 0..5 {
+            assert_eq!(
+                req_json(
+                    addr,
+                    "POST",
+                    "/api/auth/2fa/complete",
+                    None,
+                    Some(json!({ "challenge": ch1, "code": "000000" })),
+                )
+                .await
+                .0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // Mesmo com código válido agora, challenge já foi invalidado na 5ª tentativa.
+        let valid_totp = totp::totp_at(&secret, now_unix_secs().max(0) as u64).unwrap();
+        assert_eq!(
+            req_json(
+                addr,
+                "POST",
+                "/api/auth/2fa/complete",
+                None,
+                Some(json!({ "challenge": ch1, "code": valid_totp })),
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Novo challenge: completar com recovery code (sem hífen/minúsculo) consome 1 código.
+        let (_, hdr_mfa2, _) = req_headers(addr, "GET", "/api/auth/oauth/google/start").await;
+        let st_mfa2 = extract_query_param(hdr_mfa2.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (_, hdr_mcb2, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/google/callback?code=g5&state={st_mfa2}")).await;
+        let ch2 =
+            extract_fragment_param(hdr_mcb2.get(header::LOCATION).unwrap().to_str().unwrap(), "mfa_challenge").unwrap();
+        let raw_rec = rec_codes[0].replace('-', "").to_ascii_lowercase();
+        let (s_rec_ok, rec_ok) =
+            req_json(addr, "POST", "/api/auth/2fa/complete", None, Some(json!({ "challenge": ch2, "code": raw_rec })))
+                .await;
+        assert_eq!(s_rec_ok, StatusCode::OK, "{rec_ok}");
+        assert_eq!(rec_ok["used_recovery_code"], true);
+        assert_eq!(rec_ok["user"]["recovery_codes_remaining"], 7);
+
+        // Regenerate com TOTP atual restaura para 8 códigos novos e invalida os antigos.
+        let totp_regen = totp::totp_at(&secret, now_unix_secs().max(0) as u64).unwrap();
+        let (s_reg, reg_v) = req_json(
+            addr,
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&dev_sess),
+            Some(json!({ "code": totp_regen })),
+        )
+        .await;
+        assert_eq!(s_reg, StatusCode::OK, "{reg_v}");
+        let new_codes: Vec<String> =
+            reg_v["recovery_codes"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(new_codes.len(), 8);
+        assert_ne!(new_codes, rec_codes);
+
+        // Desativa 2FA usando um dos novos recovery codes.
+        let (s_dis, dis_v) =
+            req_json(addr, "POST", "/api/auth/totp/disable", Some(&dev_sess), Some(json!({ "code": new_codes[0] })))
+                .await;
+        assert_eq!((s_dis, dis_v), (StatusCode::OK, json!({ "enabled": false })));
+        let (_, dev_me2) = req_json(addr, "GET", "/api/auth/me", Some(&dev_sess), None).await;
+        assert_eq!(dev_me2["user"]["totp_enabled"], false);
+        assert_eq!(dev_me2["user"]["recovery_codes_remaining"], 0);
+    }
+
+    #[tokio::test]
+    async fn member_crud_last_owner_protection_and_full_rbac_work() {
+        let (addr, ctx, _tx) = spawn_api().await;
+
+        let make_user = |email: &str, name: &str, role: &str| {
+            let u = ctx.db.create_user_invited(email, name, role, "active", None).unwrap();
+            let raw = format!("cais_sess_test_{}", u.id);
+            ctx.db.create_session(u.id, &token_hash(&raw), now_unix_secs() + 86_400).unwrap();
+            (u.id, raw)
+        };
+
+        let (owner1_id, owner1_tok) = make_user("owner1@cais.local", "Owner 1", "owner");
+        let (admin_id, admin_tok) = make_user("admin@cais.local", "Admin", "admin");
+        let (_dev_id, dev_tok) = make_user("dev@cais.local", "Dev", "developer");
+        let (_intern_id, intern_tok) = make_user("intern@cais.local", "Intern", "intern");
+
+        // 1) GET /api/rbac/matrix acessível a todos os cargos autenticados.
+        for tok in [&owner1_tok, &admin_tok, &dev_tok, &intern_tok] {
+            let (s, mat) = req_json(addr, "GET", "/api/rbac/matrix", Some(tok), None).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(mat["roles"].as_array().unwrap().len(), 4);
+            assert_eq!(mat["resources"].as_array().unwrap().len(), 16);
+        }
+
+        // 2) CRUD de membros e proteções ao owner + autoexclusão.
+        let (s_list, list_v) = req_json(addr, "GET", "/api/users", Some(&admin_tok), None).await;
+        assert_eq!(s_list, StatusCode::OK);
+        assert_eq!(list_v.as_array().unwrap().len(), 4);
+
+        // Admin não cria owner, não altera owner e não exclui owner.
+        assert_eq!(
+            req_json(
+                addr,
+                "POST",
+                "/api/users",
+                Some(&admin_tok),
+                Some(json!({ "email": "o2@cais.local", "name": "O2", "role": "owner" })),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            req_json(
+                addr,
+                "PATCH",
+                &format!("/api/users/{owner1_id}"),
+                Some(&admin_tok),
+                Some(json!({ "role": "admin" }))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/users/{owner1_id}"), Some(&admin_tok), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Admin não pode se autoexcluir (400).
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/users/{admin_id}"), Some(&admin_tok), None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Único owner não pode ser rebaixado (409).
+        assert_eq!(
+            req_json(
+                addr,
+                "PATCH",
+                &format!("/api/users/{owner1_id}"),
+                Some(&owner1_tok),
+                Some(json!({ "role": "admin" }))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        // Owner cria segundo owner -> agora pode rebaixar ou excluir o segundo owner, mantendo proteção no último.
+        let (s_o2, o2) = req_json(
+            addr,
+            "POST",
+            "/api/users",
+            Some(&owner1_tok),
+            Some(json!({ "email": "owner2@cais.local", "name": "Owner 2", "role": "owner" })),
+        )
+        .await;
+        assert_eq!(s_o2, StatusCode::OK);
+        let o2_id = o2["id"].as_i64().unwrap();
+        let (s_patch, patched) = req_json(
+            addr,
+            "PATCH",
+            &format!("/api/users/{o2_id}"),
+            Some(&owner1_tok),
+            Some(json!({ "role": "developer", "name": "Dev 2" })),
+        )
+        .await;
+        assert_eq!(s_patch, StatusCode::OK);
+        assert_eq!(patched["role"], "developer");
+        assert_eq!(patched["name"], "Dev 2");
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/users/{o2_id}"), Some(&admin_tok), None).await.0,
+            StatusCode::OK
+        );
+
+        // 3) RBAC CRUD completo HTTP para intern, developer, admin e owner.
+        let (s_app, created_app) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(&dev_tok),
+            Some(json!({ "name": "rbac-app", "image": "nginx:alpine", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s_app, StatusCode::OK, "{created_app}");
+        let app_id = created_app["id"].as_i64().unwrap();
+
+        // Developer lê integrações/segredos, edita app/env, mas não deleta app, não lê users/audit/oauth/settings e só cria tokens read/deploy.
+        assert_eq!(req_json(addr, "GET", "/api/integrations", Some(&dev_tok), None).await.0, StatusCode::OK);
+        assert_eq!(req_json(addr, "GET", "/api/secrets/providers", Some(&dev_tok), None).await.0, StatusCode::OK);
+        assert_eq!(
+            req_json(
+                addr,
+                "PATCH",
+                &format!("/api/apps/{app_id}/env"),
+                Some(&dev_tok),
+                Some(json!({ "set": { "A": "1" }, "unset": [] }))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        for (m, p) in [
+            ("DELETE", format!("/api/apps/{app_id}")),
+            ("DELETE", "/api/databases/1".into()),
+            ("POST", "/api/backups/targets".into()),
+            ("GET", "/api/users".into()),
+            ("GET", "/api/audit".into()),
+            ("GET", "/api/auth/oauth/config".into()),
+            ("GET", "/api/settings".into()),
+            ("POST", "/api/cleanup".into()),
+        ] {
+            assert_eq!(
+                req_json(addr, m, &p, Some(&dev_tok), Some(json!({}))).await.0,
+                StatusCode::FORBIDDEN,
+                "dev {m} {p}"
+            );
+        }
+
+        // Token ownership para developer: cria read/deploy, falha write/admin, não deleta token do owner.
+        let (s_adm_tk, adm_tk) = req_json(
+            addr,
+            "POST",
+            "/api/tokens",
+            Some(&owner1_tok),
+            Some(json!({ "name": "owner-tk", "scope": "admin" })),
+        )
+        .await;
+        assert_eq!(s_adm_tk, StatusCode::OK);
+        let owner_tk_id = adm_tk["record"]["id"].as_i64().unwrap();
+
+        assert_eq!(
+            req_json(addr, "POST", "/api/tokens", Some(&dev_tok), Some(json!({ "name": "bad", "scope": "admin" })))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (s_dev_tk, dev_tk_res) =
+            req_json(addr, "POST", "/api/tokens", Some(&dev_tok), Some(json!({ "name": "ci-dev", "scope": "deploy" })))
+                .await;
+        assert_eq!(s_dev_tk, StatusCode::OK);
+        let dev_tk_id = dev_tk_res["record"]["id"].as_i64().unwrap();
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/tokens/{owner_tk_id}"), Some(&dev_tok), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/tokens/{dev_tk_id}"), Some(&dev_tok), None).await.0,
+            StatusCode::OK
+        );
+
+        // Intern: lê apps/databases/metrics, configura próprio 2FA, bloqueado em terminal, tokens, integrações, users e qualquer escrita infra.
+        for p in [
+            "/api/apps",
+            "/api/databases",
+            "/api/templates",
+            "/api/backups/runs",
+            "/api/notifications",
+            "/api/uptime",
+            "/api/metrics/host",
+        ] {
+            assert_eq!(req_json(addr, "GET", p, Some(&intern_tok), None).await.0, StatusCode::OK, "intern GET {p}");
+        }
+        assert_eq!(req_json(addr, "POST", "/api/auth/totp/setup", Some(&intern_tok), None).await.0, StatusCode::OK);
+        for (m, p) in [
+            ("GET", format!("/api/apps/{app_id}/terminal")),
+            ("GET", "/api/integrations".into()),
+            ("GET", "/api/secrets/providers".into()),
+            ("GET", "/api/tokens".into()),
+            ("GET", "/api/users".into()),
+            ("GET", "/api/audit".into()),
+            ("GET", "/api/auth/oauth/config".into()),
+            ("POST", "/api/apps".into()),
+            ("DELETE", format!("/api/apps/{app_id}")),
+        ] {
+            assert_eq!(
+                req_json(addr, m, &p, Some(&intern_tok), if m == "POST" { Some(json!({})) } else { None }).await.0,
+                StatusCode::FORBIDDEN,
+                "intern {m} {p}"
+            );
+        }
+
+        // Owner e Admin acessam rotas administrativas e podem deletar app (202 Accepted).
+        assert_eq!(req_json(addr, "GET", "/api/audit", Some(&owner1_tok), None).await.0, StatusCode::OK);
+        assert_eq!(req_json(addr, "GET", "/api/auth/oauth/config", Some(&admin_tok), None).await.0, StatusCode::OK);
+        assert_eq!(
+            req_json(addr, "PUT", "/api/settings", Some(&admin_tok), Some(json!({ "language": "pt-BR" }))).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            req_json(addr, "DELETE", &format!("/api/apps/{app_id}"), Some(&admin_tok), None).await.0,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(req_json(addr, "POST", "/api/auth/logout", Some(&intern_tok), None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn security_2fa_setup_conflict_api_token_blocks_and_bootstrap_email_work() {
+        // 1) Regra pura de CAIS_BOOTSTRAP_OWNER_EMAIL (quando definido, só o e-mail esperado faz bootstrap mesmo com !has_users).
+        assert!(allow_oauth_bootstrap(false, None, "a@x.com"));
+        assert!(!allow_oauth_bootstrap(true, None, "a@x.com"));
+        assert!(!allow_oauth_bootstrap(false, Some("chefe@empresa.com"), "intruso@empresa.com"));
+        assert!(allow_oauth_bootstrap(false, Some("Chefe@Empresa.com"), "chefe@empresa.com"));
+        assert!(allow_oauth_bootstrap(true, Some("chefe@empresa.com"), "chefe@empresa.com"));
+
+        // 2) Fluxo HTTP com CAIS_BOOTSTRAP_OWNER_EMAIL ativo: bloqueia estranho mesmo com banco vazio e promove dono esperado.
+        let mock_state = MockOAuthState {
+            gh_emails: Arc::new(Mutex::new(json!([
+                { "email": "intruso@empresa.com", "primary": true, "verified": true }
+            ]))),
+            google_userinfo: Arc::new(Mutex::new(json!({}))),
+            seen_verifiers: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mock_base = spawn_mock_oauth_server(mock_state.clone()).await;
+        let overrides = HashMap::from([(
+            "github".to_string(),
+            oauth::OAuthEndpoints {
+                auth_url: format!("{mock_base}/gh/auth"),
+                token_url: format!("{mock_base}/token"),
+                user_url: format!("{mock_base}/gh/user"),
+                emails_url: Some(format!("{mock_base}/gh/emails")),
+            },
+        )]);
+        let (addr, ctx, _tx) =
+            spawn_api_with_oauth_and_bootstrap(overrides, Some("chefe@empresa.com".to_string())).await;
+
+        assert_eq!(
+            req_json(
+                addr,
+                "PUT",
+                "/api/auth/oauth/config/github",
+                Some(ADMIN_TOKEN),
+                Some(json!({ "enabled": true, "client_id": "cid", "client_secret": "csec" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Banco sem usuários, mas e-mail diferente do bootstrap -> not_invited.
+        let (_, hdr_s1, _) = req_headers(addr, "GET", "/api/auth/oauth/github/start").await;
+        let st1 = extract_query_param(hdr_s1.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (s_cb1, hdr_cb1, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/github/callback?code=c1&state={st1}")).await;
+        assert_eq!(s_cb1, StatusCode::FOUND);
+        assert!(hdr_cb1.get(header::LOCATION).unwrap().to_str().unwrap().ends_with("/?auth_error=not_invited"));
+        assert!(!ctx.db.has_users().unwrap());
+
+        // Agora e-mail igual a CAIS_BOOTSTRAP_OWNER_EMAIL -> cria owner via bootstrap.
+        *mock_state.gh_emails.lock().unwrap() = json!([
+            { "email": "chefe@empresa.com", "primary": true, "verified": true }
+        ]);
+        let (_, hdr_s2, _) = req_headers(addr, "GET", "/api/auth/oauth/github/start").await;
+        let st2 = extract_query_param(hdr_s2.get(header::LOCATION).unwrap().to_str().unwrap(), "state").unwrap();
+        let (_, hdr_cb2, _) =
+            req_headers(addr, "GET", &format!("/api/auth/oauth/github/callback?code=c2&state={st2}")).await;
+        let ticket =
+            extract_fragment_param(hdr_cb2.get(header::LOCATION).unwrap().to_str().unwrap(), "oauth_ticket").unwrap();
+        let (s_ex, ex) =
+            req_json(addr, "POST", "/api/auth/oauth/exchange", None, Some(json!({ "ticket": ticket }))).await;
+        assert_eq!(s_ex, StatusCode::OK);
+        assert_eq!(ex["user"]["role"], "owner");
+        let owner_sess = ex["token"].as_str().unwrap().to_string();
+
+        // 3) API tokens (read e admin) NÃO podem chamar /api/auth/totp/* (403 Forbidden), enquanto sessão do usuário pode.
+        let (_, tk_ro_v) =
+            req_json(addr, "POST", "/api/tokens", Some(&owner_sess), Some(json!({ "name": "ro", "scope": "read" })))
+                .await;
+        let (_, tk_adm_v) =
+            req_json(addr, "POST", "/api/tokens", Some(&owner_sess), Some(json!({ "name": "adm", "scope": "admin" })))
+                .await;
+        let ro_tok = tk_ro_v["token"].as_str().unwrap();
+        let adm_tok = tk_adm_v["token"].as_str().unwrap();
+
+        for tok in [ro_tok, adm_tok] {
+            for path in [
+                "/api/auth/totp/setup",
+                "/api/auth/totp/verify",
+                "/api/auth/totp/disable",
+                "/api/auth/totp/recovery-codes/regenerate",
+            ] {
+                assert_eq!(
+                    req_json(addr, "POST", path, Some(tok), Some(json!({ "code": "000000" }))).await.0,
+                    StatusCode::FORBIDDEN,
+                    "API token não pode acessar {path}"
+                );
+            }
+        }
+
+        // 4) POST /api/auth/totp/setup retorna 409 Conflict se 2FA já estiver ativo e preserva o 2FA ativo.
+        let (s_set, setup_v) = req_json(addr, "POST", "/api/auth/totp/setup", Some(&owner_sess), None).await;
+        assert_eq!(s_set, StatusCode::OK);
+        let secret = setup_v["secret"].as_str().unwrap().to_string();
+        let code = totp::totp_at(&secret, now_unix_secs().max(0) as u64).unwrap();
+        assert_eq!(
+            req_json(addr, "POST", "/api/auth/totp/verify", Some(&owner_sess), Some(json!({ "code": code }))).await.0,
+            StatusCode::OK
+        );
+
+        assert_eq!(
+            req_json(addr, "POST", "/api/auth/totp/setup", Some(&owner_sess), None).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            req_json(addr, "POST", "/api/auth/totp/verify", Some(&owner_sess), Some(json!({ "code": code }))).await.0,
+            StatusCode::CONFLICT
+        );
+        let (_, me_after) = req_json(addr, "GET", "/api/auth/me", Some(&owner_sess), None).await;
+        assert_eq!(me_after["user"]["totp_enabled"], true);
+
+        // 5) Rate limit TOTP em auth_login: 5 tentativas erradas bloqueiam com 429 Too Many Requests.
+        let hash_pw = totp::hash_password("SenhaForte#123").unwrap();
+        let pw_user = ctx.db.create_user("pw@empresa.com", "PW User", &hash_pw, "developer").unwrap();
+        let sec_pw = totp::generate_secret_base32().unwrap();
+        ctx.db.set_user_totp_secret(pw_user.id, &sec_pw).unwrap();
+        ctx.db.enable_user_totp(pw_user.id).unwrap();
+
+        for i in 0..5 {
+            let (s_try, _) = req_json(
+                addr,
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(json!({ "email": "pw@empresa.com", "password": "SenhaForte#123", "totp_code": "000000" })),
+            )
+            .await;
+            let expected = if i < 4 { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+            assert_eq!(s_try, expected, "tentativa {i}");
+        }
     }
 }

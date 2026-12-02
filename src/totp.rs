@@ -3,9 +3,13 @@
 use crate::hook::hmac_sha256;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use sha2::{Digest, Sha256};
 
 const PBKDF2_ITERS: u32 = 210_000;
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/// Alfabeto de 32 caracteres sem `0`, `O`, `1`, `I` (evita ambiguidade visual e viés de módulo).
+#[allow(dead_code)]
+const RECOVERY_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 /// Gera segredo TOTP aleatório de 160 bits codificado em Base32 sem padding.
 pub fn generate_secret_base32() -> Result<String, String> {
@@ -58,7 +62,11 @@ pub fn hash_password(password: &str) -> Result<String, String> {
 }
 
 /// Verifica uma senha contra um hash no formato `$pbkdf2-sha256$i=<n>$<salt>$<dk>`.
+/// Contas OAuth/convidadas sem senha (`stored` vazio) sempre retornam `false`.
 pub fn verify_password(password: &str, stored: &str) -> bool {
+    if stored.is_empty() || password.is_empty() {
+        return false;
+    }
     let rest = match stored.strip_prefix("$pbkdf2-sha256$i=") {
         Some(r) => r,
         None => return false,
@@ -78,6 +86,39 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     }
     let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
     constant_time_eq(&dk, &expected)
+}
+
+/// Gera `count` códigos de recuperação de uso único no formato `XXXX-XXXX` sem `0/O/1/I`.
+#[allow(dead_code)]
+pub fn generate_recovery_codes(count: usize) -> Result<Vec<String>, String> {
+    let mut codes = Vec::with_capacity(count);
+    let mut raw = [0u8; 8];
+    for _ in 0..count {
+        loop {
+            getrandom::fill(&mut raw).map_err(|e| format!("sem fonte de aleatoriedade: {e}"))?;
+            let mut formatted = String::with_capacity(9);
+            for (idx, &b) in raw.iter().enumerate() {
+                if idx == 4 {
+                    formatted.push('-');
+                }
+                formatted.push(RECOVERY_ALPHABET[(b & 0x1f) as usize] as char);
+            }
+            if !codes.contains(&formatted) {
+                codes.push(formatted);
+                break;
+            }
+        }
+    }
+    Ok(codes)
+}
+
+/// Normaliza um código de recuperação (remove hífens/espaços, maiúsculas) e retorna o SHA-256 em hex.
+#[allow(dead_code)]
+pub fn hash_recovery_code(code: &str) -> String {
+    let normalized: String =
+        code.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect();
+    let digest = Sha256::digest(normalized.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn totp_code(secret_b32: &str, unix_secs: u64, digits: u32) -> Result<String, String> {
@@ -295,5 +336,38 @@ mod tests {
         assert!(verify_password("minha-senha-segura", &hash));
         assert!(!verify_password("outra-senha", &hash));
         assert!(!verify_password("minha-senha-segura", "invalido"));
+        assert!(!verify_password("minha-senha-segura", ""));
+        assert!(!verify_password("", ""));
+    }
+
+    #[test]
+    fn recovery_codes_format_alphabet_and_hashing_work() {
+        assert!(generate_recovery_codes(0).unwrap().is_empty());
+
+        let codes = generate_recovery_codes(8).unwrap();
+        assert_eq!(codes.len(), 8);
+        let unique: std::collections::HashSet<&String> = codes.iter().collect();
+        assert_eq!(unique.len(), 8);
+
+        for code in &codes {
+            assert_eq!(code.len(), 9, "formato deve ser XXXX-XXXX: {code}");
+            assert_eq!(code.as_bytes()[4], b'-');
+            for (i, ch) in code.chars().enumerate() {
+                if i == 4 {
+                    continue;
+                }
+                assert!(!matches!(ch, '0' | 'O' | '1' | 'I'), "caractere ambíguo em {code}");
+                assert!(RECOVERY_ALPHABET.contains(&(ch as u8)), "caractere fora do alfabeto: {code}");
+            }
+        }
+
+        let sample = &codes[0];
+        let h_exact = hash_recovery_code(sample);
+        assert_eq!(h_exact.len(), 64);
+        let no_dash = sample.replace('-', "").to_ascii_lowercase();
+        let with_spaces = format!("  {} {}  ", &no_dash[..4], &no_dash[4..]);
+        assert_eq!(hash_recovery_code(&no_dash), h_exact);
+        assert_eq!(hash_recovery_code(&with_spaces), h_exact);
+        assert_ne!(hash_recovery_code(&codes[1]), h_exact);
     }
 }

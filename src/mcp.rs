@@ -13,12 +13,9 @@ pub struct McpPrincipal {
 }
 
 impl McpPrincipal {
-    pub fn can_deploy(&self) -> bool {
-        matches!(self.scope.as_str(), "deploy" | "write" | "admin")
-    }
-
-    pub fn can_admin(&self) -> bool {
-        matches!(self.role.as_str(), "owner" | "admin") && matches!(self.scope.as_str(), "write" | "admin")
+    /// Verifica se o principal pode invocar a tool MCP solicitada conforme matriz RBAC.
+    pub fn can_tool(&self, tool: &str) -> bool {
+        crate::rbac::can_mcp_tool(&self.role, &self.scope, tool)
     }
 }
 
@@ -78,6 +75,24 @@ async fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, (i64, String)> {
+    const KNOWN_TOOLS: &[&str] = &[
+        "list_apps",
+        "get_app",
+        "trigger_deploy",
+        "get_deploy_logs",
+        "rollback_app",
+        "list_databases",
+        "trigger_backup",
+        "get_host_health",
+        "list_integrations",
+    ];
+    if !KNOWN_TOOLS.contains(&name) {
+        return Err((-32601, format!("tool MCP desconhecida: {name}")));
+    }
+    if !principal.can_tool(name) {
+        return Err((-32003, format!("permissão insuficiente para executar a tool `{name}`")));
+    }
+
     match name {
         "list_apps" => {
             let apps = ctx.db.apps().map_err(internal_err)?;
@@ -117,9 +132,6 @@ async fn dispatch_tool(
             }))
         }
         "trigger_deploy" => {
-            if !principal.can_deploy() {
-                return Err((-32003, "permissão insuficiente para disparar deploy".to_string()));
-            }
             let apps = ctx.db.apps().map_err(internal_err)?;
             let app = find_app(&apps, args)?;
             let dep_id = ctx.db.enqueue(app.id, None).map_err(internal_err)?;
@@ -142,12 +154,10 @@ async fn dispatch_tool(
             }))
         }
         "rollback_app" => {
-            if !principal.can_deploy() {
-                return Err((-32003, "permissão insuficiente para rollback".to_string()));
-            }
             let app_id = args["app_id"].as_i64().ok_or((-32602, "app_id inteiro obrigatório".into()))?;
             let dep_id = args["deployment_id"].as_i64().ok_or((-32602, "deployment_id inteiro obrigatório".into()))?;
-            let container = deploy::rollback_to_deployment(ctx, app_id, dep_id).await.map_err(|e| (-32000, e))?;
+            let container =
+                Box::pin(deploy::rollback_to_deployment(ctx, app_id, dep_id)).await.map_err(|e| (-32000, e))?;
             let _ = ctx.db.record_audit(
                 &principal.actor,
                 "mcp.rollback_app",
@@ -176,17 +186,14 @@ async fn dispatch_tool(
             Ok(json!({ "databases": safe }))
         }
         "trigger_backup" => {
-            if !principal.can_admin() {
-                return Err((-32003, "permissão administrativa necessária para executar backup".to_string()));
-            }
             let run = if let Some(sched_id) = args["schedule_id"].as_i64() {
-                backups::run_schedule(ctx, sched_id).await.map_err(|e| (-32000, e))?
+                Box::pin(backups::run_schedule(ctx, sched_id)).await.map_err(|e| (-32000, e))?
             } else {
                 let target_id =
                     args["target_id"].as_i64().ok_or((-32602, "informe schedule_id ou target_id".into()))?;
                 let source_kind = args["source_kind"].as_str().unwrap_or("cais_db");
                 let source_id = args["source_id"].as_i64();
-                backups::run_adhoc(ctx, source_kind, source_id, target_id).await.map_err(|e| (-32000, e))?
+                Box::pin(backups::run_adhoc(ctx, source_kind, source_id, target_id)).await.map_err(|e| (-32000, e))?
             };
             let _ = ctx.db.record_audit(
                 &principal.actor,
@@ -261,45 +268,87 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
+    async fn call_tool(ctx: &Ctx, p: &McpPrincipal, name: &str, args: Value) -> Value {
+        handle_mcp_request(
+            ctx,
+            p,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn mcp_lists_tools_enforces_rbac_and_never_leaks_secrets() {
         let db = Db::open(":memory:").unwrap();
         let env = std::collections::BTreeMap::from([("SECRET_KEY".to_string(), "segredo-nao-pode-vazar".to_string())]);
         let app = db.upsert_app(&crate::db::AppSpec { env: Some(&env), ..crate::db::test_spec("web-mcp") }).unwrap();
+        let dep_id = db.enqueue(app.id, None).unwrap();
         let (ctx, _tx) = deploy::test_ctx(db, std::env::temp_dir());
 
-        let read_user = McpPrincipal { actor: "reader".into(), role: "member".into(), scope: "read".into() };
-        let admin_user = McpPrincipal { actor: "admin".into(), role: "owner".into(), scope: "admin".into() };
+        let intern_user = McpPrincipal { actor: "intern".into(), role: "intern".into(), scope: "read".into() };
+        let dev_user = McpPrincipal { actor: "dev".into(), role: "developer".into(), scope: "write".into() };
+        let admin_user = McpPrincipal { actor: "admin".into(), role: "admin".into(), scope: "admin".into() };
+        let owner_user = McpPrincipal { actor: "owner".into(), role: "owner".into(), scope: "admin".into() };
+        let deploy_tok = McpPrincipal { actor: "ci".into(), role: "owner".into(), scope: "deploy".into() };
 
         let list_res =
-            handle_mcp_request(&ctx, &read_user, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+            handle_mcp_request(&ctx, &intern_user, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
         assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 9);
 
-        let get_res = handle_mcp_request(
-            &ctx,
-            &read_user,
-            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "get_app", "arguments": { "app_id": app.id } } }),
-        )
-        .await;
+        // Estagiário executa apenas leituras operacionais e nunca vaza segredos.
+        let list_apps_res = call_tool(&ctx, &intern_user, "list_apps", json!({})).await;
+        assert!(list_apps_res.get("result").is_some(), "{list_apps_res}");
+
+        let get_res = call_tool(&ctx, &intern_user, "get_app", json!({ "app_id": app.id })).await;
         let text = get_res["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("SECRET_KEY") && !text.contains("segredo-nao-pode-vazar"));
 
-        // Leitor não pode disparar deploy nem backup.
-        let denied = handle_mcp_request(
-            &ctx,
-            &read_user,
-            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "trigger_deploy", "arguments": { "name": "web-mcp" } } }),
-        )
-        .await;
-        assert_eq!(denied["error"]["code"], -32003);
+        assert!(
+            call_tool(&ctx, &intern_user, "get_deploy_logs", json!({ "deployment_id": dep_id }))
+                .await
+                .get("result")
+                .is_some()
+        );
+        assert!(call_tool(&ctx, &intern_user, "list_databases", json!({})).await.get("result").is_some());
+        assert!(call_tool(&ctx, &intern_user, "get_host_health", json!({})).await.get("result").is_some());
 
-        // Admin consegue disparar deploy.
-        let ok_dep = handle_mcp_request(
-            &ctx,
-            &admin_user,
-            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "trigger_deploy", "arguments": { "name": "web-mcp" } } }),
-        )
-        .await;
-        assert!(ok_dep["result"]["content"][0]["text"].as_str().unwrap().contains("queued"));
+        // Estagiário bloqueado em integrações, deploy, rollback e backup.
+        for denied_tool in ["list_integrations", "trigger_deploy", "rollback_app", "trigger_backup"] {
+            let args = match denied_tool {
+                "trigger_deploy" => json!({ "name": "web-mcp" }),
+                "rollback_app" => json!({ "app_id": app.id, "deployment_id": dep_id }),
+                "trigger_backup" => json!({ "target_id": 1 }),
+                _ => json!({}),
+            };
+            let res = call_tool(&ctx, &intern_user, denied_tool, args).await;
+            assert_eq!(res["error"]["code"], -32003, "intern deveria falhar em {denied_tool}: {res}");
+        }
+
+        // Desenvolvedor executa integrações e trigger_deploy.
+        assert!(call_tool(&ctx, &dev_user, "list_integrations", json!({})).await.get("result").is_some());
+        let dev_dep = call_tool(&ctx, &dev_user, "trigger_deploy", json!({ "name": "web-mcp" })).await;
+        assert!(dev_dep["result"]["content"][0]["text"].as_str().unwrap().contains("queued"));
+
+        // Token deploy só faz deploy/rollback/logs/apps e não faz backup nem integrações.
+        assert!(
+            call_tool(&ctx, &deploy_tok, "trigger_deploy", json!({ "name": "web-mcp" })).await.get("result").is_some()
+        );
+        assert_eq!(
+            call_tool(&ctx, &deploy_tok, "trigger_backup", json!({ "target_id": 1 })).await["error"]["code"],
+            -32003
+        );
+        assert_eq!(call_tool(&ctx, &deploy_tok, "list_integrations", json!({})).await["error"]["code"], -32003);
+
+        // Admin e owner podem acionar deploy e passam pelo RBAC de backup (target inexistente retorna -32000, não -32003).
+        for p in [&admin_user, &owner_user] {
+            let ok_dep = call_tool(&ctx, p, "trigger_deploy", json!({ "name": "web-mcp" })).await;
+            assert!(ok_dep["result"]["content"][0]["text"].as_str().unwrap().contains("queued"));
+            let bkp_res = call_tool(&ctx, p, "trigger_backup", json!({ "target_id": 9999 })).await;
+            assert_ne!(bkp_res["error"]["code"], -32003, "admin/owner não pode receber 403 em backup: {bkp_res}");
+        }
+
+        // Tool inexistente retorna -32601.
+        let unknown = call_tool(&ctx, &owner_user, "nao_existe", json!({})).await;
+        assert_eq!(unknown["error"]["code"], -32601);
     }
 }

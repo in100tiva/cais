@@ -17,6 +17,8 @@ import type {
 interface TabGeneralProps {
   app: AppView;
   onUpdated: (app: AppView) => void;
+  canEdit?: boolean;
+  canFetchInfra?: boolean;
 }
 
 function watchPathsToText(wp?: string[] | string | null): string {
@@ -24,7 +26,12 @@ function watchPathsToText(wp?: string[] | string | null): string {
   return Array.isArray(wp) ? wp.join(", ") : wp;
 }
 
-export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
+export function TabGeneral({
+  app,
+  onUpdated,
+  canEdit = true,
+  canFetchInfra = true,
+}: TabGeneralProps): JSX.Element {
   const { t } = useI18n();
   const [registries, setRegistries] = useState<Registry[]>([]);
   const [ghApps, setGhApps] = useState<GitHubAppItem[]>([]);
@@ -77,6 +84,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
   const [nodeId, setNodeId] = useState<string>(app.node_id != null ? String(app.node_id) : "");
 
   useEffect(() => {
+    if (!canFetchInfra) return;
     Promise.allSettled([
       apiFetch<unknown>("/api/registries"),
       apiFetch<unknown>("/api/integrations/github/apps"),
@@ -88,7 +96,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
       if (zRes.status === "fulfilled") setCfZones(extractArray<CloudflareZone>(zRes.value, ["zones"]));
       if (nRes.status === "fulfilled") setNodes(extractArray<ClusterNode>(nRes.value, ["nodes"]));
     });
-  }, []);
+  }, [canFetchInfra]);
 
   useEffect(() => {
     setSourceKind(app.source_kind);
@@ -227,6 +235,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
 
   return (
     <form class="stack tab-panel" onSubmit={handleSave}>
+      <fieldset class="fieldset-clean stack" disabled={!canEdit}>
       <div class="card stack">
         <div>
           <div class="kicker">01 · GIT · IMAGE</div>
@@ -241,6 +250,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               value={sourceKind}
               options={sourceKindOptions}
               onChange={setSourceKind}
+              disabled={!canEdit}
               ariaLabel={t("apps.sourceType")}
             />
           </div>
@@ -286,12 +296,14 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               <Toggle
                 checked={autoDeploy}
                 onChange={setAutoDeploy}
+                disabled={!canEdit}
                 label={t("apps.autoDeploy")}
               />
               {app.has_git_token && (
                 <Toggle
                   checked={clearToken}
                   onChange={setClearToken}
+                  disabled={!canEdit}
                   label={t("appGeneral.clearToken")}
                 />
               )}
@@ -314,6 +326,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               value={buildPack}
               options={buildPackOptions}
               onChange={setBuildPack}
+              disabled={!canEdit}
               ariaLabel={t("apps.buildPack")}
             />
           </div>
@@ -323,6 +336,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               value={registryId}
               options={registryOptions}
               onChange={setRegistryId}
+              disabled={!canEdit}
               searchable={registryOptions.length >= 8}
               ariaLabel={t("appGeneral.registry")}
             />
@@ -404,6 +418,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
         <Toggle
           checked={disableCache}
           onChange={setDisableCache}
+          disabled={!canEdit}
           label={t("appGeneral.disableCache")}
         />
       </div>
@@ -538,6 +553,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               value={githubAppId}
               options={ghAppOptions}
               onChange={setGithubAppId}
+              disabled={!canEdit}
               searchable={ghAppOptions.length >= 8}
               ariaLabel={t("appGeneral.githubApp")}
             />
@@ -548,6 +564,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               value={cfZoneId}
               options={cfZoneOptions}
               onChange={setCfZoneId}
+              disabled={!canEdit}
               searchable={cfZoneOptions.length >= 8}
               ariaLabel={t("appGeneral.cfZone")}
             />
@@ -558,6 +575,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
               value={nodeId}
               options={nodeOptions}
               onChange={setNodeId}
+              disabled={!canEdit}
               searchable={nodeOptions.length >= 8}
               ariaLabel={t("appGeneral.executionNode")}
             />
@@ -568,31 +586,38 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
           <Toggle
             checked={prPreviews}
             onChange={setPrPreviews}
+            disabled={!canEdit}
             label={t("appGeneral.prPreviews")}
           />
           <Toggle
             checked={cfTunnel}
             onChange={setCfTunnel}
+            disabled={!canEdit}
             label={t("appGeneral.cfTunnel")}
           />
           <Toggle
             checked={cfAccess}
             onChange={setCfAccess}
+            disabled={!canEdit}
             label={t("appGeneral.cfAccess")}
           />
           <Toggle
             checked={cfPurge}
             onChange={setCfPurge}
+            disabled={!canEdit}
             label={t("appGeneral.cfPurge")}
           />
         </div>
       </div>
 
-      <div class="row" style={{ justifyContent: "flex-end" }}>
-        <button type="submit" class="btn btn-primary" disabled={saving}>
-          {saving ? t("common.saving") : t("appGeneral.saveChanges")}
-        </button>
-      </div>
+      </fieldset>
+      {canEdit && (
+        <div class="row" style={{ justifyContent: "flex-end" }}>
+          <button type="submit" class="btn btn-primary" disabled={saving}>
+            {saving ? t("common.saving") : t("appGeneral.saveChanges")}
+          </button>
+        </div>
+      )}
     </form>
   );
 }

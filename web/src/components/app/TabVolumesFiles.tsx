@@ -7,7 +7,13 @@ import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
 import type { AppVolume, InlineFile } from "../../types";
 
-export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
+export function TabVolumesFiles({
+  appId,
+  canEdit = true,
+}: {
+  appId: number;
+  canEdit?: boolean;
+}): JSX.Element {
   const { t } = useI18n();
   const [volumes, setVolumes] = useState<AppVolume[]>([]);
   const [files, setFiles] = useState<InlineFile[]>([]);
@@ -98,6 +104,7 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
             {t("appStorage.volumesTitle")}
           </h3>
         </div>
+        {canEdit && (
         <form class="stack" onSubmit={handleAddVolume}>
           <div class="grid-2">
             <input
@@ -127,6 +134,7 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
             </button>
           </div>
         </form>
+        )}
 
         {volumes.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -148,14 +156,16 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
                       </span>
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon btn-sm"
-                        aria-label={t("common.delete")}
-                        onClick={() => void handleDeleteVolume(v.id)}
-                      >
-                        <Icon name="trash" size={14} />
-                      </button>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon btn-sm"
+                          aria-label={t("common.delete")}
+                          onClick={() => void handleDeleteVolume(v.id)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -172,6 +182,7 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
             {t("appStorage.filesTitle")}
           </h3>
         </div>
+        {canEdit && (
         <form class="stack" onSubmit={handleAddFile}>
           <div class="grid-2">
             <div class="field">
@@ -209,6 +220,7 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
             </button>
           </div>
         </form>
+        )}
 
         {files.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -227,14 +239,16 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
                       {typeof f.mode === "number" ? `0${f.mode.toString(8)}` : "0644"}
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon btn-sm"
-                        aria-label={t("common.delete")}
-                        onClick={() => void handleDeleteFile(f.id)}
-                      >
-                        <Icon name="trash" size={14} />
-                      </button>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon btn-sm"
+                          aria-label={t("common.delete")}
+                          onClick={() => void handleDeleteFile(f.id)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -496,6 +496,68 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE apps ADD COLUMN github_app_id INTEGER REFERENCES github_apps(id) ON DELETE SET NULL;
      ALTER TABLE apps ADD COLUMN pr_previews_enabled INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE apps ADD COLUMN node_id INTEGER REFERENCES nodes(id) ON DELETE SET NULL;",
+    // 7: OAuth2 (GitHub/Google), cargos estilo Vercel (owner/admin/developer/intern),
+    // status de convite, identidades vinculadas e códigos de recuperação 2FA.
+    "CREATE TABLE users_v7 (
+        id INTEGER PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        password_hash TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL CHECK (role IN ('owner','admin','developer','intern')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('invited','active')),
+        avatar_url TEXT,
+        totp_secret_enc TEXT,
+        totp_enabled INTEGER NOT NULL DEFAULT 0,
+        last_login_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     INSERT INTO users_v7 (id, email, name, password_hash, role, status, totp_secret_enc, totp_enabled, created_at)
+     SELECT
+        id,
+        email,
+        name,
+        COALESCE(password_hash, ''),
+        CASE
+            WHEN role = 'member' THEN 'developer'
+            WHEN role IN ('owner','admin','developer','intern') THEN role
+            ELSE 'intern'
+        END,
+        'active',
+        totp_secret_enc,
+        totp_enabled,
+        created_at
+     FROM users;
+     DROP TABLE users;
+     ALTER TABLE users_v7 RENAME TO users;
+
+     CREATE TABLE user_identities (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('github','google')),
+        provider_user_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        avatar_url TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(provider, provider_user_id),
+        UNIQUE(user_id, provider)
+     );
+
+     CREATE TABLE oauth_providers (
+        provider TEXT PRIMARY KEY CHECK (provider IN ('github','google')),
+        client_id TEXT NOT NULL,
+        client_secret_enc TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+
+     CREATE TABLE user_recovery_codes (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+     CREATE INDEX user_recovery_codes_user ON user_recovery_codes(user_id);",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -793,10 +855,37 @@ pub struct User {
     #[serde(skip)]
     pub password_hash: String,
     pub role: String,
+    pub status: String,
+    pub avatar_url: Option<String>,
     #[serde(skip)]
     pub totp_secret: Option<String>,
     pub totp_enabled: bool,
+    pub last_login_at: Option<String>,
     pub created_at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub struct UserIdentity {
+    pub id: i64,
+    pub user_id: i64,
+    pub provider: String,
+    pub provider_user_id: String,
+    pub email: String,
+    pub avatar_url: Option<String>,
+    pub created_at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthProviderConfig {
+    pub provider: String,
+    pub client_id: String,
+    #[serde(skip)]
+    pub client_secret: String,
+    pub has_client_secret: bool,
+    pub enabled: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3665,12 +3754,13 @@ impl Db {
         .collect()
     }
 
-    // ---- Users, Sessions, API Tokens & Audit Log ----
+    // ---- Users, Identidades OAuth, 2FA/Recovery, Sessions & API Tokens ----
 
     pub fn users(&self) -> R<Vec<User>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at, vd.encrypted_dek
+            "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.status, u.avatar_url,
+                    u.totp_secret_enc, u.totp_enabled, u.last_login_at, u.created_at, vd.encrypted_dek
              FROM users u LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
              ORDER BY u.id",
         )?;
@@ -3680,19 +3770,45 @@ impl Db {
     pub fn user_by_email(&self, email: &str) -> R<Option<User>> {
         self.conn()
             .query_row(
-                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at, vd.encrypted_dek
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.status, u.avatar_url,
+                        u.totp_secret_enc, u.totp_enabled, u.last_login_at, u.created_at, vd.encrypted_dek
                  FROM users u LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
                  WHERE lower(u.email) = lower(?1)",
-                [email],
+                [email.trim()],
                 |r| self.row_user(r),
             )
             .optional()
     }
 
+    #[allow(dead_code)]
+    pub fn user_by_id(&self, id: i64) -> R<Option<User>> {
+        self.conn()
+            .query_row(
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.status, u.avatar_url,
+                        u.totp_secret_enc, u.totp_enabled, u.last_login_at, u.created_at, vd.encrypted_dek
+                 FROM users u LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
+                 WHERE u.id = ?1",
+                [id],
+                |r| self.row_user(r),
+            )
+            .optional()
+    }
+
+    #[allow(dead_code)]
+    pub fn has_users(&self) -> R<bool> {
+        self.conn().query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))
+    }
+
+    #[allow(dead_code)]
+    pub fn count_owners(&self) -> R<usize> {
+        let count: i64 = self.conn().query_row("SELECT COUNT(*) FROM users WHERE role = 'owner'", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
     fn row_user(&self, r: &rusqlite::Row) -> R<User> {
         let id: i64 = r.get(0)?;
-        let raw_totp: Option<String> = r.get(5)?;
-        let wrapped: Option<String> = r.get(8)?;
+        let raw_totp: Option<String> = r.get(7)?;
+        let wrapped: Option<String> = r.get(11)?;
         let totp_secret = match raw_totp {
             Some(raw) if !raw.is_empty() => Some(decrypt_scoped(
                 &self.vault,
@@ -3709,17 +3825,31 @@ impl Db {
             name: r.get(2)?,
             password_hash: r.get(3)?,
             role: r.get(4)?,
+            status: r.get(5)?,
+            avatar_url: r.get(6)?,
             totp_secret,
-            totp_enabled: r.get::<_, i64>(6)? != 0,
-            created_at: r.get(7)?,
+            totp_enabled: r.get::<_, i64>(8)? != 0,
+            last_login_at: r.get(9)?,
+            created_at: r.get(10)?,
         })
     }
 
-    pub fn create_user(&self, email: &str, name: &str, password_hash: &str, role: &str) -> R<User> {
+    fn create_user_internal(
+        &self,
+        email: &str,
+        name: &str,
+        password_hash: &str,
+        role: &str,
+        status: &str,
+        avatar_url: Option<&str>,
+    ) -> R<User> {
+        let email_norm = email.trim().to_ascii_lowercase();
+        let db_role = if role == "member" { "developer" } else { role };
         self.conn().query_row(
-            "INSERT INTO users (email, name, password_hash, role) VALUES (?1, ?2, ?3, ?4)
-             RETURNING id, email, name, password_hash, role, totp_enabled, created_at",
-            params![email, name, password_hash, role],
+            "INSERT INTO users (email, name, password_hash, role, status, avatar_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             RETURNING id, email, name, password_hash, role, status, avatar_url, totp_enabled, last_login_at, created_at",
+            params![email_norm, name.trim(), password_hash, db_role, status, avatar_url],
             |r| {
                 Ok(User {
                     id: r.get(0)?,
@@ -3727,12 +3857,74 @@ impl Db {
                     name: r.get(2)?,
                     password_hash: r.get(3)?,
                     role: r.get(4)?,
+                    status: r.get(5)?,
+                    avatar_url: r.get(6)?,
                     totp_secret: None,
-                    totp_enabled: r.get::<_, i64>(5)? != 0,
-                    created_at: r.get(6)?,
+                    totp_enabled: r.get::<_, i64>(7)? != 0,
+                    last_login_at: r.get(8)?,
+                    created_at: r.get(9)?,
                 })
             },
         )
+    }
+
+    pub fn create_user(&self, email: &str, name: &str, password_hash: &str, role: &str) -> R<User> {
+        self.create_user_internal(email, name, password_hash, role, "active", None)
+    }
+
+    #[allow(dead_code)]
+    pub fn create_user_invited(
+        &self,
+        email: &str,
+        name: &str,
+        role: &str,
+        status: &str,
+        avatar_url: Option<&str>,
+    ) -> R<User> {
+        self.create_user_internal(email, name, "", role, status, avatar_url)
+    }
+
+    #[allow(dead_code)]
+    pub fn update_user(&self, id: i64, role: Option<&str>, name: Option<&str>) -> R<Option<User>> {
+        let db_role = role.map(|r| if r == "member" { "developer" } else { r });
+        let clean_name = name.map(str::trim).filter(|s| !s.is_empty());
+        let changed = self.conn().execute(
+            "UPDATE users
+             SET role = COALESCE(?2, role),
+                 name = COALESCE(?3, name)
+             WHERE id = ?1",
+            params![id, db_role, clean_name],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.user_by_id(id)
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_user(&self, id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("user:{id}")])?;
+        let changed = tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn touch_oauth_login(&self, user_id: i64, name: Option<&str>, avatar_url: Option<&str>) -> R<()> {
+        let clean_name = name.map(str::trim).filter(|s| !s.is_empty());
+        let clean_avatar = avatar_url.map(str::trim).filter(|s| !s.is_empty());
+        self.conn().execute(
+            "UPDATE users
+             SET status = 'active',
+                 name = COALESCE(?2, name),
+                 avatar_url = COALESCE(?3, avatar_url),
+                 last_login_at = datetime('now')
+             WHERE id = ?1",
+            params![user_id, clean_name, clean_avatar],
+        )?;
+        Ok(())
     }
 
     pub fn set_user_totp_secret(&self, user_id: i64, secret_b32: &str) -> R<()> {
@@ -3760,6 +3952,250 @@ impl Db {
         Ok(changed > 0)
     }
 
+    #[allow(dead_code)]
+    pub fn disable_user_totp(&self, user_id: i64) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed =
+            tx.execute("UPDATE users SET totp_enabled = 0, totp_secret_enc = NULL WHERE id = ?1", [user_id])?;
+        tx.execute("DELETE FROM user_recovery_codes WHERE user_id = ?1", [user_id])?;
+        tx.execute("DELETE FROM vault_deks WHERE scope = ?1", [format!("user:{user_id}")])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn replace_recovery_codes(&self, user_id: i64, code_hashes: &[String]) -> R<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)", [user_id], |r| r.get(0))?;
+        if !exists {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute("DELETE FROM user_recovery_codes WHERE user_id = ?1", [user_id])?;
+        for code_hash in code_hashes {
+            tx.execute(
+                "INSERT INTO user_recovery_codes (user_id, code_hash) VALUES (?1, ?2)",
+                params![user_id, code_hash],
+            )?;
+        }
+        tx.commit()
+    }
+
+    #[allow(dead_code)]
+    pub fn recovery_codes_remaining(&self, user_id: i64) -> R<usize> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM user_recovery_codes WHERE user_id = ?1 AND used_at IS NULL",
+            [user_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    #[allow(dead_code)]
+    pub fn consume_recovery_code(&self, user_id: i64, code_hash: &str) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM user_recovery_codes
+                 WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL
+                 ORDER BY id LIMIT 1",
+                params![user_id, code_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(row_id) = id else {
+            return Ok(false);
+        };
+        let changed = tx.execute(
+            "UPDATE user_recovery_codes SET used_at = datetime('now') WHERE id = ?1 AND used_at IS NULL",
+            [row_id],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn find_user_by_identity(&self, provider: &str, provider_user_id: &str) -> R<Option<User>> {
+        self.conn()
+            .query_row(
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.status, u.avatar_url,
+                        u.totp_secret_enc, u.totp_enabled, u.last_login_at, u.created_at, vd.encrypted_dek
+                 FROM user_identities ui
+                 JOIN users u ON u.id = ui.user_id
+                 LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
+                 WHERE ui.provider = ?1 AND ui.provider_user_id = ?2",
+                params![provider, provider_user_id],
+                |r| self.row_user(r),
+            )
+            .optional()
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_user_identity(
+        &self,
+        user_id: i64,
+        provider: &str,
+        provider_user_id: &str,
+        email: &str,
+        avatar_url: Option<&str>,
+    ) -> R<()> {
+        let email_norm = email.trim().to_ascii_lowercase();
+        self.conn().execute(
+            "INSERT INTO user_identities (user_id, provider, provider_user_id, email, avatar_url)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id, provider) DO UPDATE SET
+                 provider_user_id = excluded.provider_user_id,
+                 email = excluded.email,
+                 avatar_url = excluded.avatar_url",
+            params![user_id, provider, provider_user_id, email_norm, avatar_url],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn user_identities(&self, user_id: i64) -> R<Vec<UserIdentity>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, user_id, provider, provider_user_id, email, avatar_url, created_at
+             FROM user_identities WHERE user_id = ?1 ORDER BY provider",
+        )?;
+        st.query_map([user_id], |r| {
+            Ok(UserIdentity {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                provider: r.get(2)?,
+                provider_user_id: r.get(3)?,
+                email: r.get(4)?,
+                avatar_url: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?
+        .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn providers_for_user(&self, user_id: i64) -> R<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT provider FROM user_identities WHERE user_id = ?1 ORDER BY provider")?;
+        st.query_map([user_id], |r| r.get(0))?.collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn all_user_providers_map(&self) -> R<HashMap<i64, Vec<String>>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT user_id, provider FROM user_identities ORDER BY user_id, provider")?;
+        let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (uid, prov) = row?;
+            map.entry(uid).or_default().push(prov);
+        }
+        Ok(map)
+    }
+
+    #[allow(dead_code)]
+    fn row_oauth_provider(&self, r: &rusqlite::Row) -> R<OAuthProviderConfig> {
+        let provider: String = r.get(0)?;
+        let raw_secret: String = r.get(2)?;
+        let wrapped: Option<String> = r.get(5)?;
+        let client_secret = if raw_secret.is_empty() {
+            String::new()
+        } else {
+            decrypt_scoped(
+                &self.vault,
+                &format!("oauth:{provider}"),
+                wrapped.as_deref(),
+                &format!("cais:v1:oauth:{provider}:client_secret"),
+                &raw_secret,
+            )?
+        };
+        let has_client_secret = !client_secret.is_empty();
+        Ok(OAuthProviderConfig {
+            provider,
+            client_id: r.get(1)?,
+            client_secret,
+            has_client_secret,
+            enabled: r.get::<_, i64>(3)? != 0,
+            updated_at: r.get(4)?,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn oauth_providers(&self) -> R<Vec<OAuthProviderConfig>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT o.provider, o.client_id, o.client_secret_enc, o.enabled, o.updated_at, vd.encrypted_dek
+             FROM oauth_providers o
+             LEFT JOIN vault_deks vd ON vd.scope = 'oauth:' || o.provider
+             ORDER BY o.provider",
+        )?;
+        st.query_map([], |r| self.row_oauth_provider(r))?.collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn oauth_provider(&self, provider: &str) -> R<Option<OAuthProviderConfig>> {
+        self.conn()
+            .query_row(
+                "SELECT o.provider, o.client_id, o.client_secret_enc, o.enabled, o.updated_at, vd.encrypted_dek
+                 FROM oauth_providers o
+                 LEFT JOIN vault_deks vd ON vd.scope = 'oauth:' || o.provider
+                 WHERE o.provider = ?1",
+                [provider],
+                |r| self.row_oauth_provider(r),
+            )
+            .optional()
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_oauth_provider(
+        &self,
+        provider: &str,
+        client_id: &str,
+        client_secret: Option<&str>,
+        enabled: bool,
+    ) -> R<OAuthProviderConfig> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
+        let enabled_int = i64::from(enabled);
+        let client_id_clean = client_id.trim();
+
+        if let Some(secret) = new_secret {
+            let enc = encrypt_tx(
+                &tx,
+                &self.vault,
+                &format!("oauth:{provider}"),
+                &format!("cais:v1:oauth:{provider}:client_secret"),
+                secret,
+            )?;
+            tx.execute(
+                "INSERT INTO oauth_providers (provider, client_id, client_secret_enc, enabled)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(provider) DO UPDATE SET
+                     client_id = excluded.client_id,
+                     client_secret_enc = excluded.client_secret_enc,
+                     enabled = excluded.enabled,
+                     updated_at = datetime('now')",
+                params![provider, client_id_clean, enc, enabled_int],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO oauth_providers (provider, client_id, client_secret_enc, enabled)
+                 VALUES (?1, ?2, '', ?3)
+                 ON CONFLICT(provider) DO UPDATE SET
+                     client_id = excluded.client_id,
+                     enabled = excluded.enabled,
+                     updated_at = datetime('now')",
+                params![provider, client_id_clean, enabled_int],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.oauth_provider(provider)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
     pub fn create_session(&self, user_id: i64, token_hash: &str, expires_at: i64) -> R<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3773,7 +4209,8 @@ impl Db {
     pub fn lookup_session(&self, token_hash: &str, now_unix: i64) -> R<Option<User>> {
         self.conn()
             .query_row(
-                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at, vd.encrypted_dek
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.status, u.avatar_url,
+                        u.totp_secret_enc, u.totp_enabled, u.last_login_at, u.created_at, vd.encrypted_dek
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
                  LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
@@ -3851,14 +4288,15 @@ impl Db {
         let conn = self.conn();
         let found: Option<(User, String, i64)> = conn
             .query_row(
-                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.totp_secret_enc, u.totp_enabled, u.created_at,
+                "SELECT u.id, u.email, u.name, u.password_hash, u.role, u.status, u.avatar_url,
+                        u.totp_secret_enc, u.totp_enabled, u.last_login_at, u.created_at,
                         vd.encrypted_dek, t.scope, t.id
                  FROM api_tokens t
                  JOIN users u ON u.id = t.user_id
                  LEFT JOIN vault_deks vd ON vd.scope = 'user:' || u.id
                  WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2)",
                 params![token_hash, now_unix],
-                |r| Ok((self.row_user(r)?, r.get(9)?, r.get(10)?)),
+                |r| Ok((self.row_user(r)?, r.get(12)?, r.get(13)?)),
             )
             .optional()?;
         if let Some((_, _, tid)) = &found {
@@ -5297,6 +5735,117 @@ mod tests {
         assert!(db.delete_node(node.id).unwrap());
         let reloaded = db.app(app.id).unwrap().unwrap();
         assert_eq!((reloaded.secret_provider_id, reloaded.github_app_id, reloaded.node_id), (None, None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_database_with_v6_users_and_member_role_to_v7() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash, role, totp_enabled)
+             VALUES (10, 'old-owner@cais.local', 'Dono Antigo', 'h1', 'owner', 0),
+                    (20, 'old-member@cais.local', 'Membro Antigo', 'h2', 'member', 0);
+             INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (20, 'sess-hash', 9999999999);
+             INSERT INTO api_tokens (user_id, name, token_hash, prefix, scope) VALUES (20, 'ci', 'tk-hash', 'cais_tk_', 'deploy');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+
+        let db = Db::migrate(conn, NativeVault::ephemeral()).unwrap();
+        let all = db.users().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].id, all[0].role.as_str(), all[0].status.as_str()), (10, "owner", "active"));
+        assert_eq!((all[1].id, all[1].role.as_str(), all[1].status.as_str()), (20, "developer", "active"));
+
+        // Sessões e API tokens existentes continuam ligados ao usuário migrado.
+        let sess_u = db.lookup_session("sess-hash", 100).unwrap().unwrap();
+        assert_eq!((sess_u.id, sess_u.role.as_str()), (20, "developer"));
+        let (tk_u, tk_scope, _) = db.lookup_api_token("tk-hash", 100).unwrap().unwrap();
+        assert_eq!((tk_u.id, tk_u.role.as_str(), tk_scope.as_str()), (20, "developer", "deploy"));
+
+        // CHECK constraint novo rejeita 'member' cru na tabela mas aceita 'intern'.
+        let intern = db.create_user_invited("estagiario@cais.local", "Estagiario", "intern", "invited", None).unwrap();
+        assert_eq!((intern.role.as_str(), intern.status.as_str()), ("intern", "invited"));
+    }
+
+    #[test]
+    fn migration_7_oauth_providers_identities_recovery_codes_and_user_crud_work() {
+        let dir = std::env::temp_dir().join(format!("cais-db-m7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cais.db").to_string_lossy().into_owned();
+        let db = Db::open(&path).unwrap();
+
+        assert!(!db.has_users().unwrap());
+        assert_eq!(db.count_owners().unwrap(), 0);
+
+        let owner = db.create_user_invited("Owner@Cais.Local", "Dono", "owner", "active", None).unwrap();
+        assert!(db.has_users().unwrap());
+        assert_eq!(db.count_owners().unwrap(), 1);
+        assert_eq!(owner.email, "owner@cais.local");
+        assert_eq!(owner.password_hash, "");
+
+        let invited = db.create_user_invited("dev@cais.local", "Dev", "developer", "invited", None).unwrap();
+        assert_eq!(invited.status, "invited");
+
+        // Identidades OAuth e atualização no login
+        db.upsert_user_identity(invited.id, "github", "gh-42", "dev@cais.local", Some("https://img/1.png")).unwrap();
+        db.touch_oauth_login(invited.id, Some("Dev OAuth"), Some("https://img/1.png")).unwrap();
+        let found = db.find_user_by_identity("github", "gh-42").unwrap().unwrap();
+        assert_eq!((found.id, found.status.as_str(), found.name.as_str()), (invited.id, "active", "Dev OAuth"));
+        assert!(found.last_login_at.is_some());
+        assert_eq!(db.providers_for_user(invited.id).unwrap(), vec!["github".to_string()]);
+        let idents = db.user_identities(invited.id).unwrap();
+        assert_eq!(idents.len(), 1);
+        assert_eq!((idents[0].provider.as_str(), idents[0].provider_user_id.as_str()), ("github", "gh-42"));
+        let map = db.all_user_providers_map().unwrap();
+        assert_eq!(map.get(&invited.id).unwrap(), &vec!["github".to_string()]);
+
+        // Conflito de identidade impede vincular a mesma conta GitHub em outro usuário.
+        assert!(db.upsert_user_identity(owner.id, "github", "gh-42", "owner@cais.local", None).is_err());
+
+        // Update & delete user + recovery codes & disable TOTP
+        let updated = db.update_user(invited.id, Some("admin"), Some("Dev Promovido")).unwrap().unwrap();
+        assert_eq!((updated.role.as_str(), updated.name.as_str()), ("admin", "Dev Promovido"));
+
+        db.set_user_totp_secret(invited.id, "JBSWY3DPEHPK3PXP").unwrap();
+        assert!(db.enable_user_totp(invited.id).unwrap());
+        db.replace_recovery_codes(invited.id, &["h1".into(), "h2".into()]).unwrap();
+        assert_eq!(db.recovery_codes_remaining(invited.id).unwrap(), 2);
+        assert!(db.consume_recovery_code(invited.id, "h1").unwrap());
+        assert!(!db.consume_recovery_code(invited.id, "h1").unwrap());
+        assert_eq!(db.recovery_codes_remaining(invited.id).unwrap(), 1);
+        assert!(db.disable_user_totp(invited.id).unwrap());
+        let after_disable = db.user_by_id(invited.id).unwrap().unwrap();
+        assert!(!after_disable.totp_enabled);
+        assert!(after_disable.totp_secret.is_none());
+        assert_eq!(db.recovery_codes_remaining(invited.id).unwrap(), 0);
+
+        // OAuth providers cifram client_secret e preservam quando PUT vem sem novo secret
+        let p1 = db.upsert_oauth_provider("github", "cid-1", Some("sec-super-123"), true).unwrap();
+        assert!(p1.has_client_secret && p1.enabled && p1.client_secret == "sec-super-123");
+        let p2 = db.upsert_oauth_provider("github", "cid-2", None, false).unwrap();
+        assert_eq!(p2.client_id, "cid-2");
+        assert!(!p2.enabled);
+        assert!(p2.has_client_secret);
+        assert_eq!(p2.client_secret, "sec-super-123");
+        let p3 = db.upsert_oauth_provider("github", "cid-2", Some(""), true).unwrap();
+        assert_eq!(p3.client_secret, "sec-super-123");
+        assert_eq!(db.oauth_providers().unwrap().len(), 1);
+
+        {
+            let raw = Connection::open(&path).unwrap();
+            let raw_sec: String = raw
+                .query_row("SELECT client_secret_enc FROM oauth_providers WHERE provider = 'github'", [], |r| r.get(0))
+                .unwrap();
+            assert!(raw_sec.starts_with("enc:v1:") && !raw_sec.contains("sec-super-123"));
+        }
+
+        assert!(db.delete_user(invited.id).unwrap());
+        assert!(db.user_by_id(invited.id).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

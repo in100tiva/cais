@@ -8,7 +8,15 @@ import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
 import type { AppDomain } from "../../types";
 
-export function TabDomains({ appId }: { appId: number }): JSX.Element {
+export function TabDomains({
+  appId,
+  canEdit = true,
+  canUploadTls = true,
+}: {
+  appId: number;
+  canEdit?: boolean;
+  canUploadTls?: boolean;
+}): JSX.Element {
   const { t } = useI18n();
   const [domains, setDomains] = useState<AppDomain[]>([]);
   const [domain, setDomain] = useState("");
@@ -107,6 +115,7 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
             {t("appDomains.title")}
           </h3>
         </div>
+        {canEdit && (
         <form class="stack" onSubmit={handleAddDomain}>
           <div class="grid-3">
             <div class="field">
@@ -180,6 +189,7 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
             </button>
           </div>
         </form>
+        )}
 
         {domains.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -210,14 +220,16 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
                       </div>
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon btn-sm"
-                        aria-label={t("common.delete")}
-                        onClick={() => void handleDeleteDomain(d.id)}
-                      >
-                        <Icon name="trash" size={14} />
-                      </button>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon btn-sm"
+                          aria-label={t("common.delete")}
+                          onClick={() => void handleDeleteDomain(d.id)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -227,6 +239,7 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
         )}
       </div>
 
+      {canUploadTls && (
       <div class="card stack">
         <div>
           <div class="kicker">02 · TLS · PEM</div>
@@ -279,6 +292,7 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
           </div>
         </form>
       </div>
+      )}
     </div>
   );
 }

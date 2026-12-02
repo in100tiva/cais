@@ -14,12 +14,14 @@ import { TabTasks } from "../components/app/TabTasks";
 import { TabTerminal } from "../components/app/TabTerminal";
 import { TabVolumesFiles } from "../components/app/TabVolumesFiles";
 import { useI18n } from "../i18n";
-import type { AppView } from "../types";
+import { canUseTerminal, hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { AppView, UserInfo } from "../types";
 
 type AppTab = "general" | "env" | "domains" | "storage" | "logs" | "terminal" | "tasks";
 
-function initialAppTab(): AppTab {
+function initialAppTab(allowTerminal: boolean): AppTab {
   const q = new URLSearchParams(window.location.search).get("tab");
+  if (q === "terminal" && !allowTerminal) return "general";
   if (
     q === "general" ||
     q === "env" ||
@@ -36,15 +38,26 @@ function initialAppTab(): AppTab {
 
 export function AppDetailPage({
   appId,
+  user,
   onNavigate,
 }: {
   appId: number;
+  user: UserInfo | null;
   onNavigate: (path: string) => void;
 }): JSX.Element {
   const { t } = useI18n();
+  const canUpdate = hasPerm(user, "apps", "update");
+  const canDelete = hasPerm(user, "apps", "delete");
+  const canTerminal = canUseTerminal(user);
+  const canManageShared = hasPerm(user, "secrets", "create");
+  const canFetchSecrets = hasPerm(user, "secrets", "read");
+  const canFetchInfra = hasPerm(user, "integrations", "read");
+  const canUploadTls = hasPerm(user, "tls", "update");
+  const readOnly = isReadOnlyRole(user);
+
   const [app, setApp] = useState<AppView | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<AppTab>(initialAppTab);
+  const [tab, setTab] = useState<AppTab>(() => initialAppTab(canTerminal));
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -142,13 +155,13 @@ export function AppDetailPage({
     { id: "domains", labelKey: "apps.tabDomains", icon: "globe" },
     { id: "storage", labelKey: "apps.tabStorage", icon: "folder" },
     { id: "logs", labelKey: "apps.tabLogs", icon: "logs" },
-    { id: "terminal", labelKey: "apps.tabTerminal", icon: "terminal" },
+    ...(canTerminal ? [{ id: "terminal" as AppTab, labelKey: "apps.tabTerminal", icon: "terminal" as IconName }] : []),
     { id: "tasks", labelKey: "apps.tabTasks", icon: "clock" },
   ];
 
   const menuLines: ActionMenuLine[] = [];
 
-  if (app.container) {
+  if (app.container && canUpdate) {
     menuLines.push(
       {
         id: "toggle",
@@ -175,18 +188,19 @@ export function AppDetailPage({
     });
   }
 
-  if (menuLines.length > 0) {
-    menuLines.push({ kind: "separator", id: "sep-danger" });
+  if (canDelete) {
+    if (menuLines.length > 0) {
+      menuLines.push({ kind: "separator", id: "sep-danger" });
+    }
+    menuLines.push({
+      id: "delete",
+      label: t("common.delete"),
+      icon: <Icon name="trash" size={14} />,
+      tone: "danger",
+      opensModal: true,
+      onSelect: () => setDeleteOpen(true),
+    });
   }
-
-  menuLines.push({
-    id: "delete",
-    label: t("common.delete"),
-    icon: <Icon name="trash" size={14} />,
-    tone: "danger",
-    opensModal: true,
-    onSelect: () => setDeleteOpen(true),
-  });
 
   return (
     <div class="stack screen-in">
@@ -218,11 +232,19 @@ export function AppDetailPage({
         </div>
 
         <div class="header-actions">
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleDeploy()}>
-            <Icon name="rocket" size={14} />
-            <span>{t("apps.deployNow")}</span>
-          </button>
-          {app.container && (
+          {readOnly && (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          )}
+          {canUpdate && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleDeploy()}>
+              <Icon name="rocket" size={14} />
+              <span>{t("apps.deployNow")}</span>
+            </button>
+          )}
+          {app.container && canUpdate && (
             <button
               type="button"
               class="btn btn-sm"
@@ -232,15 +254,17 @@ export function AppDetailPage({
               <span>{app.upstream ? t("apps.stop") : t("apps.start")}</span>
             </button>
           )}
-          <ActionMenu
-            ariaLabel={`${t("common.actions")} · ${app.name}`}
-            align="end"
-            width={240}
-            triggerClassName="btn btn-icon btn-sm"
-            lines={menuLines}
-          >
-            {() => <Icon name="moreVertical" size={15} />}
-          </ActionMenu>
+          {menuLines.length > 0 && (
+            <ActionMenu
+              ariaLabel={`${t("common.actions")} · ${app.name}`}
+              align="end"
+              width={240}
+              triggerClassName="btn btn-icon btn-sm"
+              lines={menuLines}
+            >
+              {() => <Icon name="moreVertical" size={15} />}
+            </ActionMenu>
+          )}
         </div>
       </div>
 
@@ -261,13 +285,32 @@ export function AppDetailPage({
       </div>
 
       <div key={tab} class="tab-panel">
-        {tab === "general" && <TabGeneral app={app} onUpdated={setApp} />}
-        {tab === "env" && <TabEnv app={app} onUpdated={setApp} />}
-        {tab === "domains" && <TabDomains appId={app.id} />}
-        {tab === "storage" && <TabVolumesFiles appId={app.id} />}
-        {tab === "logs" && <TabLogsDeploys app={app} onReloadApp={reloadApp} />}
-        {tab === "terminal" && <TabTerminal app={app} />}
-        {tab === "tasks" && <TabTasks appId={app.id} />}
+        {tab === "general" && (
+          <TabGeneral
+            app={app}
+            onUpdated={setApp}
+            canEdit={canUpdate}
+            canFetchInfra={canFetchInfra}
+          />
+        )}
+        {tab === "env" && (
+          <TabEnv
+            app={app}
+            onUpdated={setApp}
+            canEdit={canUpdate}
+            canManageShared={canManageShared}
+            canFetchSecrets={canFetchSecrets}
+          />
+        )}
+        {tab === "domains" && (
+          <TabDomains appId={app.id} canEdit={canUpdate} canUploadTls={canUploadTls} />
+        )}
+        {tab === "storage" && <TabVolumesFiles appId={app.id} canEdit={canUpdate} />}
+        {tab === "logs" && (
+          <TabLogsDeploys app={app} onReloadApp={reloadApp} canEdit={canUpdate} />
+        )}
+        {tab === "terminal" && canTerminal && <TabTerminal app={app} />}
+        {tab === "tasks" && <TabTasks appId={app.id} canEdit={canUpdate} />}
       </div>
 
       <Modal

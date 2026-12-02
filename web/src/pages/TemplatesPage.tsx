@@ -6,10 +6,19 @@ import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { pushToast } from "../components/Toast";
 import { useI18n } from "../i18n";
-import type { AppView, Environment, OneClickTemplate, Project } from "../types";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { AppView, Environment, OneClickTemplate, Project, UserInfo } from "../types";
 
-export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => void }): JSX.Element {
+export function TemplatesPage({
+  user,
+  onNavigate,
+}: {
+  user: UserInfo | null;
+  onNavigate: (path: string) => void;
+}): JSX.Element {
   const { t } = useI18n();
+  const canDeploy = hasPerm(user, "templates", "create") || hasPerm(user, "templates", "update");
+  const readOnly = isReadOnlyRole(user);
   const baseId = useId();
   const [templates, setTemplates] = useState<OneClickTemplate[]>([]);
   const [apps, setApps] = useState<AppView[]>([]);
@@ -147,6 +156,14 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
           <h1 class="page-title serif-title">{t("templates.title")}</h1>
           <p class="page-subtitle">{t("templates.subtitle")}</p>
         </div>
+        {readOnly && (
+          <div class="header-actions">
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          </div>
+        )}
       </div>
 
       <div class="card">
@@ -187,14 +204,18 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
           {filtered.map((tpl) => (
             <div
               key={tpl.slug}
-              class="card card-interactive stack"
+              class={`card${canDeploy ? " card-interactive" : ""} stack`}
               style={{ justifyContent: "space-between", borderRadius: "24px" }}
-              onClick={(e) => {
-                const target = e.target as Element | null;
-                if (!target?.closest("button, a")) {
-                  openModal(tpl);
-                }
-              }}
+              onClick={
+                canDeploy
+                  ? (e) => {
+                      const target = e.target as Element | null;
+                      if (!target?.closest("button, a")) {
+                        openModal(tpl);
+                      }
+                    }
+                  : undefined
+              }
             >
               <div>
                 <div class="row-between" style={{ marginBottom: "8px", alignItems: "flex-start" }}>
@@ -229,10 +250,12 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
                 <span class="mono muted" style={{ fontSize: "11.5px" }}>
                   {tpl.image || tpl.slug}
                 </span>
-                <button type="button" class="btn btn-primary btn-sm" onClick={() => openModal(tpl)}>
-                  <Icon name="rocket" size={13} />
-                  <span>{t("templates.deployBtn")}</span>
-                </button>
+                {canDeploy && (
+                  <button type="button" class="btn btn-primary btn-sm" onClick={() => openModal(tpl)}>
+                    <Icon name="rocket" size={13} />
+                    <span>{t("templates.deployBtn")}</span>
+                  </button>
+                )}
               </div>
             </div>
           ))}
