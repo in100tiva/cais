@@ -297,9 +297,17 @@ struct RepoMeta {
 pub async fn list_branches(token: &str, repo: &str, api_base: Option<&str>) -> Result<Vec<BranchInfo>, String> {
     let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
     let meta: RepoMeta = gh_get(token, &format!("{base}/repos/{repo}"), &format!("/repos/{repo}")).await?;
-    let mut branches: Vec<BranchInfo> =
-        gh_get(token, &format!("{base}/repos/{repo}/branches?per_page=100"), &format!("/repos/{repo}/branches"))
-            .await?;
+    let mut branches: Vec<BranchInfo> = Vec::new();
+    // Mesmo teto dos repositórios: até 300 branches.
+    for page in 1..=3 {
+        let url = format!("{base}/repos/{repo}/branches?per_page=100&page={page}");
+        let batch: Vec<BranchInfo> = gh_get(token, &url, &format!("/repos/{repo}/branches")).await?;
+        let last = batch.len() < 100;
+        branches.extend(batch);
+        if last {
+            break;
+        }
+    }
     branches.sort_by_key(|b| b.name != meta.default_branch);
     Ok(branches)
 }
@@ -324,7 +332,12 @@ struct FileContent {
 const PROBE_MAX_BYTES: u64 = 1024 * 1024;
 
 fn contents_path(repo: &str, dir: &str) -> String {
-    if dir.is_empty() { format!("/repos/{repo}/contents") } else { format!("/repos/{repo}/contents/{dir}") }
+    if dir.is_empty() {
+        return format!("/repos/{repo}/contents");
+    }
+    // Cada segmento escapado: `safe_subpath` barra `..`, mas espaço, `?` e `#` mudariam a URL.
+    let dir = dir.split('/').map(url_escape).collect::<Vec<_>>().join("/");
+    format!("/repos/{repo}/contents/{dir}")
 }
 
 /// Lista a pasta `dir` (raiz se vazio) do repositório em `git_ref`. `dir` já passou por `safe_subpath`.
@@ -423,6 +436,13 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn contents_path_escapa_cada_segmento() {
+        assert_eq!(contents_path("o/r", ""), "/repos/o/r/contents");
+        assert_eq!(contents_path("o/r", "apps/web"), "/repos/o/r/contents/apps/web");
+        assert_eq!(contents_path("o/r", "meu app/x?y#z"), "/repos/o/r/contents/meu%20app/x%3Fy%23z");
+    }
 
     #[test]
     fn manifest_and_html_escape_are_well_formed() {

@@ -3598,12 +3598,35 @@ fn validate_optional_api_base(raw: Option<&str>, prod_default_prefix: &str) -> R
     let Some(base) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let ok = base.starts_with(prod_default_prefix)
-        || (cfg!(test) && (base.starts_with("http://127.0.0.1:") || base.starts_with("http://localhost:")));
+    let ok = same_api_origin(base, prod_default_prefix) || (cfg!(test) && is_loopback_http(base));
     if !ok {
         return Err(bad("api_base inválido".into()));
     }
     Ok(Some(base.trim_end_matches('/').to_string()))
+}
+
+/// Mesmo esquema, host e porta do padrão, sem usuário/senha. Comparar por prefixo deixava passar
+/// `https://api.github.com@outro-host` e `https://api.github.com.outro-host`.
+fn same_api_origin(raw: &str, expected: &str) -> bool {
+    match (reqwest::Url::parse(raw), reqwest::Url::parse(expected)) {
+        (Ok(u), Ok(e)) => {
+            u.username().is_empty()
+                && u.password().is_none()
+                && u.scheme() == e.scheme()
+                && u.host_str() == e.host_str()
+                && u.port_or_known_default() == e.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+fn is_loopback_http(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|u| {
+        u.scheme() == "http"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+    })
 }
 
 async fn cloudflare_connect(
@@ -5056,6 +5079,23 @@ fn router_with_oauth_override(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_base_exige_host_exato_sem_usuario() {
+        let gh = "https://api.github.com";
+        assert!(validate_optional_api_base(Some("https://api.github.com/"), gh).is_ok());
+        for ruim in [
+            "https://api.github.com@evil.example",
+            "https://api.github.com.evil.example",
+            "https://user:pw@api.github.com",
+            "http://api.github.com",
+            "https://api.github.com:8443",
+        ] {
+            assert!(validate_optional_api_base(Some(ruim), gh).is_err(), "aceitou {ruim}");
+        }
+        assert!(validate_optional_api_base(Some("http://127.0.0.1:9/gh"), gh).is_ok());
+        assert!(validate_optional_api_base(Some("http://127.0.0.1:9@evil.example"), gh).is_err());
+    }
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     use hyper_util::client::legacy::{Client as HyperClient, connect::HttpConnector};
