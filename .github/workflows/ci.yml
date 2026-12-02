@@ -22,17 +22,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
+        # A versão vem do rust-toolchain.toml: o CI não muda de clippy sozinho quando sai um stable novo.
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          tc=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$tc"
+          rustup toolchain install "$tc" --profile minimal --component rustfmt,clippy
+          rustup default "$tc"
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Formatação
         run: cargo fmt --check
       - name: Clippy
