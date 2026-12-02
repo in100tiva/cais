@@ -7,7 +7,13 @@ import { pushToast } from "../Toast";
 import { useI18n } from "../../i18n";
 import type { ScheduledTask } from "../../types";
 
-export function TabTasks({ appId }: { appId: number }): JSX.Element {
+export function TabTasks({
+  appId,
+  canEdit = true,
+}: {
+  appId: number;
+  canEdit?: boolean;
+}): JSX.Element {
   const { t } = useI18n();
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [name, setName] = useState("");
@@ -65,6 +71,7 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
             {t("appTasks.title")}
           </h3>
         </div>
+        {canEdit && (
         <form class="stack" onSubmit={handleAdd}>
           <div class="grid-3">
             <div class="field">
@@ -113,6 +120,7 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
             </button>
           </div>
         </form>
+        )}
 
         {tasks.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -155,14 +163,16 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
                         )}
                       </td>
                       <td>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleDelete(task.id)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDelete(task.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

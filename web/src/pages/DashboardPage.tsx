@@ -6,14 +6,21 @@ import { Icon } from "../components/Icon";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { useI18n } from "../i18n";
-import type { AppView, HostMetrics, ManagedDatabase, UptimeCheck } from "../types";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { AppView, HostMetrics, ManagedDatabase, UptimeCheck, UserInfo } from "../types";
 
 interface DashboardPageProps {
+  user: UserInfo | null;
   onNavigate: (path: string) => void;
 }
 
-export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
+export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Element {
   const { t } = useI18n();
+  const canCreateApp = hasPerm(user, "apps", "create");
+  const canUpdateApp = hasPerm(user, "apps", "update");
+  const canCreateDb = hasPerm(user, "databases", "create");
+  const canDeployTpl = hasPerm(user, "templates", "create") || hasPerm(user, "templates", "update");
+  const readOnly = isReadOnlyRole(user);
   const [metrics, setMetrics] = useState<HostMetrics | null>(null);
   const [apps, setApps] = useState<AppView[]>([]);
   const [dbs, setDbs] = useState<ManagedDatabase[]>([]);
@@ -101,14 +108,22 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
           <p class="page-subtitle">{t("dashboard.subtitle")}</p>
         </div>
         <div class="header-actions">
+          {readOnly && (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          )}
           <button type="button" class="btn btn-sm" onClick={() => void load()} disabled={loading}>
             <Icon name="refresh" size={14} />
             <span>{t("common.refresh")}</span>
           </button>
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => onNavigate("/apps")}>
-            <Icon name="plus" size={14} />
-            <span>{t("dashboard.newApp")}</span>
-          </button>
+          {canCreateApp && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => onNavigate("/apps")}>
+              <Icon name="plus" size={14} />
+              <span>{t("dashboard.newApp")}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -248,18 +263,24 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
           {t("dashboard.quickActions")}
         </p>
         <div class="row">
-          <button type="button" class="btn btn-sm" onClick={() => onNavigate("/apps")}>
-            <Icon name="plus" size={14} />
-            <span>{t("dashboard.newApp")}</span>
-          </button>
-          <button type="button" class="btn btn-sm" onClick={() => onNavigate("/databases")}>
-            <Icon name="database" size={14} />
-            <span>{t("dashboard.newDatabase")}</span>
-          </button>
-          <button type="button" class="btn btn-sm" onClick={() => onNavigate("/templates")}>
-            <Icon name="catalog" size={14} />
-            <span>{t("dashboard.openCatalog")}</span>
-          </button>
+          {canCreateApp && (
+            <button type="button" class="btn btn-sm" onClick={() => onNavigate("/apps")}>
+              <Icon name="plus" size={14} />
+              <span>{t("dashboard.newApp")}</span>
+            </button>
+          )}
+          {canCreateDb && (
+            <button type="button" class="btn btn-sm" onClick={() => onNavigate("/databases")}>
+              <Icon name="database" size={14} />
+              <span>{t("dashboard.newDatabase")}</span>
+            </button>
+          )}
+          {canDeployTpl && (
+            <button type="button" class="btn btn-sm" onClick={() => onNavigate("/templates")}>
+              <Icon name="catalog" size={14} />
+              <span>{t("dashboard.openCatalog")}</span>
+            </button>
+          )}
           <a href="/status" target="_blank" rel="noopener noreferrer" class="btn btn-sm">
             <Icon name="external" size={14} />
             <span>{t("nav.statusPage")}</span>
@@ -312,12 +333,16 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                       icon: <Icon name="apps" size={14} />,
                       onSelect: () => onNavigate(`/apps/${app.id}`),
                     },
-                    {
-                      id: "deploy",
-                      label: t("apps.deployNow"),
-                      icon: <Icon name="rocket" size={14} />,
-                      onSelect: () => void handleQuickDeploy(app),
-                    },
+                    ...(canUpdateApp
+                      ? [
+                          {
+                            id: "deploy",
+                            label: t("apps.deployNow"),
+                            icon: <Icon name="rocket" size={14} />,
+                            onSelect: () => void handleQuickDeploy(app),
+                          } as ActionMenuLine,
+                        ]
+                      : []),
                     {
                       id: "logs",
                       label: t("apps.tabLogs"),
@@ -326,7 +351,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                     },
                   ];
 
-                  if (app.container) {
+                  if (app.container && canUpdateApp) {
                     rowLines.push({
                       id: "toggle",
                       label: app.upstream ? t("apps.stop") : t("apps.start"),
@@ -382,14 +407,16 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                       </td>
                       <td>
                         <div class="row" style={{ gap: "6px", justifyContent: "flex-end" }}>
-                          <button
-                            type="button"
-                            class="btn btn-sm"
-                            onClick={() => void handleQuickDeploy(app)}
-                          >
-                            <Icon name="rocket" size={13} />
-                            <span>{t("dashboard.deployBtn")}</span>
-                          </button>
+                          {canUpdateApp && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => void handleQuickDeploy(app)}
+                            >
+                              <Icon name="rocket" size={13} />
+                              <span>{t("dashboard.deployBtn")}</span>
+                            </button>
+                          )}
                           <ActionMenu
                             ariaLabel={`${t("common.actions")} · ${app.name}`}
                             align="end"

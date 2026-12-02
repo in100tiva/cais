@@ -13,10 +13,22 @@ import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
-import type { AppView, BuildPack, ClusterNode, Environment, Project } from "../types";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { AppView, BuildPack, ClusterNode, Environment, Project, UserInfo } from "../types";
 
-export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void }): JSX.Element {
+export function AppsPage({
+  user,
+  onNavigate,
+}: {
+  user: UserInfo | null;
+  onNavigate: (path: string) => void;
+}): JSX.Element {
   const { t } = useI18n();
+  const canCreateApp = hasPerm(user, "apps", "create");
+  const canCreateProj = hasPerm(user, "projects", "create");
+  const canUpdateApp = hasPerm(user, "apps", "update");
+  const canDeleteApp = hasPerm(user, "apps", "delete");
+  const readOnly = isReadOnlyRole(user);
   const baseId = useId();
   const [apps, setApps] = useState<AppView[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -72,12 +84,14 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
     setEnvsByProject(map);
   }, []);
 
+  const canReadNodes = hasPerm(user, "nodes", "read");
+
   const load = useCallback(async () => {
     setLoading(true);
     const [aRes, pRes, nRes] = await Promise.allSettled([
       apiFetch<unknown>("/api/apps"),
       apiFetch<unknown>("/api/projects"),
-      apiFetch<unknown>("/api/nodes"),
+      canReadNodes ? apiFetch<unknown>("/api/nodes") : Promise.resolve([]),
     ]);
     if (aRes.status === "fulfilled") {
       setApps(extractArray<AppView>(aRes.value, ["apps"]));
@@ -94,7 +108,7 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
       await loadEnvsFor(projList);
     }
     setLoading(false);
-  }, [loadEnvsFor, newEnvProjId]);
+  }, [canReadNodes, loadEnvsFor, newEnvProjId]);
 
   useEffect(() => {
     void load();
@@ -307,20 +321,30 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
           <p class="page-subtitle">{t("apps.subtitle")}</p>
         </div>
         <div class="header-actions">
-          <button type="button" class="btn btn-sm" onClick={() => setCreateProjOpen(true)}>
-            <Icon name="folder" size={14} />
-            <span>{t("apps.newProject")}</span>
-          </button>
-          {projects.length > 0 && (
+          {readOnly && (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          )}
+          {canCreateProj && (
+            <button type="button" class="btn btn-sm" onClick={() => setCreateProjOpen(true)}>
+              <Icon name="folder" size={14} />
+              <span>{t("apps.newProject")}</span>
+            </button>
+          )}
+          {canCreateProj && projects.length > 0 && (
             <button type="button" class="btn btn-sm" onClick={() => setCreateEnvOpen(true)}>
               <Icon name="plus" size={14} />
               <span>{t("apps.newEnv")}</span>
             </button>
           )}
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateAppOpen(true)}>
-            <Icon name="plus" size={14} />
-            <span>{t("apps.newApp")}</span>
-          </button>
+          {canCreateApp && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateAppOpen(true)}>
+              <Icon name="plus" size={14} />
+              <span>{t("apps.newApp")}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -372,7 +396,7 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
           <Icon name="apps" size={28} />
           <h3>{loading ? t("common.loading") : t("apps.emptyTitle")}</h3>
           {!loading && <p>{t("apps.emptyDesc")}</p>}
-          {!loading && (
+          {!loading && canCreateApp && (
             <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateAppOpen(true)}>
               <Icon name="plus" size={14} />
               <span>{t("apps.newApp")}</span>
@@ -408,12 +432,16 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                     icon: <Icon name="apps" size={14} />,
                     onSelect: () => onNavigate(`/apps/${app.id}`),
                   },
-                  {
-                    id: "deploy",
-                    label: t("apps.deployNow"),
-                    icon: <Icon name="rocket" size={14} />,
-                    onSelect: () => void handleDeploy(app),
-                  },
+                  ...(canUpdateApp
+                    ? [
+                        {
+                          id: "deploy",
+                          label: t("apps.deployNow"),
+                          icon: <Icon name="rocket" size={14} />,
+                          onSelect: () => void handleDeploy(app),
+                        } as ActionMenuLine,
+                      ]
+                    : []),
                   {
                     id: "logs",
                     label: t("apps.tabLogs"),
@@ -422,7 +450,7 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                   },
                 ];
 
-                if (app.container) {
+                if (app.container && canUpdateApp) {
                   actionLines.push(
                     {
                       id: "toggle",
@@ -453,17 +481,19 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                   );
                 }
 
-                actionLines.push(
-                  { kind: "separator", id: `sep-del-${app.id}` },
-                  {
-                    id: "delete",
-                    label: t("common.delete"),
-                    icon: <Icon name="trash" size={14} />,
-                    tone: "danger",
-                    opensModal: true,
-                    onSelect: () => setDeleteTarget(app),
-                  },
-                );
+                if (canDeleteApp) {
+                  actionLines.push(
+                    { kind: "separator", id: `sep-del-${app.id}` },
+                    {
+                      id: "delete",
+                      label: t("common.delete"),
+                      icon: <Icon name="trash" size={14} />,
+                      tone: "danger",
+                      opensModal: true,
+                      onSelect: () => setDeleteTarget(app),
+                    },
+                  );
+                }
 
                 return (
                   <tr key={app.id}>
@@ -509,10 +539,12 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                     </td>
                     <td>
                       <div class="row" style={{ gap: "6px", justifyContent: "flex-end" }}>
-                        <button type="button" class="btn btn-sm" onClick={() => void handleDeploy(app)}>
-                          <Icon name="rocket" size={13} />
-                          <span>{t("apps.deployNow")}</span>
-                        </button>
+                        {canUpdateApp && (
+                          <button type="button" class="btn btn-sm" onClick={() => void handleDeploy(app)}>
+                            <Icon name="rocket" size={13} />
+                            <span>{t("apps.deployNow")}</span>
+                          </button>
+                        )}
                         <ActionMenu
                           ariaLabel={`${t("common.actions")} · ${app.name}`}
                           align="end"

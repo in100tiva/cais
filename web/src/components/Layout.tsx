@@ -1,6 +1,7 @@
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useI18n } from "../i18n";
+import { canAccessSettings, hasPerm, roleLabelKey } from "../lib/rbac";
 import { THEME_TRANSITION_ATTR, toggleThemeCircular } from "../lib/themeTransition";
 import type { UserInfo } from "../types";
 import { BrandLogo } from "./BrandLogo";
@@ -24,6 +25,8 @@ interface NavEntry {
   labelKey: string;
   icon: IconName;
   matchPrefix?: boolean;
+  requiresAdmin?: boolean;
+  requiresResource?: string;
 }
 
 const NAV_ITEMS: NavEntry[] = [
@@ -33,8 +36,8 @@ const NAV_ITEMS: NavEntry[] = [
   { path: "/templates", labelKey: "nav.templates", icon: "catalog" },
   { path: "/backups", labelKey: "nav.backups", icon: "backup" },
   { path: "/alerts", labelKey: "nav.alerts", icon: "alert" },
-  { path: "/integrations", labelKey: "nav.integrations", icon: "plug" },
-  { path: "/settings", labelKey: "nav.settings", icon: "settings" },
+  { path: "/integrations", labelKey: "nav.integrations", icon: "plug", requiresResource: "integrations" },
+  { path: "/settings", labelKey: "nav.settings", icon: "settings", requiresAdmin: true },
 ];
 
 interface SidebarContentProps {
@@ -58,9 +61,21 @@ function SidebarContent({
 }: SidebarContentProps): JSX.Element {
   const { t } = useI18n();
   const themeBtnRef = useRef<HTMLButtonElement>(null);
-  const displayName =
-    user?.name || user?.email || user?.role || t("settings.roleAdmin");
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  const displayName = user?.name || user?.email || t(roleLabelKey(user?.role));
   const initial = displayName.trim().charAt(0).toUpperCase() || "C";
+  const showSettings = canAccessSettings(user);
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) =>
+      (!item.requiresAdmin || showSettings) &&
+      (!item.requiresResource || hasPerm(user, item.requiresResource, "read")),
+  );
+  const accountActive = currentPath === "/account";
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [user?.avatar_url]);
 
   return (
     <>
@@ -80,7 +95,7 @@ function SidebarContent({
       </div>
 
       <nav class="sidebar-nav" aria-label={t("nav.menu")}>
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const active = item.matchPrefix
             ? currentPath === item.path || currentPath.startsWith(`${item.path}/`)
             : currentPath === item.path;
@@ -137,12 +152,37 @@ function SidebarContent({
           </span>
         </button>
 
-        <div class="user-strip">
-          <span class="user-avatar" aria-hidden="true">
-            {initial}
+        <a
+          href="/account"
+          aria-current={accountActive ? "page" : undefined}
+          aria-label={`${displayName} · ${t("account.title")}`}
+          title={t("account.title")}
+          class={`nav-item user-strip-link${accountActive ? " active" : ""}`}
+          onClick={(e) => {
+            e.preventDefault();
+            onNavigateItem("/account");
+          }}
+        >
+          {user?.avatar_url && !avatarFailed ? (
+            <img
+              src={user.avatar_url}
+              alt={displayName}
+              class="user-avatar user-avatar-img"
+              onError={() => setAvatarFailed(true)}
+            />
+          ) : (
+            <span class="user-avatar" aria-hidden="true">
+              {initial}
+            </span>
+          )}
+          <span class="nav-label user-strip-meta">
+            <span class="user-strip-name">{displayName}</span>
+            <span class="user-strip-sub">
+              <span>{t(roleLabelKey(user?.role))}</span>
+              {user?.totp_enabled && <span class="user-strip-2fa mono">2FA</span>}
+            </span>
           </span>
-          <span class="nav-label user-strip-name">{displayName}</span>
-        </div>
+        </a>
 
         <button
           type="button"

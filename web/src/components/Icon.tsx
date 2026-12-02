@@ -36,7 +36,11 @@ export type IconName =
   | "chevronDown"
   | "chevronUp"
   | "search"
-  | "moreVertical";
+  | "moreVertical"
+  | "user"
+  | "users"
+  | "qr"
+  | "eye";
 
 const PATHS: Record<IconName, string> = {
   dashboard: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
@@ -80,6 +84,11 @@ const PATHS: Record<IconName, string> = {
   search: "M11 19a8 8 0 100-16 8 8 0 000 16zm10 2l-4.35-4.35",
   moreVertical:
     "M12 5.5a.5.5 0 110-1 .5.5 0 010 1zm0 6.5a.5.5 0 110-1 .5.5 0 010 1zm0 6.5a.5.5 0 110-1 .5.5 0 010 1z",
+  user: "M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2m8-10a4 4 0 100-8 4 4 0 000 8z",
+  users:
+    "M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2m8-10a4 4 0 100-8 4 4 0 000 8zm14 10v-2a4 4 0 00-3-3.87m-4-12a4 4 0 010 7.75",
+  qr: "M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h3v3h-3v-3zm4 4h3v3h-3v-3zm-4 3h3m4-7v3",
+  eye: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8zm11 3a3 3 0 100-6 3 3 0 000 6z",
 };
 
 export function Icon({
@@ -109,6 +118,43 @@ export function Icon({
       style={{ flexShrink: 0 }}
     >
       <path d={PATHS[name]} />
+    </svg>
+  );
+}
+
+/** Ícone monocromático oficial do GitHub para botões OAuth e badges de identidade. */
+export function GitHubIcon({ size = 16, class: classProp }: { size?: number; class?: string }): JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      class={classProp}
+      style={{ flexShrink: 0 }}
+    >
+      <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+    </svg>
+  );
+}
+
+/** Ícone monocromático do Google para botões OAuth e badges de identidade. */
+export function GoogleIcon({ size = 16, class: classProp }: { size?: number; class?: string }): JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      class={classProp}
+      style={{ flexShrink: 0 }}
+    >
+      <path d="M21.805 10.023H12.2v3.955h5.523c-.239 1.271-.965 2.348-2.056 3.073v2.553h3.326c1.946-1.792 3.068-4.432 3.068-7.554 0-.695-.063-1.366-.256-2.027z" />
+      <path d="M12.2 22c2.77 0 5.095-.918 6.793-2.487l-3.326-2.553c-.918.615-2.094.98-3.467.98-2.665 0-4.922-1.8-5.73-4.219H3.034v2.634C4.723 19.708 8.192 22 12.2 22z" />
+      <path d="M6.47 13.721A5.97 5.97 0 016.158 12c0-.597.103-1.178.312-1.721V7.645H3.034A9.97 9.97 0 002 12c0 1.613.386 3.139 1.034 4.355l3.436-2.634z" />
+      <path d="M12.2 6.06c1.506 0 2.858.518 3.922 1.535l2.942-2.942C17.29 3.001 14.965 2 12.2 2 8.192 2 4.723 4.292 3.034 7.645l3.436 2.634c.808-2.419 3.065-4.219 5.73-4.219z" />
     </svg>
   );
 }

@@ -2,12 +2,24 @@ export type LocaleCode = "pt-BR" | "en" | "zh-CN" | "hi" | "es" | "fr";
 
 export type BuildPack = "auto" | "dockerfile" | "compose" | "railpack" | "static" | "image";
 
+export type UserRole = "owner" | "admin" | "developer" | "intern";
+
+export type RbacAction = "create" | "read" | "update" | "delete";
+
 export interface UserInfo {
   id?: number;
   email?: string;
   name?: string;
   role?: string;
+  status?: "invited" | "active" | string;
+  avatar_url?: string | null;
+  providers?: string[];
   totp_enabled?: boolean;
+  recovery_codes_remaining?: number;
+  is_legacy_token?: boolean;
+  permissions?: Record<string, string[]>;
+  last_login_at?: string | null;
+  created_at?: string;
 }
 
 export interface AuthMeResponse {
@@ -18,6 +30,66 @@ export interface AuthMeResponse {
 export interface LoginResponse {
   token: string;
   user?: UserInfo | null;
+}
+
+export interface AuthProvidersResponse {
+  github: boolean;
+  google: boolean;
+  has_users: boolean;
+}
+
+export interface OAuthExchangeResponse {
+  token: string;
+  user?: UserInfo | null;
+}
+
+export interface TwoFactorCompleteResponse {
+  token: string;
+  user?: UserInfo | null;
+  used_recovery_code?: boolean;
+}
+
+export interface MfaChallengeState {
+  challenge: string;
+  provider?: string;
+  email?: string;
+}
+
+export interface OAuthProviderConfig {
+  provider: "github" | "google" | string;
+  enabled: boolean;
+  client_id: string;
+  has_client_secret: boolean;
+  callback_url: string;
+  from_env?: boolean;
+}
+
+export interface OAuthConfigResponse {
+  providers: OAuthProviderConfig[];
+}
+
+export interface RbacCrudFlags {
+  create: boolean;
+  read: boolean;
+  update: boolean;
+  delete: boolean;
+}
+
+export interface RbacRoleInfo {
+  role: string;
+  label: string;
+  description: string;
+}
+
+export interface RbacMatrixResource {
+  resource: string;
+  label?: string;
+  permissions: Record<string, RbacCrudFlags>;
+}
+
+export interface RbacMatrixResponse {
+  roles: RbacRoleInfo[];
+  resources: RbacMatrixResource[];
 }
 
 export interface HostMetrics {
@@ -365,4 +437,13 @@ export interface CleanupReport {
 export interface TotpSetupResponse {
   secret: string;
   otpauth_uri: string;
+}
+
+export interface TotpVerifyResponse {
+  enabled: boolean;
+  recovery_codes?: string[];
+}
+
+export interface TotpRecoveryRegenerateResponse {
+  recovery_codes: string[];
 }

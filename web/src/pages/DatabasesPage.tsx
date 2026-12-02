@@ -8,10 +8,16 @@ import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
-import type { AppView, DatabaseEngine, ManagedDatabase } from "../types";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
+import type { AppView, DatabaseEngine, ManagedDatabase, UserInfo } from "../types";
 
-export function DatabasesPage(): JSX.Element {
+export function DatabasesPage({ user }: { user: UserInfo | null }): JSX.Element {
   const { t } = useI18n();
+  const canCreate = hasPerm(user, "databases", "create");
+  const canUpdate = hasPerm(user, "databases", "update");
+  const canDelete = hasPerm(user, "databases", "delete");
+  const canRestore = canDelete;
+  const readOnly = isReadOnlyRole(user);
   const [dbs, setDbs] = useState<ManagedDatabase[]>([]);
   const [apps, setApps] = useState<AppView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -143,10 +149,18 @@ export function DatabasesPage(): JSX.Element {
           <p class="page-subtitle">{t("databases.subtitle")}</p>
         </div>
         <div class="header-actions">
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
-            <Icon name="plus" size={14} />
-            <span>{t("databases.newDb")}</span>
-          </button>
+          {readOnly && (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          )}
+          {canCreate && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
+              <Icon name="plus" size={14} />
+              <span>{t("databases.newDb")}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -155,7 +169,7 @@ export function DatabasesPage(): JSX.Element {
           <Icon name="database" size={28} />
           <h3>{loading ? t("common.loading") : t("databases.emptyTitle")}</h3>
           {!loading && <p>{t("databases.emptyDesc")}</p>}
-          {!loading && (
+          {!loading && canCreate && (
             <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
               <Icon name="plus" size={14} />
               <span>{t("databases.newDb")}</span>
@@ -203,48 +217,64 @@ export function DatabasesPage(): JSX.Element {
                     </td>
                     <td>
                       <div class="row" style={{ gap: "6px" }}>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onClick={() => setWireTarget(db)}
-                          disabled={apps.length === 0}
-                        >
-                          <Icon name="plug" size={13} />
-                          <span>{t("databases.wireBtn")}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onClick={() => void handleLifecycle(db.id, running ? "stop" : "start")}
-                        >
-                          <Icon name={running ? "stop" : "play"} size={13} />
-                          <span>{running ? t("apps.stop") : t("apps.start")}</span>
-                        </button>
-                        <ActionMenu
-                          ariaLabel={t("common.actions")}
-                          align="end"
-                          width={220}
-                          triggerClassName="btn btn-ghost btn-icon btn-sm"
-                          lines={[
-                            {
-                              id: "restore",
-                              label: t("databases.restoreBtn"),
-                              icon: <Icon name="backup" size={14} />,
-                              opensModal: true,
-                              onSelect: () => setRestoreTarget(db),
-                            },
-                            { kind: "separator", id: "sep" },
-                            {
-                              id: "delete",
-                              label: t("common.delete"),
-                              icon: <Icon name="trash" size={14} />,
-                              tone: "danger",
-                              onSelect: () => void handleDelete(db),
-                            },
-                          ]}
-                        >
-                          {() => <Icon name="moreVertical" size={15} />}
-                        </ActionMenu>
+                        {canUpdate && (
+                          <>
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => setWireTarget(db)}
+                              disabled={apps.length === 0}
+                            >
+                              <Icon name="plug" size={13} />
+                              <span>{t("databases.wireBtn")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => void handleLifecycle(db.id, running ? "stop" : "start")}
+                            >
+                              <Icon name={running ? "stop" : "play"} size={13} />
+                              <span>{running ? t("apps.stop") : t("apps.start")}</span>
+                            </button>
+                          </>
+                        )}
+                        {(canRestore || canDelete) && (
+                          <ActionMenu
+                            ariaLabel={t("common.actions")}
+                            align="end"
+                            width={220}
+                            triggerClassName="btn btn-ghost btn-icon btn-sm"
+                            lines={[
+                              ...(canRestore
+                                ? [
+                                    {
+                                      id: "restore",
+                                      label: t("databases.restoreBtn"),
+                                      icon: <Icon name="backup" size={14} />,
+                                      opensModal: true,
+                                      onSelect: () => setRestoreTarget(db),
+                                    },
+                                  ]
+                                : []),
+                              ...(canRestore && canDelete
+                                ? [{ kind: "separator" as const, id: "sep" }]
+                                : []),
+                              ...(canDelete
+                                ? [
+                                    {
+                                      id: "delete",
+                                      label: t("common.delete"),
+                                      icon: <Icon name="trash" size={14} />,
+                                      tone: "danger" as const,
+                                      onSelect: () => void handleDelete(db),
+                                    },
+                                  ]
+                                : []),
+                            ]}
+                          >
+                            {() => <Icon name="moreVertical" size={15} />}
+                          </ActionMenu>
+                        )}
                       </div>
                     </td>
                   </tr>

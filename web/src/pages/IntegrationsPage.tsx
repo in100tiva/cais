@@ -6,6 +6,7 @@ import { Icon } from "../components/Icon";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { useI18n } from "../i18n";
+import { hasPerm, isReadOnlyRole } from "../lib/rbac";
 import type {
   CloudflareZone,
   ClusterNode,
@@ -13,10 +14,21 @@ import type {
   IntegrationItem,
   SecretProviderItem,
   SecretProviderKind,
+  UserInfo,
 } from "../types";
 
-export function IntegrationsPage(): JSX.Element {
+export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Element {
   const { t } = useI18n();
+  const canReadIntegrations = hasPerm(user, "integrations", "read");
+  const canEditIntegrations =
+    hasPerm(user, "integrations", "create") || hasPerm(user, "integrations", "update");
+  const canDeleteIntegrations = hasPerm(user, "integrations", "delete");
+  const canEditSecrets = hasPerm(user, "secrets", "create") || hasPerm(user, "secrets", "update");
+  const canDeleteSecrets = hasPerm(user, "secrets", "delete");
+  const canReadSecrets = hasPerm(user, "secrets", "read");
+  const canEditNodes = hasPerm(user, "nodes", "create") || hasPerm(user, "nodes", "update");
+  const canDeleteNodes = hasPerm(user, "nodes", "delete");
+  const readOnly = isReadOnlyRole(user);
   const [integrations, setIntegrations] = useState<IntegrationItem[]>([]);
   const [zones, setZones] = useState<CloudflareZone[]>([]);
   const [providers, setProviders] = useState<SecretProviderItem[]>([]);
@@ -55,12 +67,13 @@ export function IntegrationsPage(): JSX.Element {
   const [tsScript, setTsScript] = useState("");
 
   const loadAll = useCallback(async () => {
+    if (!canReadIntegrations) return;
     const [iRes, zRes, pRes, gRes, nRes] = await Promise.allSettled([
       apiFetch<unknown>("/api/integrations"),
       apiFetch<unknown>("/api/integrations/cloudflare/zones"),
-      apiFetch<unknown>("/api/secrets/providers"),
+      canReadSecrets ? apiFetch<unknown>("/api/secrets/providers") : Promise.resolve([]),
       apiFetch<unknown>("/api/integrations/github/apps"),
-      apiFetch<unknown>("/api/nodes"),
+      hasPerm(user, "nodes", "read") ? apiFetch<unknown>("/api/nodes") : Promise.resolve([]),
     ]);
     if (iRes.status === "fulfilled") {
       setIntegrations(extractArray<IntegrationItem>(iRes.value, ["integrations"]));
@@ -79,11 +92,35 @@ export function IntegrationsPage(): JSX.Element {
     if (nRes.status === "fulfilled") {
       setNodes(extractArray<ClusterNode>(nRes.value, ["nodes"]));
     }
-  }, [cfZoneId]);
+  }, [canReadIntegrations, canReadSecrets, cfZoneId, user]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  if (!canReadIntegrations) {
+    return (
+      <div class="stack screen-in">
+        <div class="page-header">
+          <div>
+            <div class="kicker">RBAC · RESTRICTED</div>
+            <h1 class="page-title serif-title">{t("integrations.title")}</h1>
+          </div>
+          {readOnly && (
+            <div class="header-actions">
+              <span class="badge badge-readonly">
+                <Icon name="eye" size={12} />
+                <span>{t("rbac.readOnlyInternPill")}</span>
+              </span>
+            </div>
+          )}
+        </div>
+        <div class="card">
+          <div class="notice notice-warn">{t("rbac.integrationsRestrictedNotice")}</div>
+        </div>
+      </div>
+    );
+  }
 
   const cfInt = integrations.find((i) => (i.kind || i.provider) === "cloudflare");
   const cfConnected = Boolean(cfInt && (cfInt.enabled !== false || cfInt.status === "connected" || zones.length > 0));
@@ -339,10 +376,25 @@ export function IntegrationsPage(): JSX.Element {
           <h1 class="page-title serif-title">{t("integrations.title")}</h1>
           <p class="page-subtitle">{t("integrations.subtitle")}</p>
         </div>
-        <button type="button" class="btn btn-sm" onClick={() => void loadAll()}>
-          <Icon name="refresh" size={14} />
-          <span>{t("common.refresh")}</span>
-        </button>
+        <div class="header-actions">
+          {readOnly ? (
+            <span class="badge badge-readonly">
+              <Icon name="eye" size={12} />
+              <span>{t("rbac.readOnlyInternPill")}</span>
+            </span>
+          ) : (
+            !canEditIntegrations && (
+              <span class="badge badge-readonly">
+                <Icon name="eye" size={12} />
+                <span>{t("rbac.readOnlySectionPill")}</span>
+              </span>
+            )
+          )}
+          <button type="button" class="btn btn-sm" onClick={() => void loadAll()}>
+            <Icon name="refresh" size={14} />
+            <span>{t("common.refresh")}</span>
+          </button>
+        </div>
       </div>
 
       {/* 1. Suíte Cloudflare Gratuita */}
@@ -365,7 +417,7 @@ export function IntegrationsPage(): JSX.Element {
               tone={cfConnected ? "ok" : "neutral"}
               label={cfConnected ? t("integrations.cfConnectedBadge") : t("integrations.statusAvailable")}
             />
-            {cfConnected && (
+            {cfConnected && canDeleteIntegrations && (
               <button type="button" class="btn btn-danger btn-sm" onClick={() => void handleCfDisconnect()}>
                 {t("integrations.cfDisconnectBtn")}
               </button>
@@ -373,6 +425,8 @@ export function IntegrationsPage(): JSX.Element {
           </div>
         </div>
 
+        {canEditIntegrations && (
+        <>
         <div class="row">
           <button type="button" class="btn btn-sm" onClick={() => void handleCfTemplateUrl()}>
             <Icon name="external" size={14} />
@@ -400,6 +454,8 @@ export function IntegrationsPage(): JSX.Element {
             {t("integrations.cfConnectBtn")}
           </button>
         </form>
+        </>
+        )}
 
         <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
           <div class="row-between">
@@ -453,6 +509,8 @@ export function IntegrationsPage(): JSX.Element {
           )}
         </div>
 
+        {canEditIntegrations && (
+        <>
         <div class="grid-2" style={{ gap: "20px" }}>
           {/* Tunnel */}
           <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
@@ -614,6 +672,8 @@ export function IntegrationsPage(): JSX.Element {
             </button>
           </div>
         </div>
+        </>
+        )}
       </section>
 
       {/* 2. KeyHybrid & Cofres de Secrets */}
@@ -631,16 +691,19 @@ export function IntegrationsPage(): JSX.Element {
               {t("integrations.secretsDesc")}
             </p>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleSetupManagedKh()}>
-            <Icon name="shield" size={14} />
-            <span>{t("integrations.khSetupManagedBtn")}</span>
-          </button>
+          {canEditSecrets && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleSetupManagedKh()}>
+              <Icon name="shield" size={14} />
+              <span>{t("integrations.khSetupManagedBtn")}</span>
+            </button>
+          )}
         </div>
 
         <div class="notice" style={{ fontSize: "12.5px" }}>
           {t("integrations.khManagedNote")}
         </div>
 
+        {canEditSecrets && (
         <form class="stack" onSubmit={handleAddProvider} style={{ paddingTop: "14px", borderTop: "1px solid var(--border)" }}>
           <div class="grid-3">
             <input
@@ -687,6 +750,7 @@ export function IntegrationsPage(): JSX.Element {
             </div>
           </div>
         </form>
+        )}
 
         {keysPreview && <div class="notice mono">{keysPreview}</div>}
 
@@ -712,20 +776,26 @@ export function IntegrationsPage(): JSX.Element {
                     </td>
                     <td style={{ textAlign: "right" }}>
                       <div class="row" style={{ justifyContent: "flex-end", gap: "6px" }}>
-                        <button type="button" class="btn btn-sm" onClick={() => void handleTestProvider(p.id)}>
-                          {t("integrations.testProviderBtn")}
-                        </button>
-                        <button type="button" class="btn btn-sm" onClick={() => void handleListProviderKeys(p.id)}>
-                          {t("integrations.listKeysBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleDeleteProvider(p.id)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {canEditSecrets && (
+                          <button type="button" class="btn btn-sm" onClick={() => void handleTestProvider(p.id)}>
+                            {t("integrations.testProviderBtn")}
+                          </button>
+                        )}
+                        {canReadSecrets && (
+                          <button type="button" class="btn btn-sm" onClick={() => void handleListProviderKeys(p.id)}>
+                            {t("integrations.listKeysBtn")}
+                          </button>
+                        )}
+                        {canDeleteSecrets && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDeleteProvider(p.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -748,10 +818,12 @@ export function IntegrationsPage(): JSX.Element {
               {t("integrations.ghSectionDesc")}
             </p>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleCreateGhApp()}>
-            <Icon name="external" size={14} />
-            <span>{t("integrations.ghCreateBtn")}</span>
-          </button>
+          {canEditIntegrations && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleCreateGhApp()}>
+              <Icon name="external" size={14} />
+              <span>{t("integrations.ghCreateBtn")}</span>
+            </button>
+          )}
         </div>
 
         {ghApps.length === 0 ? (
@@ -783,14 +855,16 @@ export function IntegrationsPage(): JSX.Element {
                       />
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-icon btn-sm"
-                        aria-label={t("common.delete")}
-                        onClick={() => void handleDeleteGhApp(g.id)}
-                      >
-                        <Icon name="trash" size={14} />
-                      </button>
+                      {canDeleteIntegrations && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-icon btn-sm"
+                          aria-label={t("common.delete")}
+                          onClick={() => void handleDeleteGhApp(g.id)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -817,6 +891,7 @@ export function IntegrationsPage(): JSX.Element {
           </div>
         </div>
 
+        {canEditNodes && (
         <form class="stack" onSubmit={handleAddNode}>
           <div class="grid-3">
             <input
@@ -872,6 +947,7 @@ export function IntegrationsPage(): JSX.Element {
             </div>
           </div>
         </form>
+        )}
 
         {nodes.length === 0 ? (
           <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
@@ -901,17 +977,21 @@ export function IntegrationsPage(): JSX.Element {
                     </td>
                     <td style={{ textAlign: "right" }}>
                       <div class="row" style={{ justifyContent: "flex-end", gap: "6px" }}>
-                        <button type="button" class="btn btn-sm" onClick={() => void handleCheckNode(node.id)}>
-                          {t("integrations.checkNodeBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleDeleteNode(node.id)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                        {canEditNodes && (
+                          <button type="button" class="btn btn-sm" onClick={() => void handleCheckNode(node.id)}>
+                            {t("integrations.checkNodeBtn")}
+                          </button>
+                        )}
+                        {canDeleteNodes && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDeleteNode(node.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -921,6 +1001,7 @@ export function IntegrationsPage(): JSX.Element {
           </div>
         )}
 
+        {canEditNodes && (
         <div class="stack" style={{ paddingTop: "16px", borderTop: "1px solid var(--border)" }}>
           <div>
             <div class="kicker">TAILSCALE · BOOTSTRAP</div>
@@ -972,6 +1053,7 @@ export function IntegrationsPage(): JSX.Element {
             </div>
           )}
         </div>
+        )}
       </section>
 
       {/* 5. MCP Server */}

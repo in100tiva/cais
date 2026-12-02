@@ -1,20 +1,30 @@
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
-import { ApiHttpError, apiJson, setStoredToken } from "../api";
-import { Icon } from "../components/Icon";
+import { ApiHttpError, apiFetch, apiJson, setStoredToken } from "../api";
 import { BrandLogo } from "../components/BrandLogo";
+import { GitHubIcon, GoogleIcon, Icon } from "../components/Icon";
 import { LangCompactSelect } from "../components/LangSelector";
 import type { ThemeMode } from "../components/Layout";
+import { pushToast } from "../components/Toast";
 import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
 import { toggleThemeCircular } from "../lib/themeTransition";
-import type { LoginResponse, UserInfo } from "../types";
+import type {
+  AuthProvidersResponse,
+  LoginResponse,
+  MfaChallengeState,
+  TwoFactorCompleteResponse,
+  UserInfo,
+} from "../types";
 
 interface LoginPageProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onSuccess: (user: UserInfo | null) => void;
   initialNotice?: string | null;
+  authError?: string | null;
+  mfaChallenge?: MfaChallengeState | null;
+  onClearMfaChallenge?: () => void;
 }
 
 export function LoginPage({
@@ -22,35 +32,76 @@ export function LoginPage({
   onToggleTheme,
   onSuccess,
   initialNotice,
+  authError,
+  mfaChallenge,
+  onClearMfaChallenge,
 }: LoginPageProps): JSX.Element {
   const { t } = useI18n();
   const themeBtnRef = useRef<HTMLButtonElement>(null);
-  const [mode, setMode] = useState<"email" | "token">("email");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [totpCode, setTotpCode] = useState("");
-  const [needsTotp, setNeedsTotp] = useState(false);
+
+  const [providers, setProviders] = useState<AuthProvidersResponse>({
+    github: false,
+    google: false,
+    has_users: true,
+  });
+  const [providersLoaded, setProvidersLoaded] = useState(false);
+
+  const [tokenOpen, setTokenOpen] = useState(false);
   const [token, setToken] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
   const [remember, setRemember] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(initialNotice || null);
 
-  const handleSubmit = async (e: Event) => {
+  useEffect(() => {
+    if (initialNotice) {
+      setError(initialNotice);
+    }
+  }, [initialNotice]);
+
+  useEffect(() => {
+    apiFetch<AuthProvidersResponse>("/api/auth/providers", { skipAuthRedirect: true })
+      .then((res) => {
+        if (res) {
+          setProviders({
+            github: Boolean(res.github),
+            google: Boolean(res.google),
+            has_users: res.has_users ?? true,
+          });
+        }
+      })
+      .catch(() => {
+        // Mantém fallback seguro com accordion de token disponível
+      })
+      .finally(() => setProvidersLoaded(true));
+  }, []);
+
+  const mappedAuthError = (() => {
+    if (!authError) return null;
+    if (authError === "not_invited") return t("auth.errNotInvited");
+    if (authError === "unverified_email") return t("auth.errUnverifiedEmail");
+    if (authError === "oauth_denied") return t("auth.errOAuthDenied");
+    if (authError === "oauth_failed") return t("auth.errOAuthFailed");
+    return t("auth.errGeneric", { code: authError });
+  })();
+
+  const visibleError = error || mappedAuthError;
+
+  const startOAuth = (provider: "github" | "google") => {
+    window.location.assign(`/api/auth/oauth/${provider}/start`);
+  };
+
+  const handleTokenSubmit = async (e: Event) => {
     e.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      const body =
-        mode === "token"
-          ? { token: token.trim() }
-          : {
-              email: email.trim(),
-              password,
-              ...(totpCode.trim() ? { totp_code: totpCode.trim() } : {}),
-            };
-      const res = await apiJson<LoginResponse>("POST", "/api/auth/login", body, {
-        skipAuthRedirect: true,
-      });
+      const res = await apiJson<LoginResponse>(
+        "POST",
+        "/api/auth/login",
+        { token: token.trim() },
+        { skipAuthRedirect: true },
+      );
       if (!res?.token) {
         setError(t("auth.invalidCredentials"));
         return;
@@ -59,14 +110,6 @@ export function LoginPage({
       onSuccess(res.user ?? null);
     } catch (err) {
       if (err instanceof ApiHttpError) {
-        const p = err.payload;
-        const asksTotp =
-          Boolean(p?.totp_required) ||
-          err.message.toLowerCase().includes("totp") ||
-          err.message.toLowerCase().includes("2fa");
-        if (asksTotp) {
-          setNeedsTotp(true);
-        }
         setError(err.message || t("auth.invalidCredentials"));
       } else {
         setError(t("auth.invalidCredentials"));
@@ -75,6 +118,43 @@ export function LoginPage({
       setLoading(false);
     }
   };
+
+  const handleMfaSubmit = async (e: Event) => {
+    e.preventDefault();
+    if (!mfaChallenge) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiJson<TwoFactorCompleteResponse>(
+        "POST",
+        "/api/auth/2fa/complete",
+        {
+          challenge: mfaChallenge.challenge,
+          code: mfaCode.trim(),
+        },
+        { skipAuthRedirect: true },
+      );
+      if (!res?.token) {
+        setError(t("auth.invalidMfaCode"));
+        return;
+      }
+      setStoredToken(res.token, remember);
+      if (res.used_recovery_code) {
+        pushToast("info", t("auth.recoveryCodeUsed"));
+      }
+      onSuccess(res.user ?? null);
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        setError(err.message || t("auth.invalidMfaCode"));
+      } else {
+        setError(t("auth.invalidMfaCode"));
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const hasAnyOAuth = providers.github || providers.google;
 
   return (
     <div class="auth-page">
@@ -151,129 +231,201 @@ export function LoginPage({
               Cais PaaS
             </p>
           </div>
-          <h2 class="serif-title" style={{ margin: "0 0 18px", fontSize: "23px", lineHeight: 1.15 }}>
-            {t("auth.title")}
-          </h2>
 
-          <div class="auth-mode-switch" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "email"}
-              class={`auth-mode-btn${mode === "email" ? " active" : ""}`}
-              onClick={() => {
-                setMode("email");
-                setError(null);
-              }}
-            >
-              {t("auth.modeEmail")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "token"}
-              class={`auth-mode-btn${mode === "token" ? " active" : ""}`}
-              onClick={() => {
-                setMode("token");
-                setError(null);
-              }}
-            >
-              {t("auth.modeToken")}
-            </button>
-          </div>
+          {mfaChallenge ? (
+            <>
+              <h2 class="serif-title" style={{ margin: "0 0 8px", fontSize: "23px", lineHeight: 1.15 }}>
+                {t("auth.mfaTitle")}
+              </h2>
+              <p class="muted" style={{ margin: "0 0 14px", fontSize: "13px" }}>
+                {t("auth.mfaSubtitle")}
+              </p>
 
-          {error && (
-            <div class="notice notice-err" style={{ marginBottom: "14px" }}>
-              {error}
-            </div>
-          )}
+              {(mfaChallenge.provider || mfaChallenge.email) && (
+                <div class="row" style={{ gap: "6px", marginBottom: "14px" }}>
+                  {mfaChallenge.provider && (
+                    <span class="badge">
+                      {mfaChallenge.provider === "github" ? (
+                        <GitHubIcon size={12} />
+                      ) : (
+                        <GoogleIcon size={12} />
+                      )}
+                      <span>{mfaChallenge.provider === "github" ? "GitHub" : "Google"}</span>
+                    </span>
+                  )}
+                  {mfaChallenge.email && (
+                    <span
+                      class="badge mono"
+                      style={{ maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {mfaChallenge.email}
+                    </span>
+                  )}
+                </div>
+              )}
 
-          <form class="stack" onSubmit={handleSubmit}>
-            {mode === "email" ? (
-              <>
+              {visibleError && (
+                <div class="notice notice-err" style={{ marginBottom: "14px" }}>
+                  {visibleError}
+                </div>
+              )}
+
+              <form class="stack" onSubmit={handleMfaSubmit}>
                 <div class="field">
-                  <label class="field-label" for="auth-email">
-                    {t("auth.email")}
+                  <label class="field-label" for="auth-mfa-code">
+                    {t("auth.mfaCodeLabel")}
                   </label>
                   <input
-                    id="auth-email"
-                    class="input"
-                    type="email"
+                    id="auth-mfa-code"
+                    class="input mono tabular-nums"
+                    type="text"
                     required
-                    autocomplete="email"
-                    placeholder={t("auth.emailPlaceholder")}
-                    value={email}
-                    onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+                    autoFocus
+                    autoComplete="one-time-code"
+                    maxLength={16}
+                    placeholder={t("auth.mfaCodePlaceholder")}
+                    value={mfaCode}
+                    onInput={(e) => setMfaCode((e.target as HTMLInputElement).value)}
                   />
+                  <span class="field-hint">{t("auth.mfaCodeHint")}</span>
                 </div>
-                <div class="field">
-                  <label class="field-label" for="auth-pass">
-                    {t("auth.password")}
-                  </label>
-                  <input
-                    id="auth-pass"
-                    class="input"
-                    type="password"
-                    required
-                    autocomplete="current-password"
-                    placeholder={t("auth.passwordPlaceholder")}
-                    value={password}
-                    onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
-                  />
-                </div>
-                {(needsTotp || totpCode.length > 0) && (
-                  <div class="field">
-                    <label class="field-label" for="auth-totp">
-                      {t("auth.totpCode")}
-                    </label>
-                    <input
-                      id="auth-totp"
-                      class="input mono"
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={8}
-                      autoFocus={needsTotp}
-                      placeholder={t("auth.totpPlaceholder")}
-                      value={totpCode}
-                      onInput={(e) => setTotpCode((e.target as HTMLInputElement).value)}
-                    />
-                    <span class="field-hint">{t("auth.totpHint")}</span>
-                  </div>
-                )}
-              </>
-            ) : (
-              <div class="field">
-                <label class="field-label" for="auth-token">
-                  {t("auth.tokenLabel")}
-                </label>
-                <input
-                  id="auth-token"
-                  class="input mono"
-                  type="password"
-                  required
-                  placeholder={t("auth.tokenPlaceholder")}
-                  value={token}
-                  onInput={(e) => setToken((e.target as HTMLInputElement).value)}
+
+                <Toggle
+                  id="auth-remember"
+                  checked={remember}
+                  onChange={setRemember}
+                  label={t("auth.rememberSession")}
                 />
+
+                <button
+                  type="submit"
+                  class="btn btn-primary"
+                  disabled={loading || !mfaCode.trim()}
+                  style={{ width: "100%", height: "44px", borderRadius: "14px" }}
+                >
+                  {loading ? t("auth.signingIn") : t("auth.mfaVerifyBtn")}
+                </button>
+
+                {onClearMfaChallenge && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setError(null);
+                      setMfaCode("");
+                      onClearMfaChallenge();
+                    }}
+                  >
+                    <Icon name="back" size={14} />
+                    <span>{t("common.back")}</span>
+                  </button>
+                )}
+              </form>
+            </>
+          ) : (
+            <>
+              <h2 class="serif-title" style={{ margin: "0 0 6px", fontSize: "23px", lineHeight: 1.15 }}>
+                {t("auth.title")}
+              </h2>
+              <p class="muted" style={{ margin: "0 0 18px", fontSize: "13px" }}>
+                {t("auth.passwordlessSubtitle")}
+              </p>
+
+              {visibleError && (
+                <div class="notice notice-err" style={{ marginBottom: "14px" }}>
+                  {visibleError}
+                </div>
+              )}
+
+              {!providersLoaded ? (
+                <div class="muted mono" style={{ fontSize: "12.5px", padding: "12px 0" }}>
+                  {t("common.loading")}
+                </div>
+              ) : hasAnyOAuth ? (
+                <div class="stack" style={{ gap: "10px" }}>
+                  {providers.github && (
+                    <button
+                      type="button"
+                      class="btn btn-primary auth-oauth-btn"
+                      onClick={() => startOAuth("github")}
+                    >
+                      <GitHubIcon size={18} />
+                      <span>{t("auth.continueGithub")}</span>
+                    </button>
+                  )}
+                  {providers.google && (
+                    <button
+                      type="button"
+                      class="btn auth-oauth-btn"
+                      onClick={() => startOAuth("google")}
+                    >
+                      <GoogleIcon size={18} />
+                      <span>{t("auth.continueGoogle")}</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div class="notice stack" style={{ gap: "6px" }}>
+                  <strong style={{ fontSize: "13.5px" }}>{t("auth.noOAuthTitle")}</strong>
+                  <span style={{ fontSize: "12.5px", lineHeight: 1.5 }}>{t("auth.noOAuthDesc")}</span>
+                </div>
+              )}
+
+              <div class="auth-accordion">
+                <button
+                  type="button"
+                  class="auth-accordion-trigger"
+                  aria-expanded={tokenOpen}
+                  onClick={() => {
+                    setTokenOpen((prev) => !prev);
+                    setError(null);
+                  }}
+                >
+                  <span class="row" style={{ gap: "8px" }}>
+                    <Icon name="key" size={14} />
+                    <span>{t("auth.tokenAccordionBtn")}</span>
+                  </span>
+                  <Icon name={tokenOpen ? "chevronUp" : "chevronDown"} size={14} />
+                </button>
+
+                {tokenOpen && (
+                  <form class="stack" style={{ marginTop: "12px" }} onSubmit={handleTokenSubmit}>
+                    <div class="field">
+                      <label class="field-label" for="auth-token">
+                        {t("auth.tokenLabel")}
+                      </label>
+                      <input
+                        id="auth-token"
+                        class="input mono"
+                        type="password"
+                        required
+                        autoFocus
+                        placeholder={t("auth.tokenPlaceholder")}
+                        value={token}
+                        onInput={(e) => setToken((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+
+                    <Toggle
+                      id="auth-remember"
+                      checked={remember}
+                      onChange={setRemember}
+                      label={t("auth.rememberSession")}
+                    />
+
+                    <button
+                      type="submit"
+                      class="btn btn-primary"
+                      disabled={loading || !token.trim()}
+                      style={{ width: "100%", height: "42px", borderRadius: "13px" }}
+                    >
+                      {loading ? t("auth.signingIn") : t("auth.signIn")}
+                    </button>
+                  </form>
+                )}
               </div>
-            )}
-
-            <Toggle
-              id="auth-remember"
-              checked={remember}
-              onChange={setRemember}
-              label={t("auth.rememberSession")}
-            />
-
-            <button
-              type="submit"
-              class="btn btn-primary"
-              disabled={loading}
-              style={{ width: "100%", height: "44px", borderRadius: "14px" }}
-            >
-              {loading ? t("auth.signingIn") : t("auth.signIn")}
-            </button>
-          </form>
+            </>
+          )}
         </div>
       </section>
     </div>
