@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray, streamSse } from "../../api";
+import { SelectMenu, type SelectOption } from "../dropdown";
 import { Icon } from "../Icon";
 import { StatusBadge } from "../StatusBadge";
 import { pushToast } from "../Toast";
@@ -138,8 +139,14 @@ export function TabLogsDeploys({
           ? t("appLogs.error")
           : t("appLogs.ended", { status: endStatus || "-" });
 
+  const deployOptions: SelectOption[] = deploys.map((d) => ({
+    value: String(d.id),
+    label: `#${d.id} (${d.status})`,
+    hint: d.commit_sha ? d.commit_sha.slice(0, 8) : undefined,
+  }));
+
   return (
-    <div class="stack">
+    <div class="stack tab-panel">
       <div class="card stack">
         <div class="row-between">
           <div class="row">
@@ -162,19 +169,17 @@ export function TabLogsDeploys({
 
           <div class="row" style={{ gap: "6px" }}>
             {mode === "deploy" && deploys.length > 0 && (
-              <select
-                class="select"
-                aria-label={t("appLogs.selectDeploy")}
-                style={{ width: "auto", padding: "5px 9px", fontSize: "12px" }}
-                value={selectedDepId ?? ""}
-                onChange={(e) => setSelectedDepId(Number((e.target as HTMLSelectElement).value))}
-              >
-                {deploys.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    #{d.id} ({d.status})
-                  </option>
-                ))}
-              </select>
+              <div style={{ minWidth: "165px" }}>
+                <SelectMenu
+                  size="sm"
+                  align="end"
+                  ariaLabel={t("appLogs.selectDeploy")}
+                  value={selectedDepId != null ? String(selectedDepId) : null}
+                  options={deployOptions}
+                  searchable={deployOptions.length >= 8}
+                  onChange={(v) => setSelectedDepId(Number(v))}
+                />
+              </div>
             )}
             <button
               type="button"
@@ -216,9 +221,12 @@ export function TabLogsDeploys({
 
       <div class="card stack">
         <div class="row-between">
-          <h3 class="card-title" style={{ margin: 0 }}>
-            {t("appLogs.historyTitle")}
-          </h3>
+          <div>
+            <div class="kicker">DEPLOYMENTS · SSE</div>
+            <h3 class="card-title" style={{ margin: 0 }}>
+              {t("appLogs.historyTitle")}
+            </h3>
+          </div>
           <button type="button" class="btn btn-sm" onClick={() => void loadDeploys()}>
             <Icon name="refresh" size={13} />
             <span>{t("common.refresh")}</span>
@@ -226,11 +234,11 @@ export function TabLogsDeploys({
         </div>
 
         {deploys.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("appLogs.noDeploys")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <thead>
                 <tr>
@@ -253,7 +261,7 @@ export function TabLogsDeploys({
                           : "neutral";
                   return (
                     <tr key={dep.id}>
-                      <td class="mono" style={{ fontWeight: 650 }}>
+                      <td class="mono tabular-nums" style={{ fontWeight: 650 }}>
                         #{dep.id}
                       </td>
                       <td>
@@ -265,7 +273,7 @@ export function TabLogsDeploys({
                         )}
                       </td>
                       <td class="mono">{dep.stage || "-"}</td>
-                      <td class="mono">{dep.commit_sha ? dep.commit_sha.slice(0, 8) : "-"}</td>
+                      <td class="mono tabular-nums">{dep.commit_sha ? dep.commit_sha.slice(0, 8) : "-"}</td>
                       <td>
                         <div class="row" style={{ gap: "6px" }}>
                           <button

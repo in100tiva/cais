@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useId, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import { SelectMenu, type SelectOption } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { pushToast } from "../components/Toast";
@@ -9,6 +10,7 @@ import type { AppView, Environment, OneClickTemplate, Project } from "../types";
 
 export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => void }): JSX.Element {
   const { t } = useI18n();
+  const baseId = useId();
   const [templates, setTemplates] = useState<OneClickTemplate[]>([]);
   const [apps, setApps] = useState<AppView[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -113,11 +115,36 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
 
   const availEnvs = projectId ? envsByProject[Number(projectId)] || [] : [];
 
+  const categoryOptions: SelectOption[] = [
+    { value: "", label: t("templates.allCategories") },
+    ...categories.map((cat) => ({ value: cat, label: cat })),
+  ];
+
+  const projectOptions: SelectOption[] = [
+    { value: "", label: t("common.none") },
+    ...projects.map((p) => ({ value: String(p.id), label: p.name })),
+  ];
+
+  const envOptions: SelectOption[] = [
+    { value: "", label: t("common.none") },
+    ...availEnvs.map((env) => ({ value: String(env.id), label: env.name })),
+  ];
+
+  const wireAppOptions: SelectOption[] = [
+    { value: "", label: t("templates.noWire") },
+    ...apps.map((a) => ({
+      value: String(a.id),
+      label: a.name,
+      hint: a.domain || a.source,
+    })),
+  ];
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("templates.title")}</h1>
+          <p class="kicker">1-CLICK STACKS</p>
+          <h1 class="page-title serif-title">{t("templates.title")}</h1>
           <p class="page-subtitle">{t("templates.subtitle")}</p>
         </div>
       </div>
@@ -134,19 +161,16 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
             />
           </div>
           {categories.length > 0 && (
-            <div style={{ flex: "1 1 170px" }}>
-              <select
-                class="select"
+            <div style={{ flex: "1 1 190px" }}>
+              <SelectMenu
                 value={category}
-                onChange={(e) => setCategory((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("templates.allCategories")}</option>
-                {categories.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
+                options={categoryOptions}
+                onChange={setCategory}
+                ariaLabel={t("templates.allCategories")}
+                placeholder={t("templates.allCategories")}
+                size="md"
+                searchable={categoryOptions.length >= 8}
+              />
             </div>
           )}
         </div>
@@ -161,13 +185,27 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
       ) : (
         <div class="grid-3">
           {filtered.map((tpl) => (
-            <div key={tpl.slug} class="card stack" style={{ justifyContent: "space-between" }}>
+            <div
+              key={tpl.slug}
+              class="card card-interactive stack"
+              style={{ justifyContent: "space-between", borderRadius: "24px" }}
+              onClick={(e) => {
+                const target = e.target as Element | null;
+                if (!target?.closest("button, a")) {
+                  openModal(tpl);
+                }
+              }}
+            >
               <div>
-                <div class="row-between" style={{ marginBottom: "8px" }}>
-                  <strong style={{ fontSize: "15.5px" }}>{tpl.name}</strong>
-                  {tpl.category && <span class="badge">{tpl.category}</span>}
+                <div class="row-between" style={{ marginBottom: "8px", alignItems: "flex-start" }}>
+                  <div>
+                    {tpl.category && <p class="kicker" style={{ marginBottom: "4px" }}>{tpl.category}</p>}
+                    <h3 class="serif-title" style={{ margin: 0, fontSize: "18.5px", lineHeight: 1.2 }}>
+                      {tpl.name}
+                    </h3>
+                  </div>
                 </div>
-                <p class="muted" style={{ margin: "0 0 10px", fontSize: "13px" }}>
+                <p class="muted" style={{ margin: "0 0 12px", fontSize: "13px", lineHeight: 1.5 }}>
                   {tpl.description || tpl.slug}
                 </p>
                 {(() => {
@@ -187,7 +225,7 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
                   ) : null;
                 })()}
               </div>
-              <div class="row-between" style={{ paddingTop: "8px", borderTop: "1px solid var(--border)" }}>
+              <div class="row-between" style={{ paddingTop: "10px", borderTop: "1px solid var(--border)" }}>
                 <span class="mono muted" style={{ fontSize: "11.5px" }}>
                   {tpl.image || tpl.slug}
                 </span>
@@ -209,8 +247,11 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
         <form class="stack" onSubmit={handleDeploy}>
           <div class="notice">{t("templates.secretsHint")}</div>
           <div class="field">
-            <label class="field-label">{t("templates.serviceName")}</label>
+            <label class="field-label" for={`${baseId}-service-name`}>
+              {t("templates.serviceName")}
+            </label>
             <input
+              id={`${baseId}-service-name`}
               class="input mono"
               required
               value={serviceName}
@@ -221,45 +262,44 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
           {projects.length > 0 && (
             <div class="grid-2">
               <div class="field">
-                <label class="field-label">{t("apps.selectProject")}</label>
-                <select
-                  class="select"
+                <label id={`${baseId}-proj-lbl`} class="field-label">
+                  {t("apps.selectProject")}
+                </label>
+                <SelectMenu
+                  id={`${baseId}-proj`}
                   value={projectId}
-                  onChange={(e) => {
-                    setProjectId((e.target as HTMLSelectElement).value);
+                  options={projectOptions}
+                  onChange={(val) => {
+                    setProjectId(val);
                     setEnvId("");
                   }}
-                >
-                  <option value="">{t("common.none")}</option>
-                  {projects.map((p) => (
-                    <option key={p.id} value={String(p.id)}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                  ariaLabelledBy={`${baseId}-proj-lbl`}
+                  searchable={projectOptions.length >= 8}
+                />
               </div>
               <div class="field">
-                <label class="field-label">{t("apps.selectEnv")}</label>
-                <select
-                  class="select"
+                <label id={`${baseId}-env-lbl`} class="field-label">
+                  {t("apps.selectEnv")}
+                </label>
+                <SelectMenu
+                  id={`${baseId}-env`}
                   value={envId}
+                  options={envOptions}
                   disabled={!projectId}
-                  onChange={(e) => setEnvId((e.target as HTMLSelectElement).value)}
-                >
-                  <option value="">{t("common.none")}</option>
-                  {availEnvs.map((env) => (
-                    <option key={env.id} value={String(env.id)}>
-                      {env.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setEnvId}
+                  ariaLabelledBy={`${baseId}-env-lbl`}
+                  searchable={envOptions.length >= 8}
+                />
               </div>
             </div>
           )}
 
           <div class="field">
-            <label class="field-label">{t("templates.domainOptional")}</label>
+            <label class="field-label" for={`${baseId}-domain`}>
+              {t("templates.domainOptional")}
+            </label>
             <input
+              id={`${baseId}-domain`}
               class="input mono"
               placeholder={t("appDomains.domainPlaceholder")}
               value={domain}
@@ -269,19 +309,17 @@ export function TemplatesPage({ onNavigate }: { onNavigate: (path: string) => vo
 
           {apps.length > 0 && (
             <div class="field">
-              <label class="field-label">{t("templates.wireApp")}</label>
-              <select
-                class="select"
+              <label id={`${baseId}-wire-lbl`} class="field-label">
+                {t("templates.wireApp")}
+              </label>
+              <SelectMenu
+                id={`${baseId}-wire`}
                 value={wireAppId}
-                onChange={(e) => setWireAppId((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("templates.noWire")}</option>
-                {apps.map((a) => (
-                  <option key={a.id} value={String(a.id)}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
+                options={wireAppOptions}
+                onChange={setWireAppId}
+                ariaLabelledBy={`${baseId}-wire-lbl`}
+                searchable={wireAppOptions.length >= 8}
+              />
             </div>
           )}
 

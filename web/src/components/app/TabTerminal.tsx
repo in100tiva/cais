@@ -134,9 +134,10 @@ export function TabTerminal({ app }: { app: AppView }): JSX.Element {
         : t("appTerminal.disconnected");
 
   return (
-    <div class="card stack">
+    <div class="card stack tab-panel">
       <div class="row-between">
         <div>
+          <div class="kicker">WEBSOCKET · SHELL</div>
           <h3 class="card-title" style={{ marginBottom: "2px" }}>
             {t("appTerminal.title")}
           </h3>

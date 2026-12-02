@@ -1,5 +1,5 @@
-import { useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
+import { useEffect, useState } from "preact/hooks";
 import { useI18n } from "../i18n";
 import { Icon } from "./Icon";
 
@@ -52,7 +52,7 @@ export function ToastContainer(): JSX.Element | null {
     <div class="toast-stack" role="status" aria-live="polite">
       {items.map((item) => (
         <div key={item.id} class={`toast toast-${item.kind}`}>
-          <span>{item.text}</span>
+          <span class="toast-text">{item.text}</span>
           <button
             type="button"
             class="btn btn-ghost btn-icon btn-sm"

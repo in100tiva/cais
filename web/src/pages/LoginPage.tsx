@@ -1,10 +1,12 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { ApiHttpError, apiJson, setStoredToken } from "../api";
 import { Icon } from "../components/Icon";
 import { LangCompactSelect } from "../components/LangSelector";
 import type { ThemeMode } from "../components/Layout";
+import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
+import { toggleThemeCircular } from "../lib/themeTransition";
 import type { LoginResponse, UserInfo } from "../types";
 
 interface LoginPageProps {
@@ -21,6 +23,7 @@ export function LoginPage({
   initialNotice,
 }: LoginPageProps): JSX.Element {
   const { t } = useI18n();
+  const themeBtnRef = useRef<HTMLButtonElement>(null);
   const [mode, setMode] = useState<"email" | "token">("email");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -74,68 +77,68 @@ export function LoginPage({
 
   return (
     <div class="auth-page">
-      <svg class="auth-bg-svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-        <defs>
-          <radialGradient id="caisGlow" cx="25%" cy="20%" r="60%">
-            <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.22" />
-            <stop offset="100%" stop-color="#3b82f6" stop-opacity="0" />
-          </radialGradient>
-        </defs>
-        <rect width="1440" height="900" fill="url(#caisGlow)" />
-        <g fill="none" stroke="currentColor" stroke-opacity="0.08" stroke-width="1.2">
-          <path d="M-80 680 C 240 540, 480 760, 820 620 S 1220 480, 1520 610" />
-          <path d="M-80 730 C 260 590, 500 810, 840 670 S 1240 530, 1520 660" />
-          <path d="M-80 780 C 280 640, 520 860, 860 720 S 1260 580, 1520 710" />
-          <path d="M-80 220 C 310 120, 620 290, 980 150 S 1320 90, 1520 190" />
-        </g>
-      </svg>
-
       <section class="auth-hero">
-        <div class="brand-mark">
-          <span class="brand-icon">C</span>
+        <svg
+          class="auth-bg-svg"
+          viewBox="0 0 900 900"
+          preserveAspectRatio="xMidYMid slice"
+          aria-hidden="true"
+        >
+          <g fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="1">
+            <circle cx="140" cy="170" r="190" />
+            <circle cx="760" cy="760" r="270" />
+            <path d="M-80 680 C 160 560, 420 740, 960 520" />
+            <path d="M-80 735 C 190 615, 450 795, 960 575" />
+          </g>
+        </svg>
+
+        <div class="brand-mark" style={{ position: "relative", zIndex: 1 }}>
+          <span class="brand-icon" aria-hidden="true">
+            C
+          </span>
           <span>Cais</span>
         </div>
 
-        <div>
-          <h1 class="auth-headline">{t("auth.tagline")}</h1>
+        <div style={{ position: "relative", zIndex: 1 }}>
+          <p class="kicker">CAIS · SELF-HOSTED PAAS</p>
+          <h1 class="auth-headline serif-title">{t("auth.tagline")}</h1>
           <p class="auth-sub">{t("auth.subtitle")}</p>
-          <div class="auth-features">
-            <div class="auth-feature-item">
-              <Icon name="check" size={16} />
+          <div class="auth-features timeline">
+            <div class="auth-feature-item timeline-item">
               <span>{t("auth.featZeroDowntime")}</span>
             </div>
-            <div class="auth-feature-item">
-              <Icon name="lock" size={16} />
+            <div class="auth-feature-item timeline-item">
               <span>{t("auth.featTls")}</span>
             </div>
-            <div class="auth-feature-item">
-              <Icon name="apps" size={16} />
+            <div class="auth-feature-item timeline-item">
               <span>{t("auth.featSingleBinary")}</span>
             </div>
           </div>
         </div>
 
-        <div class="muted mono" style={{ fontSize: "12px" }}>
-          Cais PaaS
+        <div class="kicker" style={{ position: "relative", zIndex: 1 }}>
+          DOCKER · SQLITE · ACME TLS
         </div>
       </section>
 
-      <section class="auth-card-col">
-        <div
-          style={{
-            position: "absolute",
-            top: "18px",
-            right: "20px",
-            display: "flex",
-            gap: "8px",
-            alignItems: "center",
-          }}
-        >
-          <LangCompactSelect persistBackend={false} />
+      <section class="auth-sheet">
+        <div class="auth-notch" aria-hidden="true" />
+
+        <div class="auth-topbar">
+          <LangCompactSelect persistBackend={false} align="end" />
           <button
+            ref={themeBtnRef}
             type="button"
             class="btn btn-ghost btn-icon btn-sm"
-            onClick={onToggleTheme}
+            onClick={() =>
+              toggleThemeCircular({
+                origin: themeBtnRef.current?.getBoundingClientRect() ?? null,
+                current: theme,
+                next: theme === "dark" ? "light" : "dark",
+                apply: onToggleTheme,
+              })
+            }
+            title={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
             aria-label={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
           >
             <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
@@ -143,7 +146,12 @@ export function LoginPage({
         </div>
 
         <div class="auth-card">
-          <h2 style={{ margin: "0 0 16px", fontSize: "19px", fontWeight: 700 }}>{t("auth.title")}</h2>
+          <p class="kicker" style={{ marginBottom: "6px" }}>
+            Cais PaaS
+          </p>
+          <h2 class="serif-title" style={{ margin: "0 0 18px", fontSize: "23px", lineHeight: 1.15 }}>
+            {t("auth.title")}
+          </h2>
 
           <div class="auth-mode-switch" role="tablist">
             <button
@@ -248,16 +256,19 @@ export function LoginPage({
               </div>
             )}
 
-            <label class="checkbox-row">
-              <input
-                type="checkbox"
-                checked={remember}
-                onChange={(e) => setRemember((e.target as HTMLInputElement).checked)}
-              />
-              <span>{t("auth.rememberSession")}</span>
-            </label>
+            <Toggle
+              id="auth-remember"
+              checked={remember}
+              onChange={setRemember}
+              label={t("auth.rememberSession")}
+            />
 
-            <button type="submit" class="btn btn-primary" disabled={loading} style={{ width: "100%" }}>
+            <button
+              type="submit"
+              class="btn btn-primary"
+              disabled={loading}
+              style={{ width: "100%", height: "44px", borderRadius: "14px" }}
+            >
               {loading ? t("auth.signingIn") : t("auth.signIn")}
             </button>
           </form>

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import { ActionMenu, SelectMenu, type SelectOption } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
+import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
 import type { AppView, DatabaseEngine, ManagedDatabase } from "../types";
 
@@ -118,11 +120,26 @@ export function DatabasesPage(): JSX.Element {
     }
   };
 
+  const engineOptions: SelectOption[] = [
+    { value: "postgres", label: "PostgreSQL", hint: "pgvector" },
+    { value: "redis", label: "Redis" },
+    { value: "mysql", label: "MySQL" },
+    { value: "mariadb", label: "MariaDB" },
+    { value: "mongodb", label: "MongoDB" },
+  ];
+
+  const appOptions: SelectOption[] = apps.map((a) => ({
+    value: String(a.id),
+    label: a.name,
+    hint: a.domain || a.source,
+  }));
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("databases.title")}</h1>
+          <div class="kicker">POSTGRES · REDIS · MYSQL · MONGO</div>
+          <h1 class="page-title serif-title">{t("databases.title")}</h1>
           <p class="page-subtitle">{t("databases.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -163,7 +180,7 @@ export function DatabasesPage(): JSX.Element {
                   <tr key={db.id}>
                     <td>
                       <div style={{ fontWeight: 700 }}>{db.name}</div>
-                      <div class="muted mono" style={{ fontSize: "12px" }}>
+                      <div class="muted mono tabular-nums" style={{ fontSize: "12px" }}>
                         {db.public_port
                           ? t("databases.accessPublic", { port: db.public_port })
                           : t("databases.accessPrivate")}
@@ -203,21 +220,31 @@ export function DatabasesPage(): JSX.Element {
                           <Icon name={running ? "stop" : "play"} size={13} />
                           <span>{running ? t("apps.stop") : t("apps.start")}</span>
                         </button>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onClick={() => setRestoreTarget(db)}
+                        <ActionMenu
+                          ariaLabel={t("common.actions")}
+                          align="end"
+                          width={220}
+                          triggerClassName="btn btn-ghost btn-icon btn-sm"
+                          lines={[
+                            {
+                              id: "restore",
+                              label: t("databases.restoreBtn"),
+                              icon: <Icon name="backup" size={14} />,
+                              opensModal: true,
+                              onSelect: () => setRestoreTarget(db),
+                            },
+                            { kind: "separator", id: "sep" },
+                            {
+                              id: "delete",
+                              label: t("common.delete"),
+                              icon: <Icon name="trash" size={14} />,
+                              tone: "danger",
+                              onSelect: () => void handleDelete(db),
+                            },
+                          ]}
                         >
-                          {t("databases.restoreBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
-                          onClick={() => void handleDelete(db)}
-                        >
-                          <Icon name="trash" size={14} />
-                        </button>
+                          {() => <Icon name="moreVertical" size={15} />}
+                        </ActionMenu>
                       </div>
                     </td>
                   </tr>
@@ -242,36 +269,25 @@ export function DatabasesPage(): JSX.Element {
           </div>
           <div class="field">
             <label class="field-label">{t("databases.engine")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={engine}
-              onChange={(e) => setEngine((e.target as HTMLSelectElement).value as DatabaseEngine)}
-            >
-              <option value="postgres">PostgreSQL</option>
-              <option value="redis">Redis</option>
-              <option value="mysql">MySQL</option>
-              <option value="mariadb">MariaDB</option>
-              <option value="mongodb">MongoDB</option>
-            </select>
+              options={engineOptions}
+              onChange={(v) => setEngine(v as DatabaseEngine)}
+              ariaLabel={t("databases.engine")}
+            />
           </div>
           {engine === "postgres" && (
-            <label class="checkbox-row">
-              <input
-                type="checkbox"
-                checked={pgvector}
-                onChange={(e) => setPgvector((e.target as HTMLInputElement).checked)}
-              />
-              <span>{t("databases.pgvector")}</span>
-            </label>
-          )}
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={publicPort}
-              onChange={(e) => setPublicPort((e.target as HTMLInputElement).checked)}
+            <Toggle
+              checked={pgvector}
+              onChange={setPgvector}
+              label={t("databases.pgvector")}
             />
-            <span>{t("databases.publicPort")}</span>
-          </label>
+          )}
+          <Toggle
+            checked={publicPort}
+            onChange={setPublicPort}
+            label={t("databases.publicPort")}
+          />
           <div class="row" style={{ justifyContent: "flex-end" }}>
             <button type="button" class="btn" onClick={() => setCreateOpen(false)}>
               {t("common.cancel")}
@@ -292,17 +308,13 @@ export function DatabasesPage(): JSX.Element {
           <div class="notice">{t("databases.wireExplain")}</div>
           <div class="field">
             <label class="field-label">{t("databases.wireSelectApp")}</label>
-            <select
-              class="select"
-              value={wireAppId}
-              onChange={(e) => setWireAppId((e.target as HTMLSelectElement).value)}
-            >
-              {apps.map((a) => (
-                <option key={a.id} value={String(a.id)}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
+            <SelectMenu
+              value={wireAppId || null}
+              options={appOptions}
+              onChange={setWireAppId}
+              searchable={appOptions.length >= 8}
+              ariaLabel={t("databases.wireSelectApp")}
+            />
           </div>
           <div class="row" style={{ justifyContent: "flex-end" }}>
             <button type="button" class="btn" onClick={() => setWireTarget(null)}>

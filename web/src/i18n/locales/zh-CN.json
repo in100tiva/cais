@@ -39,6 +39,9 @@
   "common.deleted": "记录已删除",
   "common.updated": "记录已更新",
   "common.confirmDelete": "确定要删除 {{name}} 吗？",
+  "common.filterOptions": "筛选选项...",
+  "common.noOptions": "没有匹配的选项。",
+  "common.selectPlaceholder": "请选择...",
 
   "auth.tagline": "让您的应用安全停靠。",
   "auth.subtitle": "基于 Docker、SQLite 与自动 TLS 的单二进制 Rust 自托管 PaaS 平台。",

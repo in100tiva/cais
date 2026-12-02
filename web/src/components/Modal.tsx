@@ -1,5 +1,5 @@
-import { useEffect } from "preact/hooks";
 import type { ComponentChildren, JSX } from "preact";
+import { useEffect } from "preact/hooks";
 import { useI18n } from "../i18n";
 import { Icon } from "./Icon";
 
@@ -16,6 +16,8 @@ export function Modal({ open, title, onClose, children }: ModalProps): JSX.Eleme
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      // Respeita Escape já consumido por dropdowns/menus abertos dentro do modal.
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);

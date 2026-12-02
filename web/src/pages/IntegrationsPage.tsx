@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray, openAuthenticatedFlow } from "../api";
+import { SelectMenu, type SelectOption } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
@@ -310,11 +311,32 @@ export function IntegrationsPage(): JSX.Element {
     2,
   );
 
+  const secretProviderOptions: SelectOption[] = [
+    { value: "keyhybrid", label: "KeyHybrid" },
+    { value: "infisical", label: "Infisical" },
+    { value: "doppler", label: "Doppler" },
+    { value: "hashicorp_vault", label: "HashiCorp Vault / OpenBao" },
+    { value: "onepassword", label: "1Password Connect" },
+  ];
+
+  const nodeRoleOptions: SelectOption[] = [
+    { value: "both", label: t("integrations.roleBoth") },
+    { value: "deployment", label: t("integrations.roleDeployment") },
+    { value: "build", label: t("integrations.roleBuild") },
+  ];
+
+  const zoneOptions: SelectOption[] = zones.map((z) => ({
+    value: z.zone_id,
+    label: z.name,
+    hint: t("integrations.cfZoneRecords", { count: z.record_count }),
+  }));
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("integrations.title")}</h1>
+          <div class="kicker">CF · KEYHYBRID · GITHUB · MESH · MCP</div>
+          <h1 class="page-title serif-title">{t("integrations.title")}</h1>
           <p class="page-subtitle">{t("integrations.subtitle")}</p>
         </div>
         <button type="button" class="btn btn-sm" onClick={() => void loadAll()}>
@@ -324,12 +346,13 @@ export function IntegrationsPage(): JSX.Element {
       </div>
 
       {/* 1. Suíte Cloudflare Gratuita */}
-      <div class="card stack">
+      <section class="card stack">
         <div class="row-between">
           <div>
+            <div class="kicker">01 · CLOUDFLARE 1-TOKEN</div>
             <div class="row" style={{ gap: "8px", marginBottom: "4px" }}>
               <Icon name="globe" size={18} />
-              <h2 class="card-title" style={{ margin: 0 }}>
+              <h2 class="card-title serif-title" style={{ margin: 0 }}>
                 {t("integrations.cfSectionTitle")}
               </h2>
             </div>
@@ -356,7 +379,7 @@ export function IntegrationsPage(): JSX.Element {
             <span>{t("integrations.cfGenerateTokenBtn")}</span>
           </button>
           {cfAccountId && (
-            <span class="badge mono">
+            <span class="badge mono tabular-nums">
               {t("integrations.cfAccountId")}: {cfAccountId}
             </span>
           )}
@@ -378,16 +401,29 @@ export function IntegrationsPage(): JSX.Element {
           </button>
         </form>
 
-        <div>
-          <div class="field-label" style={{ marginBottom: "6px" }}>
-            {t("integrations.cfZonesTitle")}
+        <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
+          <div class="row-between">
+            <div class="field-label">{t("integrations.cfZonesTitle")}</div>
+            {zones.length > 1 && (
+              <div style={{ minWidth: "220px" }}>
+                <SelectMenu
+                  size="sm"
+                  align="end"
+                  value={cfZoneId || null}
+                  options={zoneOptions}
+                  searchable={zoneOptions.length >= 8}
+                  ariaLabel={t("integrations.cfZonesTitle")}
+                  onChange={setCfZoneId}
+                />
+              </div>
+            )}
           </div>
           {zones.length === 0 ? (
             <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
               {t("integrations.cfNoZones")}
             </p>
           ) : (
-            <div class="table-wrap">
+            <div style={{ overflowX: "auto" }}>
               <table class="table">
                 <tbody>
                   {zones.map((z) => {
@@ -397,9 +433,9 @@ export function IntegrationsPage(): JSX.Element {
                         <td class="mono" style={{ fontWeight: 650 }}>
                           {z.name}
                         </td>
-                        <td class="mono muted">{z.zone_id}</td>
-                        <td>
-                          <span class={`badge mono${nearLimit ? " badge-warn" : ""}`}>
+                        <td class="mono tabular-nums muted">{z.zone_id}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <span class={`badge mono tabular-nums${nearLimit ? " badge-warn" : ""}`}>
                             {t("integrations.cfZoneRecords", { count: z.record_count })}
                           </span>
                           {nearLimit && (
@@ -417,9 +453,9 @@ export function IntegrationsPage(): JSX.Element {
           )}
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2" style={{ gap: "20px" }}>
           {/* Tunnel */}
-          <div class="card stack" style={{ background: "var(--bg)" }}>
+          <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
             <div class="row-between">
               <strong style={{ fontSize: "14px" }}>{t("integrations.cfTunnelTitle")}</strong>
               <button
@@ -441,7 +477,7 @@ export function IntegrationsPage(): JSX.Element {
           </div>
 
           {/* R2 */}
-          <div class="card stack" style={{ background: "var(--bg)" }}>
+          <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
             <strong style={{ fontSize: "14px" }}>{t("integrations.cfR2Title")}</strong>
             <div class="row">
               <input
@@ -470,7 +506,7 @@ export function IntegrationsPage(): JSX.Element {
           </div>
 
           {/* Origin CA */}
-          <div class="card stack" style={{ background: "var(--bg)" }}>
+          <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
             <strong style={{ fontSize: "14px" }}>{t("integrations.cfOriginCaTitle")}</strong>
             <div class="row">
               <input
@@ -500,11 +536,13 @@ export function IntegrationsPage(): JSX.Element {
           </div>
 
           {/* Zero Trust Access */}
-          <div class="card stack" style={{ background: "var(--bg)" }}>
-            <strong style={{ fontSize: "14px" }}>{t("integrations.cfAccessTitle")}</strong>
-            <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
-              {t("integrations.cfAccessNote")}
-            </p>
+          <div class="stack" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)", gap: "10px" }}>
+            <div>
+              <strong style={{ fontSize: "14px" }}>{t("integrations.cfAccessTitle")}</strong>
+              <p class="muted" style={{ margin: "2px 0 0", fontSize: "12.5px" }}>
+                {t("integrations.cfAccessNote")}
+              </p>
+            </div>
             <div class="row">
               <input
                 class="input mono"
@@ -546,47 +584,46 @@ export function IntegrationsPage(): JSX.Element {
         </div>
 
         {/* DNS Auto-Sync & Purge */}
-        <div class="card stack" style={{ background: "var(--bg)" }}>
-          <div class="row-between">
-            <div>
-              <strong style={{ fontSize: "14px" }}>{t("integrations.cfDnsSyncTitle")}</strong>
-              <p class="muted" style={{ margin: "2px 0 0", fontSize: "12.5px" }}>
-                {t("integrations.cfDnsSyncNote")}
-              </p>
-            </div>
-            <div class="row">
-              <input
-                class="input mono"
-                style={{ width: "220px" }}
-                placeholder={t("integrations.cfDnsDomainPlaceholder")}
-                value={dnsDomain}
-                onInput={(e) => setDnsDomain((e.target as HTMLInputElement).value)}
-              />
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={cfBusy}
-                onClick={() =>
-                  void handleCfAction("/api/integrations/cloudflare/dns/sync", {
-                    zone_id: cfZoneId || undefined,
-                    domain: dnsDomain.trim() || undefined,
-                  })
-                }
-              >
-                {t("integrations.cfDnsSyncBtn")}
-              </button>
-            </div>
+        <div class="row-between" style={{ paddingTop: "14px", borderTop: "1px solid var(--border)" }}>
+          <div>
+            <strong style={{ fontSize: "14px" }}>{t("integrations.cfDnsSyncTitle")}</strong>
+            <p class="muted" style={{ margin: "2px 0 0", fontSize: "12.5px" }}>
+              {t("integrations.cfDnsSyncNote")}
+            </p>
+          </div>
+          <div class="row">
+            <input
+              class="input mono"
+              style={{ width: "220px" }}
+              placeholder={t("integrations.cfDnsDomainPlaceholder")}
+              value={dnsDomain}
+              onInput={(e) => setDnsDomain((e.target as HTMLInputElement).value)}
+            />
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={cfBusy}
+              onClick={() =>
+                void handleCfAction("/api/integrations/cloudflare/dns/sync", {
+                  zone_id: cfZoneId || undefined,
+                  domain: dnsDomain.trim() || undefined,
+                })
+              }
+            >
+              {t("integrations.cfDnsSyncBtn")}
+            </button>
           </div>
         </div>
-      </div>
+      </section>
 
       {/* 2. KeyHybrid & Cofres de Secrets */}
-      <div class="card stack">
+      <section class="card stack">
         <div class="row-between">
           <div>
+            <div class="kicker">02 · ZERO-EXPOSURE SECRETS</div>
             <div class="row" style={{ gap: "8px", marginBottom: "4px" }}>
               <Icon name="key" size={18} />
-              <h2 class="card-title" style={{ margin: 0 }}>
+              <h2 class="card-title serif-title" style={{ margin: 0 }}>
                 {t("integrations.secretsTitle")}
               </h2>
             </div>
@@ -604,7 +641,7 @@ export function IntegrationsPage(): JSX.Element {
           {t("integrations.khManagedNote")}
         </div>
 
-        <form class="stack" onSubmit={handleAddProvider}>
+        <form class="stack" onSubmit={handleAddProvider} style={{ paddingTop: "14px", borderTop: "1px solid var(--border)" }}>
           <div class="grid-3">
             <input
               class="input"
@@ -613,18 +650,12 @@ export function IntegrationsPage(): JSX.Element {
               value={provName}
               onInput={(e) => setProvName((e.target as HTMLInputElement).value)}
             />
-            <select
-              class="select"
-              aria-label={t("integrations.providerKind")}
+            <SelectMenu
+              ariaLabel={t("integrations.providerKind")}
               value={provKind}
-              onChange={(e) => setProvKind((e.target as HTMLSelectElement).value as SecretProviderKind)}
-            >
-              <option value="keyhybrid">KeyHybrid</option>
-              <option value="infisical">Infisical</option>
-              <option value="doppler">Doppler</option>
-              <option value="hashicorp_vault">HashiCorp Vault / OpenBao</option>
-              <option value="onepassword">1Password Connect</option>
-            </select>
+              options={secretProviderOptions}
+              onChange={(v) => setProvKind(v as SecretProviderKind)}
+            />
             <input
               class="input mono"
               placeholder={t("integrations.providerUrl")}
@@ -660,11 +691,11 @@ export function IntegrationsPage(): JSX.Element {
         {keysPreview && <div class="notice mono">{keysPreview}</div>}
 
         {providers.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("integrations.noProviders")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {providers.map((p) => (
@@ -703,13 +734,14 @@ export function IntegrationsPage(): JSX.Element {
             </table>
           </div>
         )}
-      </div>
+      </section>
 
       {/* 3. GitHub App 1-Clique */}
-      <div class="card stack">
+      <section class="card stack">
         <div class="row-between">
           <div>
-            <h2 class="card-title" style={{ marginBottom: "4px" }}>
+            <div class="kicker">03 · MANIFEST FLOW</div>
+            <h2 class="card-title serif-title" style={{ marginBottom: "4px" }}>
               {t("integrations.ghSectionTitle")}
             </h2>
             <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
@@ -723,11 +755,11 @@ export function IntegrationsPage(): JSX.Element {
         </div>
 
         {ghApps.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("integrations.ghNoApps")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {ghApps.map((g) => (
@@ -766,19 +798,22 @@ export function IntegrationsPage(): JSX.Element {
             </table>
           </div>
         )}
-      </div>
+      </section>
 
       {/* 4. Multi-Server & Tailscale Mesh */}
-      <div class="card stack">
-        <div class="row" style={{ gap: "8px" }}>
-          <Icon name="server" size={18} />
-          <div>
-            <h2 class="card-title" style={{ marginBottom: "2px" }}>
-              {t("integrations.nodesSectionTitle")}
-            </h2>
-            <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
-              {t("integrations.nodesSectionDesc")}
-            </p>
+      <section class="card stack">
+        <div>
+          <div class="kicker">04 · NODES & TAILNET</div>
+          <div class="row" style={{ gap: "8px" }}>
+            <Icon name="server" size={18} />
+            <div>
+              <h2 class="card-title serif-title" style={{ marginBottom: "2px" }}>
+                {t("integrations.nodesSectionTitle")}
+              </h2>
+              <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
+                {t("integrations.nodesSectionDesc")}
+              </p>
+            </div>
           </div>
         </div>
 
@@ -792,14 +827,14 @@ export function IntegrationsPage(): JSX.Element {
               onInput={(e) => setNodeName((e.target as HTMLInputElement).value)}
             />
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               required
               placeholder={t("integrations.nodeAddress")}
               value={nodeAddr}
               onInput={(e) => setNodeAddr((e.target as HTMLInputElement).value)}
             />
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               required
               placeholder={t("integrations.nodeAgentUrl")}
               value={nodeAgentUrl}
@@ -816,25 +851,20 @@ export function IntegrationsPage(): JSX.Element {
               onInput={(e) => setNodeToken((e.target as HTMLInputElement).value)}
             />
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               placeholder={t("integrations.nodeTailscaleIp")}
               value={nodeTsIp}
               onInput={(e) => setNodeTsIp((e.target as HTMLInputElement).value)}
             />
             <div class="row">
-              <select
-                class="select"
-                style={{ flex: 1 }}
-                aria-label={t("integrations.nodeRole")}
-                value={nodeRole}
-                onChange={(e) =>
-                  setNodeRole((e.target as HTMLSelectElement).value as "deployment" | "build" | "both")
-                }
-              >
-                <option value="both">{t("integrations.roleBoth")}</option>
-                <option value="deployment">{t("integrations.roleDeployment")}</option>
-                <option value="build">{t("integrations.roleBuild")}</option>
-              </select>
+              <div style={{ flex: 1 }}>
+                <SelectMenu
+                  ariaLabel={t("integrations.nodeRole")}
+                  value={nodeRole}
+                  options={nodeRoleOptions}
+                  onChange={(v) => setNodeRole(v as "deployment" | "build" | "both")}
+                />
+              </div>
               <button type="submit" class="btn btn-primary btn-sm">
                 <Icon name="plus" size={14} />
                 <span>{t("integrations.addNodeBtn")}</span>
@@ -844,18 +874,18 @@ export function IntegrationsPage(): JSX.Element {
         </form>
 
         {nodes.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("integrations.noNodes")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {nodes.map((node) => (
                   <tr key={node.id}>
                     <td>
                       <div style={{ fontWeight: 650 }}>{node.name}</div>
-                      <div class="mono muted" style={{ fontSize: "12px" }}>
+                      <div class="mono tabular-nums muted" style={{ fontSize: "12px" }}>
                         {node.agent_url}
                         {node.tailscale_ip ? ` · ${node.tailscale_ip}` : ""}
                       </div>
@@ -891,8 +921,9 @@ export function IntegrationsPage(): JSX.Element {
           </div>
         )}
 
-        <div class="card stack" style={{ background: "var(--bg)" }}>
+        <div class="stack" style={{ paddingTop: "16px", borderTop: "1px solid var(--border)" }}>
           <div>
+            <div class="kicker">TAILSCALE · BOOTSTRAP</div>
             <strong style={{ fontSize: "14px" }}>{t("integrations.tsSectionTitle")}</strong>
             <p class="muted" style={{ margin: "2px 0 0", fontSize: "12.5px" }}>
               {t("integrations.tsNote")}
@@ -941,13 +972,14 @@ export function IntegrationsPage(): JSX.Element {
             </div>
           )}
         </div>
-      </div>
+      </section>
 
       {/* 5. MCP Server */}
-      <div class="card stack">
+      <section class="card stack">
         <div class="row-between">
           <div>
-            <h2 class="card-title" style={{ marginBottom: "4px" }}>
+            <div class="kicker">05 · JSON-RPC 2.0 · MCP</div>
+            <h2 class="card-title serif-title" style={{ marginBottom: "4px" }}>
               {t("integrations.mcpTitle")}
             </h2>
             <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
@@ -961,7 +993,7 @@ export function IntegrationsPage(): JSX.Element {
         </div>
         <div class="row">
           <span class="field-label">{t("integrations.mcpEndpointLabel")}:</span>
-          <code class="mono">{mcpEndpoint}</code>
+          <code class="mono tabular-nums">{mcpEndpoint}</code>
           <button type="button" class="btn btn-ghost btn-sm" onClick={() => void copyText(mcpEndpoint)}>
             <Icon name="copy" size={12} />
           </button>
@@ -972,7 +1004,7 @@ export function IntegrationsPage(): JSX.Element {
         <pre class="terminal-surface" style={{ height: "140px", margin: 0 }}>
           {mcpConfig}
         </pre>
-      </div>
+      </section>
     </div>
   );
 }

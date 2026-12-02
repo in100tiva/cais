@@ -1,6 +1,7 @@
-import { useState } from "preact/hooks";
 import type { ComponentChildren, JSX } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { useI18n } from "../i18n";
+import { THEME_TRANSITION_ATTR, toggleThemeCircular } from "../lib/themeTransition";
 import type { UserInfo } from "../types";
 import { Icon, type IconName } from "./Icon";
 import { LangCompactSelect } from "./LangSelector";
@@ -35,6 +36,130 @@ const NAV_ITEMS: NavEntry[] = [
   { path: "/settings", labelKey: "nav.settings", icon: "settings" },
 ];
 
+interface SidebarContentProps {
+  currentPath: string;
+  theme: ThemeMode;
+  user: UserInfo | null;
+  onNavigateItem: (path: string) => void;
+  onToggleTheme: (origin: DOMRect | null) => void;
+  onLogout: () => void;
+  langAlign: "start" | "end";
+}
+
+function SidebarContent({
+  currentPath,
+  theme,
+  user,
+  onNavigateItem,
+  onToggleTheme,
+  onLogout,
+  langAlign,
+}: SidebarContentProps): JSX.Element {
+  const { t } = useI18n();
+  const themeBtnRef = useRef<HTMLButtonElement>(null);
+  const displayName =
+    user?.name || user?.email || user?.role || t("settings.roleAdmin");
+  const initial = displayName.trim().charAt(0).toUpperCase() || "C";
+
+  return (
+    <>
+      <div class="sidebar-brand">
+        <a
+          href="/"
+          class="brand-mark"
+          aria-label="Cais"
+          onClick={(e) => {
+            e.preventDefault();
+            onNavigateItem("/");
+          }}
+        >
+          <span class="brand-icon" aria-hidden="true">
+            C
+          </span>
+          <span class="nav-label brand-wordmark">Cais</span>
+        </a>
+      </div>
+
+      <nav class="sidebar-nav" aria-label={t("nav.menu")}>
+        {NAV_ITEMS.map((item) => {
+          const active = item.matchPrefix
+            ? currentPath === item.path || currentPath.startsWith(`${item.path}/`)
+            : currentPath === item.path;
+          return (
+            <a
+              key={item.path}
+              href={item.path}
+              aria-current={active ? "page" : undefined}
+              aria-label={t(item.labelKey)}
+              class={`nav-item${active ? " active" : ""}`}
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigateItem(item.path);
+              }}
+            >
+              <Icon name={item.icon} size={16} />
+              <span class="nav-label">{t(item.labelKey)}</span>
+            </a>
+          );
+        })}
+
+        <a
+          href="/status"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={t("nav.statusPage")}
+          class="nav-item"
+        >
+          <Icon name="external" size={16} />
+          <span class="nav-label">{t("nav.statusPage")}</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-divider" aria-hidden="true" />
+
+        <div class="sidebar-lang-wrap">
+          <LangCompactSelect align={langAlign} />
+        </div>
+
+        <button
+          ref={themeBtnRef}
+          type="button"
+          class="nav-item"
+          onClick={() =>
+            onToggleTheme(themeBtnRef.current?.getBoundingClientRect() ?? null)
+          }
+          title={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
+          aria-label={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
+        >
+          <Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
+          <span class="nav-label">
+            {theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
+          </span>
+        </button>
+
+        <div class="user-strip">
+          <span class="user-avatar" aria-hidden="true">
+            {initial}
+          </span>
+          <span class="nav-label user-strip-name">{displayName}</span>
+        </div>
+
+        <button
+          type="button"
+          class="nav-item nav-item-muted"
+          onClick={onLogout}
+          title={t("auth.signOut")}
+          aria-label={t("auth.signOut")}
+        >
+          <Icon name="logout" size={16} />
+          <span class="nav-label">{t("auth.signOut")}</span>
+        </button>
+      </div>
+    </>
+  );
+}
+
 export function Layout({
   currentPath,
   onNavigate,
@@ -47,94 +172,263 @@ export function Layout({
   const { t } = useI18n();
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const go = (path: string) => {
+  const railRef = useRef<HTMLDivElement>(null);
+  const asideRef = useRef<HTMLElement>(null);
+  const releaseFocusRef = useRef<(() => void) | null>(null);
+  const mainCardRef = useRef<HTMLDivElement>(null);
+  const mobileThemeBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileMenuBtnRef = useRef<HTMLButtonElement>(null);
+
+  const triggerCircularTheme = (origin: DOMRect | null) => {
+    const next: ThemeMode = theme === "dark" ? "light" : "dark";
+    toggleThemeCircular({
+      origin,
+      current: theme,
+      next,
+      apply: onToggleTheme,
+    });
+  };
+
+  // Mantém a expansão da sidebar desktop puramente via atributo DOM (sem useState).
+  useEffect(() => {
+    const rail = railRef.current;
+    const aside = asideRef.current;
+    if (!rail || !aside) return;
+
+    let pointerTimer: ReturnType<typeof setTimeout> | undefined;
+    let focusTimer: ReturnType<typeof setTimeout> | undefined;
+    let xDuringTransition: number | null = null;
+    let underPointer = false;
+    let keyboardFocused = false;
+
+    const applyState = () => {
+      const collapsed = underPointer || keyboardFocused ? "nao" : "sim";
+      if (aside.dataset.colapsada !== collapsed) {
+        aside.dataset.colapsada = collapsed;
+      }
+    };
+
+    const decide = (inside: boolean) => {
+      clearTimeout(pointerTimer);
+      pointerTimer = setTimeout(
+        () => {
+          underPointer = inside;
+          applyState();
+        },
+        inside ? 50 : 120,
+      );
+    };
+
+    const isThemeTransitioning = () =>
+      document.documentElement.hasAttribute(THEME_TRANSITION_ATTR);
+
+    const trackX = (e: PointerEvent) => {
+      xDuringTransition = e.clientX;
+    };
+
+    const onEnter = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") decide(true);
+    };
+
+    const onLeave = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      if (isThemeTransitioning()) {
+        if (xDuringTransition === null) {
+          document.addEventListener("pointermove", trackX, { passive: true });
+        }
+        xDuringTransition = e.clientX;
+        return;
+      }
+      decide(false);
+    };
+
+    const transitionObserver = new MutationObserver(() => {
+      if (xDuringTransition === null || isThemeTransitioning()) return;
+      document.removeEventListener("pointermove", trackX);
+      decide(xDuringTransition < aside.getBoundingClientRect().right);
+      xDuringTransition = null;
+    });
+
+    const hasKeyboardOrMenuFocus = () => {
+      const active = document.activeElement;
+      return (
+        active !== null &&
+        rail.contains(active) &&
+        (active.matches(":focus-visible") ||
+          active.closest("[data-menu-painel]") !== null ||
+          active.getAttribute("aria-expanded") === "true")
+      );
+    };
+
+    const onFocusIn = () => {
+      clearTimeout(focusTimer);
+      keyboardFocused = hasKeyboardOrMenuFocus();
+      applyState();
+    };
+
+    const onFocusOut = () => {
+      clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => {
+        keyboardFocused = hasKeyboardOrMenuFocus();
+        applyState();
+      }, 150);
+    };
+
+    releaseFocusRef.current = () => {
+      clearTimeout(focusTimer);
+      keyboardFocused = false;
+      applyState();
+    };
+
+    rail.addEventListener("pointerenter", onEnter);
+    rail.addEventListener("pointerleave", onLeave);
+    rail.addEventListener("focusin", onFocusIn);
+    rail.addEventListener("focusout", onFocusOut);
+    transitionObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [THEME_TRANSITION_ATTR],
+    });
+
+    return () => {
+      clearTimeout(pointerTimer);
+      clearTimeout(focusTimer);
+      releaseFocusRef.current = null;
+      transitionObserver.disconnect();
+      document.removeEventListener("pointermove", trackX);
+      rail.removeEventListener("pointerenter", onEnter);
+      rail.removeEventListener("pointerleave", onLeave);
+      rail.removeEventListener("focusin", onFocusIn);
+      rail.removeEventListener("focusout", onFocusOut);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mainCardRef.current) {
+      mainCardRef.current.scrollTop = 0;
+    }
+    setMobileOpen(false);
+  }, [currentPath]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const mq = window.matchMedia("(min-width: 960px)");
+    const syncBreakpoint = () => {
+      if (mq.matches) setMobileOpen(false);
+    };
+    syncBreakpoint();
+    mq.addEventListener("change", syncBreakpoint);
+    return () => mq.removeEventListener("change", syncBreakpoint);
+  }, [mobileOpen]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        setMobileOpen(false);
+        mobileMenuBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileOpen]);
+
+  const navigateFromDesktop = (path: string) => {
+    releaseFocusRef.current?.();
+    onNavigate(path);
+  };
+
+  const navigateFromMobile = (path: string) => {
     setMobileOpen(false);
     onNavigate(path);
   };
 
   return (
     <div class="app-shell">
-      {mobileOpen && <div class="sidebar-backdrop" onClick={() => setMobileOpen(false)} />}
-
-      <aside class={`sidebar${mobileOpen ? " open" : ""}`}>
-        <div class="sidebar-brand">
-          <div class="brand-mark">
-            <span class="brand-icon">C</span>
-            <span>Cais</span>
+      <div ref={railRef} class="sidebar-rail">
+        <aside ref={asideRef} data-colapsada="sim" class="sidebar-desktop">
+          <div class="sidebar-inner">
+            <SidebarContent
+              currentPath={currentPath}
+              theme={theme}
+              user={user}
+              onNavigateItem={navigateFromDesktop}
+              onToggleTheme={triggerCircularTheme}
+              onLogout={onLogout}
+              langAlign="start"
+            />
           </div>
-          <button
-            type="button"
-            class="btn btn-ghost btn-icon btn-sm"
-            onClick={onToggleTheme}
-            title={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
-            aria-label={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
-          >
-            <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
-          </button>
-        </div>
+        </aside>
+      </div>
 
-        <nav class="sidebar-nav" aria-label={t("nav.menu")}>
-          {NAV_ITEMS.map((item) => {
-            const active = item.matchPrefix
-              ? currentPath === item.path || currentPath.startsWith(`${item.path}/`)
-              : currentPath === item.path;
-            return (
-              <a
-                key={item.path}
-                href={item.path}
-                class={`nav-item${active ? " active" : ""}`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  go(item.path);
+      {mobileOpen && (
+        <div class="sidebar-mobile-layer">
+          <div
+            class="sidebar-backdrop"
+            aria-hidden="true"
+            onClick={() => {
+              setMobileOpen(false);
+              mobileMenuBtnRef.current?.focus();
+            }}
+          />
+          <aside
+            class="sidebar-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("nav.menu")}
+          >
+            <div class="sidebar-drawer-top">
+              <button
+                type="button"
+                class="btn btn-ghost btn-icon btn-sm"
+                aria-label={t("common.close")}
+                onClick={() => {
+                  setMobileOpen(false);
+                  mobileMenuBtnRef.current?.focus();
                 }}
               >
-                <Icon name={item.icon} size={16} />
-                <span>{t(item.labelKey)}</span>
-              </a>
-            );
-          })}
-          <a href="/status" target="_blank" rel="noopener noreferrer" class="nav-item">
-            <Icon name="external" size={16} />
-            <span>{t("nav.statusPage")}</span>
-          </a>
-        </nav>
-
-        <div class="sidebar-footer">
-          <div class="sidebar-controls">
-            <LangCompactSelect />
-          </div>
-          <div class="user-strip">
-            <span class="user-strip-name">{user?.name || user?.email || user?.role || t("settings.roleAdmin")}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              onClick={onLogout}
-              title={t("auth.signOut")}
-            >
-              <Icon name="logout" size={14} />
-              <span>{t("auth.signOut")}</span>
-            </button>
-          </div>
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+            <div class="sidebar-inner sidebar-inner-drawer">
+              <SidebarContent
+                currentPath={currentPath}
+                theme={theme}
+                user={user}
+                onNavigateItem={navigateFromMobile}
+                onToggleTheme={triggerCircularTheme}
+                onLogout={onLogout}
+                langAlign="start"
+              />
+            </div>
+          </aside>
         </div>
-      </aside>
+      )}
 
-      <div class="main-area">
+      <div ref={mainCardRef} class="main-card">
         <header class="mobile-topbar">
           <button
+            ref={mobileMenuBtnRef}
             type="button"
             class="btn btn-ghost btn-sm"
             aria-label={t("nav.menu")}
+            aria-expanded={mobileOpen}
             onClick={() => setMobileOpen(true)}
           >
             <Icon name="menu" size={18} />
-            <span>Cais</span>
+            <span class="brand-mark-compact">Cais</span>
           </button>
           <div class="row" style={{ gap: "6px" }}>
             <button
+              ref={mobileThemeBtnRef}
               type="button"
               class="btn btn-ghost btn-icon btn-sm"
               aria-label={theme === "dark" ? t("nav.themeLight") : t("nav.themeDark")}
-              onClick={onToggleTheme}
+              onClick={() =>
+                triggerCircularTheme(
+                  mobileThemeBtnRef.current?.getBoundingClientRect() ?? null,
+                )
+              }
             >
               <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
             </button>

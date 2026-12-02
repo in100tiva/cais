@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
+import { useCallback, useEffect, useLayoutEffect, useState } from "preact/hooks";
 import { apiFetch, apiJson, clearStoredToken, onUnauthorized } from "./api";
 import { Layout, type ThemeMode } from "./components/Layout";
 import { ToastContainer } from "./components/Toast";
@@ -23,9 +23,18 @@ function loadInitialTheme(): ThemeMode {
     const saved = localStorage.getItem(THEME_KEY);
     if (saved === "light" || saved === "dark") return saved;
   } catch {
-    // ignore
+    // ignorar falha de armazenamento local
   }
-  return "dark";
+  return "light";
+}
+
+function persistTheme(next: ThemeMode): void {
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {
+    // ignorar falha de armazenamento local
+  }
 }
 
 export function App(): JSX.Element {
@@ -37,13 +46,8 @@ export function App(): JSX.Element {
   const [user, setUser] = useState<UserInfo | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    try {
-      localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // ignore
-    }
+  useLayoutEffect(() => {
+    persistTheme(theme);
   }, [theme]);
 
   const navigate = useCallback((nextPath: string) => {
@@ -67,7 +71,7 @@ export function App(): JSX.Element {
       const s = await apiFetch<SettingsData>("/api/settings", { skipAuthRedirect: true });
       if (s?.language) applyBackendLocale(s.language);
     } catch {
-      // ignore
+      // ignorar se indisponível antes de autenticar
     }
   }, []);
 
@@ -97,7 +101,13 @@ export function App(): JSX.Element {
       .finally(() => setCheckingAuth(false));
   }, [syncSettingsLocale]);
 
-  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === "dark" ? "light" : "dark";
+      persistTheme(next);
+      return next;
+    });
+  }, []);
 
   const handleLoginSuccess = (loggedUser: UserInfo | null) => {
     setAuthNotice(null);
@@ -110,7 +120,7 @@ export function App(): JSX.Element {
     try {
       await apiJson("POST", "/api/auth/logout", undefined, { skipAuthRedirect: true });
     } catch {
-      // ignore
+      // ignorar erro de logout remoto e limpar sessão local
     }
     clearStoredToken();
     setAuthenticated(false);
@@ -119,7 +129,7 @@ export function App(): JSX.Element {
 
   if (checkingAuth) {
     return (
-      <div style={{ minHeight: "100vh", display: "grid", placeItems: "center" }} class="muted">
+      <div class="boot-loader muted mono">
         {t("common.loading")}
       </div>
     );

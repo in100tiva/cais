@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import { SelectMenu, type SelectOption } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
+import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
 import type { BackupRun, BackupSchedule, BackupTarget } from "../types";
 
@@ -39,6 +41,7 @@ export function BackupsPage(): JSX.Element {
   const [sCron, setSCron] = useState("0 3 * * *");
   const [sRetainCount, setSRetainCount] = useState("7");
   const [sRetainDays, setSRetainDays] = useState("30");
+  const [sEnabled, setSEnabled] = useState(true);
 
   const load = useCallback(async () => {
     const [tRes, sRes, rRes] = await Promise.allSettled([
@@ -114,11 +117,12 @@ export function BackupsPage(): JSX.Element {
         cron_expr: sCron.trim(),
         retain_count: Number(sRetainCount) || 7,
         retain_days: Number(sRetainDays) || 30,
-        enabled: true,
+        enabled: sEnabled,
       });
       pushToast("success", t("common.created"));
       setSName("");
       setSSourceId("");
+      setSEnabled(true);
       void load();
     } catch (err) {
       pushToast("error", (err as Error).message);
@@ -156,11 +160,30 @@ export function BackupsPage(): JSX.Element {
     }
   };
 
+  const targetKindOptions: SelectOption[] = [
+    { value: "r2", label: t("backups.providerR2") },
+    { value: "s3", label: t("backups.providerS3") },
+    { value: "local", label: t("backups.providerLocal") },
+  ];
+
+  const targetOptions: SelectOption[] = targets.map((tgt) => ({
+    value: String(tgt.id),
+    label: tgt.name,
+    hint: tgt.bucket || tgt.kind,
+  }));
+
+  const sourceKindOptions: SelectOption[] = [
+    { value: "cais_db", label: t("backups.sourceCaisDb") },
+    { value: "database", label: t("backups.sourceDatabase") },
+    { value: "volume", label: t("backups.sourceVolume") },
+  ];
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("backups.title")}</h1>
+          <div class="kicker">S3 · R2 · SQLITE</div>
+          <h1 class="page-title serif-title">{t("backups.title")}</h1>
           <p class="page-subtitle">{t("backups.subtitle")}</p>
         </div>
         <button type="button" class="btn btn-sm" onClick={() => void load()}>
@@ -175,28 +198,36 @@ export function BackupsPage(): JSX.Element {
           class={`tab-btn${tab === "targets" ? " active" : ""}`}
           onClick={() => setTab("targets")}
         >
-          {t("backups.tabTargets")} ({targets.length})
+          <span>{t("backups.tabTargets")}</span>
+          <span class="mono tabular-nums">({targets.length})</span>
         </button>
         <button
           type="button"
           class={`tab-btn${tab === "schedules" ? " active" : ""}`}
           onClick={() => setTab("schedules")}
         >
-          {t("backups.tabSchedules")} ({schedules.length})
+          <span>{t("backups.tabSchedules")}</span>
+          <span class="mono tabular-nums">({schedules.length})</span>
         </button>
         <button
           type="button"
           class={`tab-btn${tab === "runs" ? " active" : ""}`}
           onClick={() => setTab("runs")}
         >
-          {t("backups.tabRuns")} ({runs.length})
+          <span>{t("backups.tabRuns")}</span>
+          <span class="mono tabular-nums">({runs.length})</span>
         </button>
       </div>
 
       {tab === "targets" && (
-        <div class="stack">
+        <div class="stack tab-panel" key="targets">
           <div class="card stack">
-            <h3 class="card-title">{t("backups.addTarget")}</h3>
+            <div>
+              <div class="kicker">01 · {t("backups.tabTargets")}</div>
+              <h3 class="card-title" style={{ marginBottom: 0 }}>
+                {t("backups.addTarget")}
+              </h3>
+            </div>
             <form class="stack" onSubmit={handleAddTarget}>
               <div class="grid-3">
                 <div class="field">
@@ -210,15 +241,12 @@ export function BackupsPage(): JSX.Element {
                 </div>
                 <div class="field">
                   <label class="field-label">{t("backups.targetKind")}</label>
-                  <select
-                    class="select"
+                  <SelectMenu
                     value={tKind}
-                    onChange={(e) => setTKind((e.target as HTMLSelectElement).value as "s3" | "r2" | "local")}
-                  >
-                    <option value="r2">{t("backups.providerR2")}</option>
-                    <option value="s3">{t("backups.providerS3")}</option>
-                    <option value="local">{t("backups.providerLocal")}</option>
-                  </select>
+                    options={targetKindOptions}
+                    onChange={(v) => setTKind(v as "s3" | "r2" | "local")}
+                    ariaLabel={t("backups.targetKind")}
+                  />
                 </div>
                 <div class="field">
                   <label class="field-label">{t("backups.bucket")}</label>
@@ -291,63 +319,68 @@ export function BackupsPage(): JSX.Element {
             </form>
           </div>
 
-          <div class="card">
-            {targets.length === 0 ? (
+          {targets.length === 0 ? (
+            <div class="card">
               <p class="muted" style={{ margin: 0 }}>
                 {t("backups.noTargets")}
               </p>
-            ) : (
-              <div class="table-wrap">
-                <table class="table">
-                  <thead>
-                    <tr>
-                      <th>{t("common.name")}</th>
-                      <th>{t("backups.targetKind")}</th>
-                      <th>{t("backups.bucket")}</th>
-                      <th>{t("common.actions")}</th>
+            </div>
+          ) : (
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>{t("common.name")}</th>
+                    <th>{t("backups.targetKind")}</th>
+                    <th>{t("backups.bucket")}</th>
+                    <th>{t("common.actions")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {targets.map((tgt) => (
+                    <tr key={tgt.id}>
+                      <td style={{ fontWeight: 650 }}>{tgt.name}</td>
+                      <td>
+                        <span class="badge mono">{tgt.kind}</span>
+                      </td>
+                      <td class="mono">{tgt.bucket || tgt.prefix || "-"}</td>
+                      <td>
+                        <div class="row" style={{ gap: "6px" }}>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => void handleTestTarget(tgt.id)}
+                          >
+                            {t("common.test")}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDeleteTarget(tgt.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        </div>
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {targets.map((tgt) => (
-                      <tr key={tgt.id}>
-                        <td style={{ fontWeight: 650 }}>{tgt.name}</td>
-                        <td>
-                          <span class="badge mono">{tgt.kind}</span>
-                        </td>
-                        <td class="mono">{tgt.bucket || tgt.prefix || "-"}</td>
-                        <td>
-                          <div class="row" style={{ gap: "6px" }}>
-                            <button
-                              type="button"
-                              class="btn btn-sm"
-                              onClick={() => void handleTestTarget(tgt.id)}
-                            >
-                              {t("common.test")}
-                            </button>
-                            <button
-                              type="button"
-                              class="btn btn-ghost btn-icon btn-sm"
-                              aria-label={t("common.delete")}
-                              onClick={() => void handleDeleteTarget(tgt.id)}
-                            >
-                              <Icon name="trash" size={14} />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
       {tab === "schedules" && (
-        <div class="stack">
+        <div class="stack tab-panel" key="schedules">
           <div class="card stack">
-            <h3 class="card-title">{t("backups.addSchedule")}</h3>
+            <div>
+              <div class="kicker">02 · {t("backups.tabSchedules")}</div>
+              <h3 class="card-title" style={{ marginBottom: 0 }}>
+                {t("backups.addSchedule")}
+              </h3>
+            </div>
             <form class="stack" onSubmit={handleAddSchedule}>
               <div class="grid-3">
                 <div class="field">
@@ -361,32 +394,24 @@ export function BackupsPage(): JSX.Element {
                 </div>
                 <div class="field">
                   <label class="field-label">{t("backups.target")}</label>
-                  <select
-                    class="select"
-                    required
-                    value={sTargetId}
-                    onChange={(e) => setSTargetId((e.target as HTMLSelectElement).value)}
-                  >
-                    {targets.map((tgt) => (
-                      <option key={tgt.id} value={String(tgt.id)}>
-                        {tgt.name}
-                      </option>
-                    ))}
-                  </select>
+                  <SelectMenu
+                    value={sTargetId || null}
+                    options={targetOptions}
+                    onChange={setSTargetId}
+                    searchable={targetOptions.length >= 8}
+                    disabled={targetOptions.length === 0}
+                    placeholder={t("backups.noTargets")}
+                    ariaLabel={t("backups.target")}
+                  />
                 </div>
                 <div class="field">
                   <label class="field-label">{t("backups.sourceKind")}</label>
-                  <select
-                    class="select"
+                  <SelectMenu
                     value={sSourceKind}
-                    onChange={(e) =>
-                      setSSourceKind((e.target as HTMLSelectElement).value as "database" | "volume" | "cais_db")
-                    }
-                  >
-                    <option value="cais_db">{t("backups.sourceCaisDb")}</option>
-                    <option value="database">{t("backups.sourceDatabase")}</option>
-                    <option value="volume">{t("backups.sourceVolume")}</option>
-                  </select>
+                    options={sourceKindOptions}
+                    onChange={(v) => setSSourceKind(v as "database" | "volume" | "cais_db")}
+                    ariaLabel={t("backups.sourceKind")}
+                  />
                 </div>
               </div>
               <div class="grid-4">
@@ -394,7 +419,7 @@ export function BackupsPage(): JSX.Element {
                   <div class="field">
                     <label class="field-label">{t("backups.sourceId")}</label>
                     <input
-                      class="input mono"
+                      class="input mono tabular-nums"
                       type="number"
                       required
                       value={sSourceId}
@@ -405,7 +430,7 @@ export function BackupsPage(): JSX.Element {
                 <div class="field">
                   <label class="field-label">{t("backups.cron")}</label>
                   <input
-                    class="input mono"
+                    class="input mono tabular-nums"
                     required
                     value={sCron}
                     onInput={(e) => setSCron((e.target as HTMLInputElement).value)}
@@ -414,7 +439,7 @@ export function BackupsPage(): JSX.Element {
                 <div class="field">
                   <label class="field-label">{t("backups.retainCount")}</label>
                   <input
-                    class="input mono"
+                    class="input mono tabular-nums"
                     type="number"
                     min={1}
                     value={sRetainCount}
@@ -424,7 +449,7 @@ export function BackupsPage(): JSX.Element {
                 <div class="field">
                   <label class="field-label">{t("backups.retainDays")}</label>
                   <input
-                    class="input mono"
+                    class="input mono tabular-nums"
                     type="number"
                     min={1}
                     value={sRetainDays}
@@ -432,7 +457,12 @@ export function BackupsPage(): JSX.Element {
                   />
                 </div>
               </div>
-              <div class="row" style={{ justifyContent: "flex-end" }}>
+              <div class="row-between">
+                <Toggle
+                  checked={sEnabled}
+                  onChange={setSEnabled}
+                  label={t("common.enabled")}
+                />
                 <button type="submit" class="btn btn-primary btn-sm" disabled={targets.length === 0}>
                   <Icon name="plus" size={14} />
                   <span>{t("backups.addSchedule")}</span>
@@ -441,63 +471,72 @@ export function BackupsPage(): JSX.Element {
             </form>
           </div>
 
-          <div class="card">
-            {schedules.length === 0 ? (
+          {schedules.length === 0 ? (
+            <div class="card">
               <p class="muted" style={{ margin: 0 }}>
                 {t("backups.noSchedules")}
               </p>
-            ) : (
-              <div class="table-wrap">
-                <table class="table">
-                  <thead>
-                    <tr>
-                      <th>{t("common.name")}</th>
-                      <th>{t("backups.sourceKind")}</th>
-                      <th>{t("backups.cron")}</th>
-                      <th>{t("common.actions")}</th>
+            </div>
+          ) : (
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>{t("common.name")}</th>
+                    <th>{t("backups.sourceKind")}</th>
+                    <th>{t("backups.cron")}</th>
+                    <th>{t("common.status")}</th>
+                    <th>{t("common.actions")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {schedules.map((sch) => (
+                    <tr key={sch.id}>
+                      <td style={{ fontWeight: 650 }}>{sch.name}</td>
+                      <td class="mono tabular-nums">
+                        {sch.source_kind}
+                        {sch.source_id ? ` #${sch.source_id}` : ""}
+                      </td>
+                      <td class="mono tabular-nums">{sch.cron_expr || sch.cron}</td>
+                      <td>
+                        <StatusBadge
+                          tone={sch.enabled ? "ok" : "neutral"}
+                          label={sch.enabled ? t("common.enabled") : t("common.disabled")}
+                        />
+                      </td>
+                      <td>
+                        <div class="row" style={{ gap: "6px" }}>
+                          <button type="button" class="btn btn-sm" onClick={() => void handleRunNow(sch.id)}>
+                            <Icon name="play" size={13} />
+                            <span>{t("common.runNow")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-icon btn-sm"
+                            aria-label={t("common.delete")}
+                            onClick={() => void handleDeleteSchedule(sch.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        </div>
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {schedules.map((sch) => (
-                      <tr key={sch.id}>
-                        <td style={{ fontWeight: 650 }}>{sch.name}</td>
-                        <td class="mono">
-                          {sch.source_kind}
-                          {sch.source_id ? ` #${sch.source_id}` : ""}
-                        </td>
-                        <td class="mono">{sch.cron_expr || sch.cron}</td>
-                        <td>
-                          <div class="row" style={{ gap: "6px" }}>
-                            <button type="button" class="btn btn-sm" onClick={() => void handleRunNow(sch.id)}>
-                              <Icon name="play" size={13} />
-                              <span>{t("common.runNow")}</span>
-                            </button>
-                            <button
-                              type="button"
-                              class="btn btn-ghost btn-icon btn-sm"
-                              aria-label={t("common.delete")}
-                              onClick={() => void handleDeleteSchedule(sch.id)}
-                            >
-                              <Icon name="trash" size={14} />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
       {tab === "runs" && (
-        <div class="card">
+        <div class="stack tab-panel" key="runs">
           {runs.length === 0 ? (
-            <p class="muted" style={{ margin: 0 }}>
-              {t("backups.noRuns")}
-            </p>
+            <div class="card">
+              <p class="muted" style={{ margin: 0 }}>
+                {t("backups.noRuns")}
+              </p>
+            </div>
           ) : (
             <div class="table-wrap">
               <table class="table">
@@ -522,7 +561,7 @@ export function BackupsPage(): JSX.Element {
                             : "neutral";
                     return (
                       <tr key={run.id}>
-                        <td class="mono">#{run.id}</td>
+                        <td class="mono tabular-nums">#{run.id}</td>
                         <td>
                           <StatusBadge tone={tone} label={run.status} />
                           {run.error && (
@@ -534,7 +573,7 @@ export function BackupsPage(): JSX.Element {
                         <td class="mono" style={{ fontSize: "12px" }}>
                           {run.object_key || "-"}
                         </td>
-                        <td class="mono">{formatBytes(run.size_bytes)}</td>
+                        <td class="mono tabular-nums">{formatBytes(run.size_bytes)}</td>
                         <td>
                           {run.status === "succeeded" && (
                             <button

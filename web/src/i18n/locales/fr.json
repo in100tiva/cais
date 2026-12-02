@@ -39,6 +39,9 @@
   "common.deleted": "Élément supprimé",
   "common.updated": "Élément mis à jour",
   "common.confirmDelete": "Voulez-vous vraiment supprimer {{name}} ?",
+  "common.filterOptions": "Filtrer les options...",
+  "common.noOptions": "Aucune option ne correspond à ce filtre.",
+  "common.selectPlaceholder": "Sélectionner...",
 
   "auth.tagline": "Vos apps accostent en toute sécurité.",
   "auth.subtitle": "Plateforme PaaS auto-hébergée en un seul binaire Rust sur Docker, SQLite et TLS automatique.",

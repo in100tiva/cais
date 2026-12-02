@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import { ActionMenu, type ActionMenuLine } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
@@ -74,11 +75,29 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
     }
   };
 
+  const handleLifecycle = async (app: AppView, action: "start" | "stop") => {
+    try {
+      await apiJson("POST", `/api/apps/${app.id}/${action}`);
+      pushToast("success", action === "start" ? t("apps.containerStarted") : t("apps.containerStopped"));
+      void load();
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    }
+  };
+
+  const handleCardKeyDown = (e: KeyboardEvent, path: string) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onNavigate(path);
+    }
+  };
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("dashboard.title")}</h1>
+          <p class="kicker">CAIS · HOST &amp; RUNTIME</p>
+          <h1 class="page-title serif-title">{t("dashboard.title")}</h1>
           <p class="page-subtitle">{t("dashboard.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -94,78 +113,140 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
       </div>
 
       {metrics ? (
-        <div class="grid-4">
-          <div class="card">
-            <div class="kpi-label">{t("dashboard.cpu")}</div>
-            <div class="kpi-value">{metrics.cpu_pct.toFixed(1)}%</div>
-            <div class="progress-track">
-              <div class={pctClass(metrics.cpu_pct)} style={{ width: `${Math.min(100, metrics.cpu_pct)}%` }} />
+        <section class="card-dark stack" style={{ gap: "20px" }}>
+          <div class="row-between" style={{ alignItems: "flex-start" }}>
+            <div>
+              <p class="kicker">{t("nav.dashboard")}</p>
+              <div class="serif-title" style={{ fontSize: "21px", marginTop: "4px" }}>
+                {t("dashboard.cpu")} · {t("dashboard.memory")} · {t("dashboard.disk")}
+              </div>
+            </div>
+            <div class="hero-meta">
+              <div class="kpi-label" style={{ marginBottom: "2px" }}>
+                {t("dashboard.uptime")}
+              </div>
+              <div class="mono tabular-nums" style={{ fontSize: "15px", fontWeight: 600 }}>
+                {formatUptime(metrics.uptime_secs)}
+              </div>
             </div>
           </div>
-          <div class="card">
-            <div class="kpi-label">{t("dashboard.memory")}</div>
-            <div class="kpi-value">{memPct}%</div>
-            <div class="kpi-sub mono">
-              {metrics.memory_used_mb} / {metrics.memory_total_mb} MB
+
+          <div
+            class="grid-3"
+            style={{
+              gap: "20px",
+              paddingTop: "16px",
+              borderTop: "1px solid var(--card-dark-line)",
+              alignItems: "end",
+            }}
+          >
+            <div>
+              <div class="kpi-label">{t("dashboard.cpu")}</div>
+              <div class="kpi-value tabular-nums" style={{ fontSize: "40px" }}>
+                {metrics.cpu_pct.toFixed(1)}%
+              </div>
+              <div class="progress-track">
+                <div
+                  class={pctClass(metrics.cpu_pct)}
+                  style={{ width: `${Math.min(100, metrics.cpu_pct)}%` }}
+                />
+              </div>
             </div>
-            <div class="progress-track">
-              <div class={pctClass(memPct)} style={{ width: `${Math.min(100, memPct)}%` }} />
+
+            <div>
+              <div class="kpi-label">{t("dashboard.memory")}</div>
+              <div class="kpi-value tabular-nums" style={{ fontSize: "25px" }}>
+                {memPct}%
+              </div>
+              <div class="kpi-sub mono tabular-nums">
+                {metrics.memory_used_mb} / {metrics.memory_total_mb} MB
+              </div>
+              <div class="progress-track">
+                <div class={pctClass(memPct)} style={{ width: `${Math.min(100, memPct)}%` }} />
+              </div>
+            </div>
+
+            <div>
+              <div class="kpi-label">{t("dashboard.disk")}</div>
+              <div class="kpi-value tabular-nums" style={{ fontSize: "25px" }}>
+                {diskPct}%
+              </div>
+              <div class="kpi-sub mono tabular-nums">
+                {metrics.disk_used_gb.toFixed(1)} / {metrics.disk_total_gb.toFixed(1)} GB
+              </div>
+              <div class="progress-track">
+                <div class={pctClass(diskPct)} style={{ width: `${Math.min(100, diskPct)}%` }} />
+              </div>
             </div>
           </div>
-          <div class="card">
-            <div class="kpi-label">{t("dashboard.disk")}</div>
-            <div class="kpi-value">{diskPct}%</div>
-            <div class="kpi-sub mono">
-              {metrics.disk_used_gb.toFixed(1)} / {metrics.disk_total_gb.toFixed(1)} GB
-            </div>
-            <div class="progress-track">
-              <div class={pctClass(diskPct)} style={{ width: `${Math.min(100, diskPct)}%` }} />
-            </div>
-          </div>
-          <div class="card">
-            <div class="kpi-label">{t("dashboard.uptime")}</div>
-            <div class="kpi-value" style={{ fontSize: "21px", paddingTop: "4px" }}>
-              {formatUptime(metrics.uptime_secs)}
-            </div>
-          </div>
-        </div>
+        </section>
       ) : (
         !loading && <div class="notice">{t("dashboard.noMetrics")}</div>
       )}
 
       <div class="grid-3">
-        <div class="card row-between" style={{ cursor: "pointer" }} onClick={() => onNavigate("/apps")}>
+        <div
+          role="button"
+          tabIndex={0}
+          class="card card-interactive row-between"
+          onClick={() => onNavigate("/apps")}
+          onKeyDown={(e) => handleCardKeyDown(e, "/apps")}
+        >
           <div>
             <div class="kpi-label">{t("dashboard.appsCard")}</div>
-            <div class="kpi-value">{apps.length}</div>
-            <div class="kpi-sub">{t("dashboard.appsRunning", { running: runningApps, total: apps.length })}</div>
+            <div class="kpi-value tabular-nums" style={{ fontSize: "32px" }}>
+              {apps.length}
+            </div>
+            <div class="kpi-sub tabular-nums">
+              {t("dashboard.appsRunning", { running: runningApps, total: apps.length })}
+            </div>
           </div>
           <Icon name="apps" size={22} />
         </div>
-        <div class="card row-between" style={{ cursor: "pointer" }} onClick={() => onNavigate("/databases")}>
+
+        <div
+          role="button"
+          tabIndex={0}
+          class="card card-interactive row-between"
+          onClick={() => onNavigate("/databases")}
+          onKeyDown={(e) => handleCardKeyDown(e, "/databases")}
+        >
           <div>
             <div class="kpi-label">{t("dashboard.databasesCard")}</div>
-            <div class="kpi-value">{dbs.length}</div>
-            <div class="kpi-sub">{t("dashboard.databasesActive", { active: activeDbs, total: dbs.length })}</div>
+            <div class="kpi-value tabular-nums" style={{ fontSize: "24px" }}>
+              {dbs.length}
+            </div>
+            <div class="kpi-sub tabular-nums">
+              {t("dashboard.databasesActive", { active: activeDbs, total: dbs.length })}
+            </div>
           </div>
-          <Icon name="database" size={22} />
+          <Icon name="database" size={20} />
         </div>
-        <div class="card row-between" style={{ cursor: "pointer" }} onClick={() => onNavigate("/alerts")}>
+
+        <div
+          role="button"
+          tabIndex={0}
+          class="card card-interactive row-between"
+          onClick={() => onNavigate("/alerts")}
+          onKeyDown={(e) => handleCardKeyDown(e, "/alerts")}
+        >
           <div>
             <div class="kpi-label">{t("dashboard.uptimeCard")}</div>
-            <div class="kpi-value">{uptime.length}</div>
-            <div class="kpi-sub">{t("dashboard.uptimeHealthy", { up: upChecks, total: uptime.length })}</div>
+            <div class="kpi-value tabular-nums" style={{ fontSize: "24px" }}>
+              {uptime.length}
+            </div>
+            <div class="kpi-sub tabular-nums">
+              {t("dashboard.uptimeHealthy", { up: upChecks, total: uptime.length })}
+            </div>
           </div>
-          <Icon name="alert" size={22} />
+          <Icon name="alert" size={20} />
         </div>
       </div>
 
       <div class="card">
-        <div class="row-between" style={{ marginBottom: "14px" }}>
-          <h2 class="card-title" style={{ margin: 0 }}>
-            {t("dashboard.quickActions")}
-          </h2>
-        </div>
+        <p class="kicker" style={{ marginBottom: "10px" }}>
+          {t("dashboard.quickActions")}
+        </p>
         <div class="row">
           <button type="button" class="btn btn-sm" onClick={() => onNavigate("/apps")}>
             <Icon name="plus" size={14} />
@@ -188,9 +269,12 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
 
       <div class="card">
         <div class="row-between" style={{ marginBottom: "14px" }}>
-          <h2 class="card-title" style={{ margin: 0 }}>
-            {t("dashboard.recentApps")}
-          </h2>
+          <div>
+            <p class="kicker">{t("nav.apps")}</p>
+            <h2 class="card-title serif-title" style={{ margin: "3px 0 0", fontSize: "19px" }}>
+              {t("dashboard.recentApps")}
+            </h2>
+          </div>
           <button type="button" class="btn btn-ghost btn-sm" onClick={() => onNavigate("/apps")}>
             {t("dashboard.viewAllApps")}
           </button>
@@ -208,7 +292,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                   <th>{t("common.name")}</th>
                   <th>{t("apps.domain")}</th>
                   <th>{t("common.status")}</th>
-                  <th>{t("common.actions")}</th>
+                  <th style={{ textAlign: "right" }}>{t("common.actions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -219,6 +303,52 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                     : app.container
                       ? t("apps.statusStopped")
                       : t("apps.statusPending");
+
+                  const rowLines: ActionMenuLine[] = [
+                    {
+                      id: "details",
+                      label: t("apps.tabGeneral"),
+                      hint: app.name,
+                      icon: <Icon name="apps" size={14} />,
+                      onSelect: () => onNavigate(`/apps/${app.id}`),
+                    },
+                    {
+                      id: "deploy",
+                      label: t("apps.deployNow"),
+                      icon: <Icon name="rocket" size={14} />,
+                      onSelect: () => void handleQuickDeploy(app),
+                    },
+                    {
+                      id: "logs",
+                      label: t("apps.tabLogs"),
+                      icon: <Icon name="logs" size={14} />,
+                      onSelect: () => onNavigate(`/apps/${app.id}?tab=logs`),
+                    },
+                  ];
+
+                  if (app.container) {
+                    rowLines.push({
+                      id: "toggle",
+                      label: app.upstream ? t("apps.stop") : t("apps.start"),
+                      icon: <Icon name={app.upstream ? "stop" : "play"} size={14} />,
+                      onSelect: () => void handleLifecycle(app, app.upstream ? "stop" : "start"),
+                    });
+                  }
+
+                  if (app.domain) {
+                    rowLines.push(
+                      { kind: "separator", id: `sep-url-${app.id}` },
+                      {
+                        id: "open-url",
+                        label: app.domain,
+                        hint: `https://${app.domain}`,
+                        icon: <Icon name="external" size={14} />,
+                        onSelect: () =>
+                          window.open(`https://${app.domain}`, "_blank", "noopener,noreferrer"),
+                      },
+                    );
+                  }
+
                   return (
                     <tr key={app.id}>
                       <td>
@@ -232,7 +362,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                         >
                           {app.name}
                         </a>
-                        <div class="muted mono" style={{ fontSize: "11.5px" }}>
+                        <div class="muted mono tabular-nums" style={{ fontSize: "11.5px" }}>
                           {app.latest_deployment_id
                             ? t("dashboard.latestDeploy", { id: app.latest_deployment_id })
                             : t("dashboard.noDeploysYet")}
@@ -251,7 +381,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                         <StatusBadge tone={tone} label={statusLabel} />
                       </td>
                       <td>
-                        <div class="row" style={{ gap: "6px" }}>
+                        <div class="row" style={{ gap: "6px", justifyContent: "flex-end" }}>
                           <button
                             type="button"
                             class="btn btn-sm"
@@ -260,14 +390,14 @@ export function DashboardPage({ onNavigate }: DashboardPageProps): JSX.Element {
                             <Icon name="rocket" size={13} />
                             <span>{t("dashboard.deployBtn")}</span>
                           </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-sm"
-                            onClick={() => onNavigate(`/apps/${app.id}?tab=logs`)}
+                          <ActionMenu
+                            ariaLabel={`${t("common.actions")} · ${app.name}`}
+                            align="end"
+                            width={236}
+                            lines={rowLines}
                           >
-                            <Icon name="logs" size={13} />
-                            <span>{t("dashboard.logsBtn")}</span>
-                          </button>
+                            {() => <Icon name="moreVertical" size={15} />}
+                          </ActionMenu>
                         </div>
                       </td>
                     </tr>

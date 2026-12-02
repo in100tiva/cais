@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import { SelectMenu, type SelectOption } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { LangCardsSelector } from "../components/LangSelector";
 import { StatusBadge } from "../components/StatusBadge";
@@ -221,11 +222,25 @@ export function SettingsPage({
     }
   };
 
+  const roleOptions: SelectOption[] = [
+    { value: "owner", label: t("settings.roleOwner") },
+    { value: "admin", label: t("settings.roleAdmin") },
+    { value: "member", label: t("settings.roleMember") },
+  ];
+
+  const scopeOptions: SelectOption[] = [
+    { value: "read", label: t("settings.scopeRead") },
+    { value: "deploy", label: t("settings.scopeDeploy") },
+    { value: "write", label: t("settings.scopeWrite") },
+    { value: "admin", label: t("settings.scopeAdmin") },
+  ];
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("settings.title")}</h1>
+          <div class="kicker">INSTANCE · RBAC · 2FA · AUDIT</div>
+          <h1 class="page-title serif-title">{t("settings.title")}</h1>
           <p class="page-subtitle">{t("settings.subtitle")}</p>
         </div>
       </div>
@@ -233,6 +248,7 @@ export function SettingsPage({
       {/* Idioma */}
       <div class="card stack">
         <div>
+          <div class="kicker">01 · LOCALE</div>
           <h2 class="card-title" style={{ marginBottom: "4px" }}>
             {t("settings.langTitle")}
           </h2>
@@ -245,7 +261,12 @@ export function SettingsPage({
 
       {/* Instância & Proxy */}
       <div class="card stack">
-        <h2 class="card-title">{t("settings.instanceTitle")}</h2>
+        <div>
+          <div class="kicker">02 · PROXY & ZERO TRUST</div>
+          <h2 class="card-title" style={{ marginBottom: 0 }}>
+            {t("settings.instanceTitle")}
+          </h2>
+        </div>
         <form class="stack" onSubmit={handleSaveInstance}>
           <div class="grid-2">
             <div class="field">
@@ -275,7 +296,7 @@ export function SettingsPage({
             <div class="field">
               <label class="field-label">{t("settings.trustedProxies")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 placeholder={t("settings.trustedProxiesPlaceholder")}
                 value={trustedProxies}
                 onInput={(e) => setTrustedProxies((e.target as HTMLInputElement).value)}
@@ -283,7 +304,7 @@ export function SettingsPage({
             </div>
           </div>
 
-          <div style={{ paddingTop: "8px", borderTop: "1px solid var(--border)" }}>
+          <div style={{ paddingTop: "14px", borderTop: "1px solid var(--border)" }}>
             <strong style={{ fontSize: "13.5px" }}>{t("settings.cfAccessTitle")}</strong>
             <p class="muted" style={{ margin: "2px 0 10px", fontSize: "12.5px" }}>
               {t("settings.cfAccessDesc")}
@@ -319,7 +340,12 @@ export function SettingsPage({
 
       {/* Registries Privados */}
       <div class="card stack">
-        <h2 class="card-title">{t("settings.registriesTitle")}</h2>
+        <div>
+          <div class="kicker">03 · OCI REGISTRIES</div>
+          <h2 class="card-title" style={{ marginBottom: 0 }}>
+            {t("settings.registriesTitle")}
+          </h2>
+        </div>
         <form class="grid-4" onSubmit={handleAddRegistry}>
           <input
             class="input"
@@ -360,11 +386,11 @@ export function SettingsPage({
         </form>
 
         {registries.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("settings.noRegistries")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {registries.map((r) => (
@@ -393,7 +419,12 @@ export function SettingsPage({
       {/* Usuários & 2FA */}
       <div class="grid-2">
         <div class="card stack">
-          <h2 class="card-title">{t("settings.usersTitle")}</h2>
+          <div>
+            <div class="kicker">04 · USERS & RBAC</div>
+            <h2 class="card-title" style={{ marginBottom: 0 }}>
+              {t("settings.usersTitle")}
+            </h2>
+          </div>
           <form class="stack" onSubmit={handleAddUser}>
             <div class="grid-2">
               <input
@@ -411,15 +442,12 @@ export function SettingsPage({
                 value={userEmail}
                 onInput={(e) => setUserEmail((e.target as HTMLInputElement).value)}
               />
-              <select
-                class="select"
+              <SelectMenu
                 value={userRole}
-                onChange={(e) => setUserRole((e.target as HTMLSelectElement).value)}
-              >
-                <option value="owner">{t("settings.roleOwner")}</option>
-                <option value="admin">{t("settings.roleAdmin")}</option>
-                <option value="member">{t("settings.roleMember")}</option>
-              </select>
+                options={roleOptions}
+                onChange={setUserRole}
+                ariaLabel={t("settings.userRole")}
+              />
               <input
                 class="input"
                 type="password"
@@ -438,11 +466,11 @@ export function SettingsPage({
           </form>
 
           {users.length === 0 ? (
-            <p class="muted" style={{ margin: 0 }}>
+            <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
               {t("settings.noUsers")}
             </p>
           ) : (
-            <div class="table-wrap">
+            <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
               <table class="table">
                 <tbody>
                   {users.map((u, idx) => (
@@ -474,9 +502,12 @@ export function SettingsPage({
 
         <div class="card stack">
           <div class="row-between">
-            <h2 class="card-title" style={{ margin: 0 }}>
-              {t("settings.totpCardTitle")}
-            </h2>
+            <div>
+              <div class="kicker">TOTP · 2FA</div>
+              <h2 class="card-title" style={{ margin: 0 }}>
+                {t("settings.totpCardTitle")}
+              </h2>
+            </div>
             <StatusBadge
               tone={currentUser?.totp_enabled ? "ok" : "neutral"}
               label={currentUser?.totp_enabled ? t("settings.totpEnabled") : t("settings.totpDisabled")}
@@ -513,7 +544,7 @@ export function SettingsPage({
               </div>
               <div class="row">
                 <input
-                  class="input mono"
+                  class="input mono tabular-nums"
                   style={{ flex: 1 }}
                   required
                   maxLength={8}
@@ -532,7 +563,12 @@ export function SettingsPage({
 
       {/* API Tokens */}
       <div class="card stack">
-        <h2 class="card-title">{t("settings.tokensTitle")}</h2>
+        <div>
+          <div class="kicker">05 · BEARER TOKENS</div>
+          <h2 class="card-title" style={{ marginBottom: 0 }}>
+            {t("settings.tokensTitle")}
+          </h2>
+        </div>
         {newTokenPlain && (
           <div class="notice notice-ok stack">
             <div>{t("settings.tokenCreatedWarning")}</div>
@@ -557,17 +593,14 @@ export function SettingsPage({
             value={tokName}
             onInput={(e) => setTokName((e.target as HTMLInputElement).value)}
           />
-          <select
-            class="select"
-            style={{ flex: "1 1 160px" }}
-            value={tokScope}
-            onChange={(e) => setTokScope((e.target as HTMLSelectElement).value)}
-          >
-            <option value="read">{t("settings.scopeRead")}</option>
-            <option value="deploy">{t("settings.scopeDeploy")}</option>
-            <option value="write">{t("settings.scopeWrite")}</option>
-            <option value="admin">{t("settings.scopeAdmin")}</option>
-          </select>
+          <div style={{ flex: "1 1 180px", minWidth: "160px" }}>
+            <SelectMenu
+              value={tokScope}
+              options={scopeOptions}
+              onChange={setTokScope}
+              ariaLabel={t("settings.tokenScope")}
+            />
+          </div>
           <button type="submit" class="btn btn-primary btn-sm">
             <Icon name="plus" size={14} />
             <span>{t("settings.addToken")}</span>
@@ -575,11 +608,11 @@ export function SettingsPage({
         </form>
 
         {tokens.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("settings.noTokens")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {tokens.map((tok) => (
@@ -611,6 +644,7 @@ export function SettingsPage({
       <div class="card stack">
         <div class="row-between">
           <div>
+            <div class="kicker">06 · DOCKER PRUNE</div>
             <h2 class="card-title" style={{ marginBottom: "4px" }}>
               {t("settings.cleanupTitle")}
             </h2>
@@ -631,18 +665,23 @@ export function SettingsPage({
       </div>
 
       <div class="card stack">
-        <h2 class="card-title">{t("settings.auditTitle")}</h2>
+        <div>
+          <div class="kicker">SECURITY LOG</div>
+          <h2 class="card-title" style={{ marginBottom: 0 }}>
+            {t("settings.auditTitle")}
+          </h2>
+        </div>
         {audit.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("settings.noAudit")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {audit.slice(0, 30).map((item) => (
                   <tr key={item.id}>
-                    <td class="mono muted" style={{ fontSize: "12px" }}>
+                    <td class="mono tabular-nums muted" style={{ fontSize: "12px" }}>
                       {item.created_at}
                     </td>
                     <td>{item.actor || "-"}</td>
