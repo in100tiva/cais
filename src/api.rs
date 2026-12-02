@@ -4513,8 +4513,7 @@ fn github_api_base_override(raw: Option<&str>) -> Result<Option<String>, ApiErro
     let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let loopback = v.starts_with("http://127.0.0.1:") || v.starts_with("http://localhost:");
-    if cfg!(test) && loopback {
+    if cfg!(test) && is_loopback_http(v) {
         return Ok(Some(v.trim_end_matches('/').to_string()));
     }
     Err(bad("api_base não é aceito fora de teste".into()))
