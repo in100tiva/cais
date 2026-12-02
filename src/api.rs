@@ -1,7 +1,7 @@
 //! API HTTP: apps, deploys e logs ao vivo (SSE). Tudo sob /api exige o token de admin.
 
-use crate::db::{App, AppSpec, Deployment};
-use crate::deploy::{self, Ctx};
+use crate::db::{App, AppPatch, Db, Deployment, PatchField};
+use crate::deploy::{self, CleanupReport, ContainerAction, Ctx};
 use crate::hook;
 use crate::proxy::IpConnLimiter;
 use axum::extract::{ConnectInfo, FromRef, Path, Request, State};
@@ -9,7 +9,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,25 @@ fn not_found(what: &str) -> ApiError {
     ApiError(StatusCode::NOT_FOUND, format!("{what} não encontrado"))
 }
 
+fn being_removed() -> ApiError {
+    ApiError(StatusCode::CONFLICT, "o app está sendo removido; aguarde a remoção terminar".into())
+}
+
+fn map_app_write_err(e: rusqlite::Error) -> ApiError {
+    match e {
+        rusqlite::Error::InvalidParameterName(msg) => bad(msg),
+        rusqlite::Error::QueryReturnedNoRows => being_removed(),
+        rusqlite::Error::SqliteFailure(err, msg) if err.code == rusqlite::ErrorCode::ConstraintViolation => {
+            if msg.as_deref() == Some("hook_domain") {
+                ApiError(StatusCode::CONFLICT, "este domínio é o endereço do webhook do cais".into())
+            } else {
+                ApiError(StatusCode::CONFLICT, "este domínio já está em uso por outro app".into())
+            }
+        }
+        other => other.into(),
+    }
+}
+
 async fn auth(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
     let presented =
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
@@ -104,29 +123,94 @@ struct AppInput {
     name: String,
     image: Option<String>,
     git_url: Option<String>,
-    git_ref: Option<String>,
-    port: Option<u16>,
-    host_port: Option<u16>,
-    /// Domínio público roteado pelo proxy. Exige `port`.
-    domain: Option<String>,
-    /// Token de leitura para repositório privado. Ausente = mantém o atual; "" = apaga.
-    git_token: Option<String>,
-    /// Deploy automático a cada push no branch (`git_ref`) pelo webhook do GitHub.
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    git_ref: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    port: PatchField<u16>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    host_port: PatchField<u16>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    domain: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    git_token: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    auto_deploy: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    env: PatchField<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    build_env: PatchField<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    build_secrets: PatchField<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    health_path: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    health_timeout_secs: PatchField<u64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    health_status_max: PatchField<u16>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    drain_secs: PatchField<u64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    memory_mb: PatchField<u64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cpus: PatchField<f64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    pids_limit: PatchField<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppPatchInput {
+    name: Option<String>,
+    image: Option<String>,
+    git_url: Option<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    git_ref: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    port: PatchField<u16>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    host_port: PatchField<u16>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    domain: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    git_token: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    auto_deploy: PatchField<bool>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    env: PatchField<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    build_env: PatchField<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    build_secrets: PatchField<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    health_path: PatchField<String>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    health_timeout_secs: PatchField<u64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    health_status_max: PatchField<u16>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    drain_secs: PatchField<u64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    memory_mb: PatchField<u64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    cpus: PatchField<f64>,
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    pids_limit: PatchField<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvPatchInput {
     #[serde(default)]
-    auto_deploy: bool,
-    /// Ausente = mantém as variáveis atuais; `{}` = apaga todas.
-    env: Option<BTreeMap<String, String>>,
-    /// Variáveis não secretas exclusivas do build. Ausente = mantém; `{}` = apaga.
-    build_env: Option<BTreeMap<String, String>>,
-    /// Segredos exclusivos do build (cifrados). Ausente = mantém; `{}` = apaga.
-    build_secrets: Option<BTreeMap<String, String>>,
-    health_path: Option<String>,
-    health_timeout_secs: Option<u64>,
-    health_status_max: Option<u16>,
-    drain_secs: Option<u64>,
-    memory_mb: Option<u64>,
-    cpus: Option<f64>,
-    pids_limit: Option<u32>,
+    set: BTreeMap<String, String>,
+    #[serde(default)]
+    unset: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CleanupInput {
+    #[serde(default)]
+    force: Option<bool>,
 }
 
 /// O que a API devolve de um app: os valores das variáveis nunca saem, só os nomes.
@@ -138,14 +222,88 @@ struct AppView {
     build_env_keys: Vec<String>,
     build_secret_keys: Vec<String>,
     has_git_token: bool,
+    latest_deployment_id: Option<i64>,
 }
 
-fn view(app: App) -> AppView {
+fn view_with_latest(app: App, latest_deployment_id: Option<i64>) -> AppView {
     let env_keys = app.env.keys().cloned().collect();
     let build_env_keys = app.build_env.keys().cloned().collect();
     let build_secret_keys = app.build_secrets.keys().cloned().collect();
     let has_git_token = app.git_token.is_some();
-    AppView { app, env_keys, build_env_keys, build_secret_keys, has_git_token }
+    AppView { app, env_keys, build_env_keys, build_secret_keys, has_git_token, latest_deployment_id }
+}
+
+fn view_app(db: &Db, app: App) -> Result<AppView, ApiError> {
+    let latest = db.latest_deployment_id(app.id)?;
+    Ok(view_with_latest(app, latest))
+}
+
+fn validate_merged_app(app: &App) -> Result<(), String> {
+    deploy::validate_name(&app.name)?;
+    match app.source_kind.as_str() {
+        "image" => {
+            deploy::validate_image(&app.source)?;
+            if app.git_ref.is_some() {
+                return Err("git_ref só vale junto com git_url".into());
+            }
+            if app.git_token.is_some() {
+                return Err("git_token só vale junto com git_url".into());
+            }
+            if app.auto_deploy {
+                return Err("auto_deploy exige git_url de um repositório do GitHub".into());
+            }
+        }
+        "git" => {
+            deploy::validate_git_url(&app.source)?;
+            if let Some(r) = &app.git_ref {
+                deploy::validate_git_ref(r)?;
+            }
+            if let Some(token) = &app.git_token {
+                crate::gitfetch::validate_token(token)?;
+                if crate::gitfetch::validate_github_repo(&app.source).is_err() {
+                    return Err("com git_token, git_url precisa ser exatamente https://github.com/dono/repositorio (sem barra final); para trocar de origem envie git_token: \"\" para apagar o token".into());
+                }
+            }
+            if app.auto_deploy && hook::repo_of_git_url(&app.source).is_none() {
+                return Err("auto_deploy exige git_url de um repositório do GitHub".into());
+            }
+            if app.auto_deploy && app.git_ref.as_deref().is_some_and(|r| r.starts_with(deploy::TAG_PREFIX)) {
+                return Err("auto_deploy acompanha um branch; git_ref é uma tag".into());
+            }
+        }
+        _ => return Err("origem inválida".into()),
+    }
+    if app.port == Some(0) || app.host_port == Some(0) {
+        return Err("porta 0 não é válida".into());
+    }
+    if app.host_port.is_some() && app.port.is_none() {
+        return Err("host_port exige port (a porta interna do container)".into());
+    }
+    for (k, v) in &app.env {
+        deploy::validate_env(k, v)?;
+    }
+    for (k, v) in &app.build_env {
+        deploy::validate_build_var(k, v)?;
+    }
+    for (k, v) in &app.build_secrets {
+        deploy::validate_build_var(k, v)?;
+    }
+    deploy::validate_health_path(&app.health_path)?;
+    deploy::validate_resource_limits(
+        app.health_timeout_secs,
+        app.health_status_max,
+        app.drain_secs,
+        app.memory_mb,
+        app.cpus,
+        app.pids_limit,
+    )?;
+    if let Some(domain) = &app.domain {
+        deploy::validate_domain(domain)?;
+        if app.port.is_none() && app.source_kind == "image" {
+            return Err("domain exige port (a porta interna do container)".into());
+        }
+    }
+    Ok(())
 }
 
 // ---------- configuração da instância ----------
@@ -174,34 +332,29 @@ async fn put_settings(
     let domain = input.hook_domain.unwrap_or_default();
     if !domain.is_empty() {
         deploy::validate_domain(&domain).map_err(bad)?;
-        if ctx.db.apps()?.iter().any(|a| a.domain.as_deref() == Some(domain.as_str())) {
-            return Err(ApiError(StatusCode::CONFLICT, "este domínio já está em uso por um app".into()));
-        }
     }
-    ctx.db.set_setting(HOOK_DOMAIN_KEY, &domain)?;
+    if !ctx.db.set_hook_domain((!domain.is_empty()).then_some(domain.as_str()))? {
+        return Err(ApiError(StatusCode::CONFLICT, "este domínio já está em uso por um app".into()));
+    }
     settings_view(&ctx)
 }
 
 // ---------- webhook do GitHub (público, autenticado pela assinatura) ----------
 
-/// Teto do corpo de uma entrega.
 const HOOK_BODY_MAX: usize = 5 << 20;
 const HOOK_GLOBAL_MAX: usize = 8;
 const HOOK_PER_IP_MAX: usize = 2;
+const HOOK_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn plain(status: StatusCode, msg: &str) -> Response {
     (status, msg.to_string()).into_response()
 }
-
-/// Prazo total para receber o corpo de uma entrega (a vaga fica presa durante a leitura).
-const HOOK_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn github_hook(State(state): State<ApiState>, req: Request) -> Response {
     let ctx = &state.ctx;
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
-    // Recusas baratas primeiro, antes de gastar vaga ou memória.
     if !header("content-type").starts_with("application/json") {
         return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, "configure o webhook com Content type application/json");
     }
@@ -281,86 +434,50 @@ async fn github_hook(State(state): State<ApiState>, req: Request) -> Response {
 }
 
 async fn upsert_app(State(ctx): State<Ctx>, Json(input): Json<AppInput>) -> Result<Json<AppView>, ApiError> {
-    deploy::validate_name(&input.name).map_err(bad)?;
     let (kind, source) = match (&input.image, &input.git_url) {
-        (Some(image), None) => {
-            deploy::validate_image(image).map_err(bad)?;
-            ("image", image)
-        }
-        (None, Some(url)) => {
-            deploy::validate_git_url(url).map_err(bad)?;
-            ("git", url)
-        }
+        (Some(image), None) => ("image", image.as_str()),
+        (None, Some(url)) => ("git", url.as_str()),
         _ => return Err(bad("informe exatamente um entre image e git_url".into())),
     };
-    if let Some(r) = &input.git_ref {
-        if kind != "git" {
-            return Err(bad("git_ref só vale junto com git_url".into()));
-        }
-        deploy::validate_git_ref(r).map_err(bad)?;
-    }
-    if input.port == Some(0) || input.host_port == Some(0) {
-        return Err(bad("porta 0 não é válida".into()));
-    }
-    if input.host_port.is_some() && input.port.is_none() {
-        return Err(bad("host_port exige port (a porta interna do container)".into()));
-    }
-    for (key, value) in input.env.iter().flatten() {
-        deploy::validate_env(key, value).map_err(bad)?;
-    }
-    for (key, value) in input.build_env.iter().flatten() {
-        deploy::validate_build_var(key, value).map_err(bad)?;
-    }
-    for (key, value) in input.build_secrets.iter().flatten() {
-        deploy::validate_build_var(key, value).map_err(bad)?;
-    }
-    let health_path = input.health_path.as_deref().unwrap_or("/");
-    deploy::validate_health_path(health_path).map_err(bad)?;
-    let health_timeout_secs = input.health_timeout_secs.unwrap_or(60);
-    let health_status_max = input.health_status_max.unwrap_or(399);
-    let drain_secs = input.drain_secs.unwrap_or(5);
-    let pids_limit = input.pids_limit.unwrap_or(256);
-    deploy::validate_resource_limits(
-        health_timeout_secs,
-        health_status_max,
-        drain_secs,
-        input.memory_mb,
-        input.cpus,
-        pids_limit,
-    )
-    .map_err(bad)?;
-
-    if let Some(domain) = &input.domain {
-        deploy::validate_domain(domain).map_err(bad)?;
-        if input.port.is_none() && kind == "image" {
-            return Err(bad("domain exige port (a porta interna do container)".into()));
-        }
-        if ctx.db.setting(HOOK_DOMAIN_KEY)?.filter(|d| !d.is_empty()).as_deref() == Some(domain.as_str()) {
-            return Err(ApiError(StatusCode::CONFLICT, "este domínio é o endereço do webhook do cais".into()));
-        }
-    }
-    if let Some(token) = input.git_token.as_deref().filter(|t| !t.is_empty()) {
-        if kind != "git" {
-            return Err(bad("git_token só vale junto com git_url".into()));
-        }
-        crate::gitfetch::validate_token(token).map_err(bad)?;
-    }
-    let keeps_token = match input.git_token.as_deref() {
-        Some(token) => !token.is_empty(),
-        None => ctx.db.apps()?.iter().any(|a| a.name == input.name && a.git_token.is_some()),
+    let patch = AppPatch {
+        name: Some(&input.name),
+        source_kind: Some(kind),
+        source: Some(source),
+        git_ref: input.git_ref.as_deref(),
+        port: input.port,
+        host_port: input.host_port,
+        domain: input.domain.as_deref(),
+        env: input.env.as_ref(),
+        git_token: input.git_token.as_deref(),
+        auto_deploy: input.auto_deploy,
+        build_env: input.build_env.as_ref(),
+        build_secrets: input.build_secrets.as_ref(),
+        health_path: input.health_path.as_deref(),
+        health_timeout_secs: input.health_timeout_secs,
+        health_status_max: input.health_status_max,
+        drain_secs: input.drain_secs,
+        memory_mb: input.memory_mb,
+        cpus: input.cpus,
+        pids_limit: input.pids_limit,
     };
-    if keeps_token && kind == "git" && crate::gitfetch::validate_github_repo(source).is_err() {
-        return Err(bad("com git_token, git_url precisa ser exatamente https://github.com/dono/repositorio (sem barra final); para trocar de origem envie git_token: \"\" para apagar o token".into()));
-    }
-    if input.auto_deploy && hook::repo_of_git_url(source).filter(|_| kind == "git").is_none() {
-        return Err(bad("auto_deploy exige git_url de um repositório do GitHub".into()));
-    }
-    if input.auto_deploy && input.git_ref.as_deref().is_some_and(|r| r.starts_with(deploy::TAG_PREFIX)) {
-        return Err(bad("auto_deploy acompanha um branch; git_ref é uma tag".into()));
-    }
-    let spec = AppSpec {
-        name: &input.name,
-        source_kind: kind,
+    let app = ctx.db.upsert_patch_checked(&input.name, &patch, validate_merged_app).map_err(map_app_write_err)?;
+    Ok(Json(view_app(&ctx.db, app)?))
+}
+
+async fn patch_app(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Json(input): Json<AppPatchInput>,
+) -> Result<Json<AppView>, ApiError> {
+    let (source_kind, source) = match (&input.image, &input.git_url) {
+        (Some(image), None) => (Some("image"), Some(image.as_str())),
+        (None, Some(url)) => (Some("git"), Some(url.as_str())),
+        (None, None) => (None, None),
+        (Some(_), Some(_)) => return Err(bad("informe no máximo um entre image e git_url".into())),
+    };
+    let patch = AppPatch {
+        name: input.name.as_deref(),
+        source_kind,
         source,
         git_ref: input.git_ref.as_deref(),
         port: input.port,
@@ -371,48 +488,125 @@ async fn upsert_app(State(ctx): State<Ctx>, Json(input): Json<AppInput>) -> Resu
         auto_deploy: input.auto_deploy,
         build_env: input.build_env.as_ref(),
         build_secrets: input.build_secrets.as_ref(),
-        health_path,
-        health_timeout_secs,
-        health_status_max,
-        drain_secs,
+        health_path: input.health_path.as_deref(),
+        health_timeout_secs: input.health_timeout_secs,
+        health_status_max: input.health_status_max,
+        drain_secs: input.drain_secs,
         memory_mb: input.memory_mb,
         cpus: input.cpus,
-        pids_limit,
+        pids_limit: input.pids_limit,
     };
-    match ctx.db.upsert_app(&spec) {
-        Ok(app) => Ok(Json(view(app))),
+    let Some(app) = ctx.db.patch_app_checked(id, &patch, validate_merged_app).map_err(map_app_write_err)? else {
+        return Err(not_found("app"));
+    };
+    Ok(Json(view_app(&ctx.db, app)?))
+}
+
+async fn patch_app_env(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Json(input): Json<EnvPatchInput>,
+) -> Result<Json<AppView>, ApiError> {
+    for (k, v) in &input.set {
+        deploy::validate_env(k, v).map_err(bad)?;
+    }
+    for k in &input.unset {
+        deploy::validate_env(k, "").map_err(bad)?;
+    }
+    match ctx.db.patch_env(id, &input.set, &input.unset) {
+        Ok(Some(app)) => Ok(Json(view_app(&ctx.db, app)?)),
+        Ok(None) => Err(not_found("app")),
         Err(rusqlite::Error::QueryReturnedNoRows) => Err(being_removed()),
-        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
-            Err(ApiError(StatusCode::CONFLICT, "este domínio já está em uso por outro app".into()))
-        }
         Err(e) => Err(e.into()),
     }
 }
 
 async fn list_apps(State(ctx): State<Ctx>) -> Result<Json<Vec<AppView>>, ApiError> {
-    Ok(Json(ctx.db.apps()?.into_iter().map(view).collect()))
+    let latest = ctx.db.latest_deployment_ids()?;
+    Ok(Json(
+        ctx.db
+            .apps()?
+            .into_iter()
+            .map(|a| {
+                let id = a.id;
+                view_with_latest(a, latest.get(&id).copied())
+            })
+            .collect(),
+    ))
+}
+
+async fn get_app(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<AppView>, ApiError> {
+    let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    Ok(Json(view_app(&ctx.db, app)?))
+}
+
+async fn list_app_deployments(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<Vec<Deployment>>, ApiError> {
+    ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    Ok(Json(ctx.db.app_deployments(id, 20)?))
 }
 
 async fn deploy_app(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
-    let deployment_id = match ctx.db.enqueue(id, None) {
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Err(being_removed()),
-        other => other?,
-    };
-    ctx.wake.notify_waiters();
-    Ok((StatusCode::ACCEPTED, Json(json!({ "deployment_id": deployment_id }))).into_response())
-}
-
-fn being_removed() -> ApiError {
-    ApiError(StatusCode::CONFLICT, "o app está sendo removido; aguarde a remoção terminar".into())
+    match ctx.db.enqueue(id, None) {
+        Ok(deployment_id) => {
+            ctx.wake.notify_waiters();
+            Ok((StatusCode::ACCEPTED, Json(json!({ "deployment_id": deployment_id }))).into_response())
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            if ctx.db.app(id)?.is_none() {
+                Err(not_found("app"))
+            } else {
+                Err(being_removed())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Remove o app. A rota some do proxy na hora; containers e imagens saem pela fila.
 async fn delete_app(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
-    let deployment_id = ctx.db.enqueue_destroy(id)?;
-    ctx.wake.notify_waiters();
-    Ok((StatusCode::ACCEPTED, Json(json!({ "deployment_id": deployment_id }))).into_response())
+    match ctx.db.enqueue_destroy(id) {
+        Ok(deployment_id) => {
+            ctx.wake.notify_waiters();
+            Ok((StatusCode::ACCEPTED, Json(json!({ "deployment_id": deployment_id }))).into_response())
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Err(not_found("app")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn handle_container_action(ctx: Ctx, id: i64, action: ContainerAction) -> Result<Json<AppView>, ApiError> {
+    let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    if ctx.db.has_active_deployment(id)? {
+        return Err(ApiError(StatusCode::CONFLICT, "há um deploy ou remoção em andamento para este app".into()));
+    }
+    if app.container.is_none() {
+        return Err(ApiError(StatusCode::CONFLICT, "app ainda não possui container; faça um deploy primeiro".into()));
+    }
+    let upstream =
+        deploy::control_container(&ctx, &app, action).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    ctx.db.set_app_upstream(id, upstream.as_deref())?;
+    let updated = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    Ok(Json(view_app(&ctx.db, updated)?))
+}
+
+async fn start_app(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<AppView>, ApiError> {
+    handle_container_action(ctx, id, ContainerAction::Start).await
+}
+
+async fn stop_app(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<AppView>, ApiError> {
+    handle_container_action(ctx, id, ContainerAction::Stop).await
+}
+
+async fn restart_app(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<AppView>, ApiError> {
+    handle_container_action(ctx, id, ContainerAction::Restart).await
+}
+
+async fn cleanup(State(ctx): State<Ctx>, body: Option<Json<CleanupInput>>) -> Result<Json<CleanupReport>, ApiError> {
+    let force = body.and_then(|b| b.0.force).unwrap_or(false);
+    let threshold = std::env::var("CAIS_CLEANUP_DISK_PCT").ok().and_then(|v| v.parse::<u8>().ok()).or(Some(80));
+    let report =
+        deploy::docker_cleanup(&ctx, threshold, force).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(report))
 }
 
 async fn get_deployment(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<Deployment>, ApiError> {
@@ -460,12 +654,10 @@ async fn deployment_logs(
             if t.ended {
                 return None;
             }
-            // Lê o status ANTES dos logs: se já era final, nenhuma linha nova pode surgir depois.
             let status = t.ctx.db.deployment(t.id).ok().flatten().map(|d| d.status);
             let rows = t.ctx.db.logs_after(t.id, t.cursor).unwrap_or_default();
             if let Some((last, _)) = rows.last() {
                 t.cursor = *last;
-                // Uma linha de log com \r ou \n viraria vários campos SSE.
                 t.pending.extend(rows.into_iter().map(|(_, l)| l.replace(['\r', '\n'], " ")));
                 continue;
             }
@@ -490,11 +682,17 @@ pub fn router(ctx: Ctx) -> Router {
     };
     let api = Router::new()
         .route("/apps", get(list_apps).post(upsert_app))
-        .route("/apps/{id}", axum::routing::delete(delete_app))
+        .route("/apps/{id}", get(get_app).patch(patch_app).delete(delete_app))
+        .route("/apps/{id}/env", patch(patch_app_env))
+        .route("/apps/{id}/deployments", get(list_app_deployments))
         .route("/apps/{id}/deploy", post(deploy_app))
+        .route("/apps/{id}/start", post(start_app))
+        .route("/apps/{id}/stop", post(stop_app))
+        .route("/apps/{id}/restart", post(restart_app))
         .route("/deployments/{id}", get(get_deployment))
         .route("/deployments/{id}/cancel", post(cancel_deployment))
         .route("/deployments/{id}/logs", get(deployment_logs))
+        .route("/cleanup", post(cleanup))
         .route("/settings", get(get_settings).put(put_settings))
         .layer(middleware::from_fn_with_state(ctx, auth));
     Router::new()
@@ -508,7 +706,6 @@ pub fn router(ctx: Ctx) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Db;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     use hyper_util::client::legacy::{Client as HyperClient, connect::HttpConnector};
@@ -596,7 +793,6 @@ mod tests {
         assert_eq!(s1, StatusCode::UNAUTHORIZED);
         assert_eq!(s2, StatusCode::UNAUTHORIZED);
 
-        // Remove do SQLite para provar que auth lê da RAM sem ir ao banco.
         ctx.db.set_setting(TOKEN_HASH_KEY, "outro-hash").unwrap();
         let (s3, _) = req_json(addr, "GET", "/api/apps", Some(ADMIN_TOKEN), None).await;
         assert_eq!(s3, StatusCode::OK);
@@ -609,7 +805,6 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v, json!({ "hook_domain": null, "hook_url": null }));
 
-        // Cria app ocupando app.exemplo.com
         let (s, _) = req_json(
             addr,
             "POST",
@@ -620,7 +815,6 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK);
 
-        // Conflito 409 ao tentar usar o mesmo domínio no webhook
         let (s, _) = req_json(
             addr,
             "PUT",
@@ -645,7 +839,6 @@ mod tests {
             json!({ "hook_domain": "hooks.exemplo.com", "hook_url": "https://hooks.exemplo.com/hooks/github" })
         );
 
-        // Limpar com "" ou null devolve null (nunca "https:///hooks/github")
         let (s, v) =
             req_json(addr, "PUT", "/api/settings", Some(ADMIN_TOKEN), Some(json!({ "hook_domain": "" }))).await;
         assert_eq!(s, StatusCode::OK);
@@ -722,37 +915,191 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_app_preserves_and_clears_build_secrets() {
+    async fn upsert_and_patch_preserve_absent_fields_and_clear_on_null() {
         let (addr, ctx, _tx) = spawn_api().await;
-        let (s, _) = req_json(
+        let (s, created) = req_json(
             addr,
             "POST",
             "/api/apps",
             Some(ADMIN_TOKEN),
-            Some(json!({ "name": "a", "image": "nginx:1", "build_secrets": { "S": "val123" } })),
+            Some(json!({
+                "name": "a",
+                "git_url": "https://github.com/org/repo",
+                "port": 3000,
+                "domain": "a.exemplo.com",
+                "auto_deploy": true,
+                "health_path": "/ready",
+                "memory_mb": 256,
+                "build_secrets": { "S": "val123" }
+            })),
         )
         .await;
-        assert_eq!(s, StatusCode::OK);
+        assert_eq!(s, StatusCode::OK, "{created}");
+        let id = created["id"].as_i64().unwrap();
 
-        // Atualizar imagem omitindo build_secrets mantém o segredo.
-        let (s, v) =
-            req_json(addr, "POST", "/api/apps", Some(ADMIN_TOKEN), Some(json!({ "name": "a", "image": "nginx:2" })))
-                .await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(v["build_secret_keys"], json!(["S"]));
-        assert_eq!(ctx.db.apps().unwrap()[0].build_secrets.get("S").map(String::as_str), Some("val123"));
-
-        // Enviar {} apaga.
+        // POST parcial omitindo domain/auto_deploy/health_path/memory_mb/build_secrets preserva tudo!
         let (s, v) = req_json(
             addr,
             "POST",
             "/api/apps",
             Some(ADMIN_TOKEN),
-            Some(json!({ "name": "a", "image": "nginx:2", "build_secrets": {} })),
+            Some(json!({ "name": "a", "git_url": "https://github.com/org/repo2" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["domain"], json!("a.exemplo.com"));
+        assert_eq!(v["auto_deploy"], json!(true));
+        assert_eq!(v["health_path"], json!("/ready"));
+        assert_eq!(v["memory_mb"], json!(256));
+        assert_eq!(v["build_secret_keys"], json!(["S"]));
+
+        // PATCH /api/apps/{id} altera só memory_mb e limpa domain com null, preservando resto.
+        let (s, patched) = req_json(
+            addr,
+            "PATCH",
+            &format!("/api/apps/{id}"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "memory_mb": 512, "domain": null })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{patched}");
+        assert_eq!(patched["memory_mb"], json!(512));
+        assert_eq!(patched["domain"], json!(null));
+        assert_eq!(patched["auto_deploy"], json!(true));
+        assert_eq!(patched["health_path"], json!("/ready"));
+
+        // GET /api/apps/{id} e 404 para inexistente.
+        let (s, fetched) = req_json(addr, "GET", &format!("/api/apps/{id}"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(fetched["memory_mb"], json!(512));
+        let (s_missing, _) = req_json(addr, "GET", "/api/apps/9999", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_missing, StatusCode::NOT_FOUND);
+
+        // PATCH /api/apps/{id}/env set + unset sem perder outras chaves.
+        let (s, env_v) = req_json(
+            addr,
+            "PATCH",
+            &format!("/api/apps/{id}/env"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "set": { "FOO": "1", "BAR": "2" } })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{env_v}");
+        assert_eq!(env_v["env_keys"], json!(["BAR", "FOO"]));
+
+        let (s, env_v2) = req_json(
+            addr,
+            "PATCH",
+            &format!("/api/apps/{id}/env"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "unset": ["FOO"] })),
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(v["build_secret_keys"], json!([]));
+        assert_eq!(env_v2["env_keys"], json!(["BAR"]));
+        assert_eq!(ctx.db.app(id).unwrap().unwrap().env.get("BAR").map(String::as_str), Some("2"));
+
+        // Enviar {} em build_secrets limpa.
+        let (s, v_clear) = req_json(
+            addr,
+            "PATCH",
+            &format!("/api/apps/{id}"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "build_secrets": {} })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v_clear["build_secret_keys"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn deploy_delete_missing_app_returns_404_and_list_deployments_works() {
+        let (addr, _, _tx) = spawn_api().await;
+        let (s1, _) = req_json(addr, "POST", "/api/apps/9999/deploy", Some(ADMIN_TOKEN), None).await;
+        let (s2, _) = req_json(addr, "DELETE", "/api/apps/9999", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s1, StatusCode::NOT_FOUND);
+        assert_eq!(s2, StatusCode::NOT_FOUND);
+
+        let (_, app) =
+            req_json(addr, "POST", "/api/apps", Some(ADMIN_TOKEN), Some(json!({ "name": "deps", "image": "nginx" })))
+                .await;
+        let app_id = app["id"].as_i64().unwrap();
+        let (_, dep) = req_json(addr, "POST", &format!("/api/apps/{app_id}/deploy"), Some(ADMIN_TOKEN), None).await;
+        let dep_id = dep["deployment_id"].as_i64().unwrap();
+
+        let (s, fetched) = req_json(addr, "GET", &format!("/api/apps/{app_id}"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(fetched["latest_deployment_id"], json!(dep_id));
+
+        let (s, list) =
+            req_json(addr, "GET", &format!("/api/apps/{app_id}/deployments"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["id"], json!(dep_id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_lifecycle_start_stop_restart_and_cleanup_routes_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cais-api-docker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_docker = dir.join("docker");
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\ncase \"$1\" in\n  stop|start|restart) exit 0 ;;\n  inspect) echo 20005 ;;\n  container|image|builder) echo \"Total reclaimed space: 0B\" ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = Db::open(":memory:").unwrap();
+        let hash = token_hash(ADMIN_TOKEN);
+        db.set_setting(TOKEN_HASH_KEY, &hash).unwrap();
+        let (mut ctx, _tx) = deploy::test_ctx(db, dir.clone());
+        ctx.docker = fake_docker.to_string_lossy().into_owned();
+        *ctx.admin_token_hash.write().unwrap() = Some(hash);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app_router = router(ctx.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let (_, created) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "life", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        let id = created["id"].as_i64().unwrap();
+        // Sem container ainda -> 409
+        let (s_no, _) = req_json(addr, "POST", &format!("/api/apps/{id}/stop"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_no, StatusCode::CONFLICT);
+
+        ctx.db.set_app_live_fenced(id, "cais-life-1", Some("127.0.0.1:20005"), 1).unwrap();
+        let (s_stop, v_stop) = req_json(addr, "POST", &format!("/api/apps/{id}/stop"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_stop, StatusCode::OK, "{v_stop}");
+        assert_eq!(v_stop["upstream"], json!(null));
+
+        let (s_start, v_start) =
+            req_json(addr, "POST", &format!("/api/apps/{id}/start"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_start, StatusCode::OK, "{v_start}");
+        assert_eq!(v_start["upstream"], json!("127.0.0.1:20005"));
+
+        let (s_rest, v_rest) =
+            req_json(addr, "POST", &format!("/api/apps/{id}/restart"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s_rest, StatusCode::OK, "{v_rest}");
+        assert_eq!(v_rest["upstream"], json!("127.0.0.1:20005"));
+
+        let (s_clean, v_clean) =
+            req_json(addr, "POST", "/api/cleanup", Some(ADMIN_TOKEN), Some(json!({ "force": true }))).await;
+        assert_eq!(s_clean, StatusCode::OK, "{v_clean}");
+        assert_eq!(v_clean["ran"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -764,7 +1111,6 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let app_id = app["id"].as_i64().unwrap();
 
-        // Deploy queued -> cancelamento imediato
         let (s, dep) = req_json(addr, "POST", &format!("/api/apps/{app_id}/deploy"), Some(ADMIN_TOKEN), None).await;
         assert_eq!(s, StatusCode::ACCEPTED);
         let dep_id = dep["deployment_id"].as_i64().unwrap();
@@ -775,12 +1121,10 @@ mod tests {
         assert_eq!(res["status"], "cancelled");
         assert_eq!(ctx.db.deployment(dep_id).unwrap().unwrap().status, "cancelled");
 
-        // Cancelar deploy já finalizado -> 409 Conflict
         let (s, _) =
             req_json(addr, "POST", &format!("/api/deployments/{dep_id}/cancel"), Some(ADMIN_TOKEN), None).await;
         assert_eq!(s, StatusCode::CONFLICT);
 
-        // Deploy running -> dispara watch channel em ctx.cancellations
         let (_, dep2) = req_json(addr, "POST", &format!("/api/apps/{app_id}/deploy"), Some(ADMIN_TOKEN), None).await;
         let dep2_id = dep2["deployment_id"].as_i64().unwrap();
         ctx.db.claim_next().unwrap().unwrap();
@@ -835,7 +1179,6 @@ mod tests {
         .to_string();
         let sig = format!("sha256={}", hex(&hook::hmac_sha256(secret.as_bytes(), payload.as_bytes())));
 
-        // Assinatura inválida -> 401
         let (s, _) = req_raw(
             addr,
             "POST",
@@ -850,7 +1193,6 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-        // Content-type errado -> 415
         let (s, _) = req_raw(
             addr,
             "POST",
@@ -861,7 +1203,6 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-        // Válido -> 202 com deployment enfileirado
         let (s, body) = req_raw(
             addr,
             "POST",
@@ -879,7 +1220,6 @@ mod tests {
         let (addr, ctx, _tx) = spawn_api().await;
         ctx.db.set_setting(HOOK_SECRET_KEY, "whsec_rate").unwrap();
 
-        // Segura 2 entregas em voo pelo mesmo IP (corpo parcial sem fechar).
         let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
         let partial = concat!(
@@ -893,7 +1233,6 @@ mod tests {
         s2.write_all(partial.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        // 3ª entrega simultânea do mesmo IP -> 429 Too Many Requests.
         let (s, _) = req_raw(
             addr,
             "POST",
@@ -908,7 +1247,6 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
 
-        // Soltando os sockets lentos, as vagas por IP são liberadas.
         drop(s1);
         drop(s2);
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -945,7 +1283,6 @@ mod tests {
         s2.write_all(partial_ip1.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        // 3º pedido do mesmo X-Forwarded-For em loopback é bloqueado com 429.
         let ping = b"{\"zen\":\"ok\"}";
         let sig = format!("sha256={}", hex(&hook::hmac_sha256(b"whsec_xff", ping)));
         let (s_blocked, _) = req_raw(
@@ -963,7 +1300,6 @@ mod tests {
         .await;
         assert_eq!(s_blocked, StatusCode::TOO_MANY_REQUESTS);
 
-        // Outro IP real via loopback tem cota independente e passa normalmente.
         let (s_other, body_other) = req_raw(
             addr,
             "POST",
@@ -1006,6 +1342,7 @@ mod tests {
 
     #[tokio::test]
     async fn pump_with_secret_scrubber_redacts_env_and_build_secrets() {
+        use crate::db::AppSpec;
         let db = Db::open(":memory:").unwrap();
         let env = BTreeMap::from([("DB_PASS".to_string(), "rt_super_secret_99".to_string())]);
         let build_env = BTreeMap::from([("BUILD_VAR".to_string(), "build_val_123456".to_string())]);

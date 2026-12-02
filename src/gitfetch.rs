@@ -112,16 +112,16 @@ pub fn validate_github_repo(url: &str) -> Result<(), String> {
 }
 
 /// Vale para branch e para tag: as duas viram o fim de um refspec.
-fn validate_ref_name(s: &str) -> Result<(), String> {
-    let ok = !s.is_empty()
-        && s.len() <= 200
+pub fn validate_ref_name(s: &str) -> Result<(), String> {
+    let ok = (1..=200).contains(&s.len())
+        && s != "HEAD"
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
         && !s.contains("..")
         && !s.contains("//")
-        && !s.ends_with('/')
         && !s.ends_with('.')
-        && !s.ends_with(".lock");
+        && !s.ends_with('/')
+        && s.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
     ok.then_some(()).ok_or_else(|| "branch ou tag inválida".into())
 }
 
@@ -388,6 +388,10 @@ mod tests {
             "a@{1}",
             "a*",
             "refs/heads/é",
+            "HEAD",
+            ".hidden",
+            "a/.b",
+            "a.lock/b",
         ] {
             assert!(plan(URL, Target::Branch(bad), "/w/d").is_err(), "{bad}");
             assert!(plan(URL, Target::Tag(bad), "/w/d").is_err(), "{bad}");

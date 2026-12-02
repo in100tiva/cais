@@ -7,8 +7,10 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
@@ -35,9 +37,38 @@ pub static CONNS: Semaphore = Semaphore::const_new(MAX_EACH);
 static UPSTREAMS: Semaphore = Semaphore::const_new(MAX_EACH);
 const MAX_EACH: usize = 4096;
 const DEFAULT_MAX_CONNS_PER_IP: usize = 256;
+const DEFAULT_WS_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const TRUSTED_PROXIES_KEY: &str = "trusted_proxies";
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const SUPERVISOR_BACKOFF: Duration = Duration::from_secs(5);
+
+fn ws_idle_timeout_from_env() -> Duration {
+    let secs = std::env::var("CAIS_WS_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Configura `TCP_NODELAY` e `SO_KEEPALIVE` (`time = 30s`, `interval = 10s`) no socket aceito.
+pub(crate) fn configure_tcp(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let mut keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "windows",
+    ))]
+    {
+        keepalive = keepalive.with_interval(Duration::from_secs(10));
+    }
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
 
 /// Limitador de conexões simultâneas por IP com liberação garantida via RAII (`IpConnGuard`).
 #[derive(Clone, Debug)]
@@ -227,6 +258,8 @@ pub struct State {
     pub trusted_proxies: RwLock<Vec<IpCidr>>,
     /// Teto simultâneo de conexões por IP compartilhado entre HTTP e HTTPS.
     pub ip_limiter: IpConnLimiter,
+    /// Prazo de ociosidade para encerrar túneis WebSocket silenciosos.
+    ws_idle_timeout: Duration,
 }
 
 impl State {
@@ -247,6 +280,7 @@ impl State {
             hook: RwLock::default(),
             trusted_proxies: RwLock::default(),
             ip_limiter: IpConnLimiter::from_env(),
+            ws_idle_timeout: ws_idle_timeout_from_env(),
         })
     }
 
@@ -477,13 +511,12 @@ pub async fn proxy(
         };
         set_upgrade(res.headers_mut(), proto);
         let upstream = hyper::upgrade::on(&mut res);
+        let ws_idle = state.ws_idle_timeout;
         // O lado do cliente só termina o upgrade depois que o 101 abaixo é escrito: daí a task.
-        // shortcut: túnel sem timeout de ociosidade; um par que some sem FIN segura o socket
-        // até o keepalive do SO. Evoluir para SO_KEEPALIVE explícito no socket aceito.
         tokio::spawn(async move {
             let _permits = (permit, upstream_permit);
             if let (Ok(down), Ok(up)) = tokio::join!(downstream, upstream) {
-                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(down), &mut TokioIo::new(up)).await;
+                let _ = copy_bidirectional_idle(TokioIo::new(down), TokioIo::new(up), ws_idle).await;
             }
         });
         return res.map(|b| b.boxed());
@@ -496,6 +529,103 @@ pub async fn proxy(
         })
         .boxed()
     })
+}
+
+/// Wrapper de I/O que registra o instante (> 0 us) de qualquer leitura ou escrita >= 1 byte
+/// para reiniciar o prazo de ociosidade em túneis WebSocket bidirecionais.
+struct ActivityIo<T> {
+    inner: T,
+    start: tokio::time::Instant,
+    last_us: Arc<AtomicU64>,
+}
+
+impl<T> ActivityIo<T> {
+    fn touch(&self) {
+        let us = (self.start.elapsed().as_micros().min(u64::MAX as u128 - 1) as u64) + 1;
+        self.last_us.store(us, Ordering::Relaxed);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.touch();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.touch();
+        }
+        res
+    }
+}
+
+async fn copy_bidirectional_idle<A, B>(down: A, up: B, idle: Duration) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let start = tokio::time::Instant::now();
+    let last_us = Arc::new(AtomicU64::new(0));
+    let mut down = ActivityIo { inner: down, start, last_us: Arc::clone(&last_us) };
+    let mut up = ActivityIo { inner: up, start, last_us: Arc::clone(&last_us) };
+    let fut = tokio::io::copy_bidirectional(&mut down, &mut up);
+    tokio::pin!(fut);
+    let mut prev_us = 0u64;
+    let mut deadline = start + idle;
+    loop {
+        tokio::select! {
+            res = &mut fut => return res,
+            _ = tokio::time::sleep_until(deadline) => {
+                let cur = last_us.load(Ordering::Relaxed);
+                if cur > prev_us {
+                    prev_us = cur;
+                    deadline = start + Duration::from_micros(cur - 1) + idle;
+                    continue;
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tunnel idle timeout"));
+            }
+        }
+    }
 }
 
 /// Aguarda até o sinal de shutdown ser ativado (`true`). Se o remetente cair (ex.: em testes),
@@ -570,7 +700,7 @@ pub async fn serve_http(listener: TcpListener, state: Arc<State>, mut shutdown: 
                 let Some(ip_guard) = state.ip_limiter.try_acquire(peer.ip()) else {
                     continue;
                 };
-                let _ = stream.set_nodelay(true);
+                configure_tcp(&stream);
                 let state = state.clone();
                 let conn_shutdown = shutdown.clone();
                 conns.spawn(async move {
@@ -1522,6 +1652,7 @@ mod tests {
             hook: RwLock::default(),
             trusted_proxies: RwLock::default(),
             ip_limiter: IpConnLimiter::new(1),
+            ws_idle_timeout: Duration::from_secs(DEFAULT_WS_IDLE_TIMEOUT_SECS),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1634,5 +1765,131 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), run_fut).await.unwrap().unwrap();
         assert!(res.is_ok(), "{res:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_enables_keepalive_and_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = tokio::spawn(TcpStream::connect(addr));
+        let (server_stream, _) = listener.accept().await.unwrap();
+        configure_tcp(&server_stream);
+        let sock = socket2::SockRef::from(&server_stream);
+        assert!(sock.tcp_nodelay().unwrap());
+        assert!(sock.keepalive().unwrap());
+        drop(client_fut.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_tunnel_times_out_and_releases_permits() {
+        let a = spawn_upstream("a").await;
+        let state = Arc::new(State {
+            client: HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new()),
+            routes: RwLock::new(HashMap::from([("a.test".to_string(), a)])),
+            https_redirect: None,
+            hook: RwLock::default(),
+            trusted_proxies: RwLock::default(),
+            ip_limiter: IpConnLimiter::new(256),
+            ws_idle_timeout: Duration::from_millis(180),
+        });
+        let (proxy, _) = spawn_with(state, &[("a.test", a)]).await;
+
+        let open_ws = || async {
+            let mut s = TcpStream::connect(proxy).await.unwrap();
+            s.write_all(
+                b"GET /ws HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let head = read_head(&mut s).await;
+            assert!(head.starts_with("http/1.1 101 "), "{head}");
+            s
+        };
+
+        // Atividade reinicia o prazo de ociosidade: ping a cada 100ms sobrevive além de 180ms.
+        let mut active = open_ws().await;
+        for msg in ["ping1", "ping2"] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            active.write_all(msg.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 5 + msg.len()];
+            active.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, format!("echo:{msg}").into_bytes());
+        }
+        drop(active);
+
+        // Túneis silenciosos fecham no timeout e devolvem os permits de CONNS e UPSTREAMS.
+        let mut idle_conns = Vec::new();
+        for _ in 0..10 {
+            idle_conns.push(open_ws().await);
+        }
+        let up_while_open = UPSTREAMS.available_permits();
+        let conns_while_open = CONNS.available_permits();
+
+        for mut s in idle_conns {
+            let mut buf = [0u8; 8];
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap();
+            assert_eq!(n, 0, "tunel ocioso deveria encerrar ao atingir idle timeout");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(UPSTREAMS.available_permits() >= up_while_open + 8, "UPSTREAMS vazando");
+        assert!(CONNS.available_permits() >= conns_while_open + 8, "CONNS vazando");
+        assert!(UPSTREAMS.available_permits() > MAX_EACH - 20);
+        assert!(CONNS.available_permits() > MAX_EACH - 20);
+    }
+
+    #[tokio::test]
+    async fn routes_and_reload_support_arbitrary_docker_bridge_upstream_ips() {
+        let db = Db::open(":memory:").unwrap();
+        let app1 = db
+            .upsert_app(&crate::db::AppSpec {
+                domain: Some("bridge.test"),
+                port: Some(3000),
+                ..crate::db::test_spec("bridge")
+            })
+            .unwrap();
+        db.set_app_live(app1.id, "cais-bridge-1", Some("172.18.0.5:3000")).unwrap();
+        let app2 = db
+            .upsert_app(&crate::db::AppSpec {
+                domain: Some("v6bridge.test"),
+                port: Some(8080),
+                ..crate::db::test_spec("v6bridge")
+            })
+            .unwrap();
+        db.set_app_live(app2.id, "cais-v6bridge-1", Some("[fd00:ca15::2]:8080")).unwrap();
+
+        let state = State::new(None);
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(reload(db, state.clone(), None, "127.0.0.1:8700".parse().unwrap(), vec![], rx));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let routes = state.routes.read().unwrap();
+            assert_eq!(routes.get("bridge.test"), Some(&"172.18.0.5:3000".parse::<SocketAddr>().unwrap()));
+            assert_eq!(routes.get("v6bridge.test"), Some(&"[fd00:ca15::2]:8080".parse::<SocketAddr>().unwrap()));
+        }
+        tx.send(true).unwrap();
+        task.await.unwrap();
+
+        // Roteamento real para um IP não-127.0.0.1 (ex.: 127.0.0.2 quando suportado pelo loopback).
+        if let Ok(listener) = TcpListener::bind("127.0.0.2:0").await {
+            let up_addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, peer)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(move |req| async move {
+                            Ok::<_, Infallible>(upstream_handler(req, "docker-bridge", peer).await)
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+            let (proxy, _) = spawn_proxy(&[("docker.test", up_addr)]).await;
+            let (status, body) = get(&test_client(), proxy, "docker.test", &[]).await;
+            assert_eq!(status, 200);
+            assert!(body.contains("name=docker-bridge\n"), "{body}");
+        }
     }
 }

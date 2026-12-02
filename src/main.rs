@@ -17,6 +17,7 @@ macro_rules! log {
 
 mod api;
 mod buildplan;
+mod cli;
 mod db;
 mod deploy;
 mod gitfetch;
@@ -95,6 +96,10 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(res) = cli::dispatch(&args).await {
+        return res;
+    }
     let data_dir = PathBuf::from(env_or("CAIS_DATA", "./data"));
     std::fs::create_dir_all(&data_dir)?;
     // O banco guarda segredos dos apps: só o dono do processo pode entrar no diretório.
@@ -103,10 +108,12 @@ async fn main() -> Result<(), Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    match std::env::args().nth(1).as_deref() {
+    match args.first().map(String::as_str) {
         None | Some("serve") => serve(data_dir).await,
         Some("proxy") => run_proxy(data_dir).await,
-        Some(other) => Err(format!("comando desconhecido: {other} (use `cais` ou `cais proxy`)").into()),
+        Some(other) => {
+            Err(format!("comando desconhecido: {other} (use `cais` ou `cais proxy`, ou `cais help`)").into())
+        }
     }
 }
 

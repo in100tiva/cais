@@ -2,8 +2,8 @@
 
 use crate::vault::NativeVault;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Serialize;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -132,8 +132,78 @@ pub struct App {
     pub live_fence: i64,
 }
 
-/// O que a API define de um app. Campos secretos com `None` mantêm os valores gravados;
-/// `Some(&empty)` apaga.
+/// Campo tri-estado para updates parciais não-destrutivos (`POST` existente e `PATCH`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Absent,
+    Null,
+    Value(T),
+}
+
+impl<T> PatchField<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> PatchField<U> {
+        match self {
+            Self::Absent => PatchField::Absent,
+            Self::Null => PatchField::Null,
+            Self::Value(v) => PatchField::Value(f(v)),
+        }
+    }
+
+    pub fn as_deref(&self) -> PatchField<&T::Target>
+    where
+        T: std::ops::Deref,
+    {
+        match self {
+            Self::Absent => PatchField::Absent,
+            Self::Null => PatchField::Null,
+            Self::Value(v) => PatchField::Value(v.deref()),
+        }
+    }
+
+    pub fn as_ref(&self) -> PatchField<&T> {
+        match self {
+            Self::Absent => PatchField::Absent,
+            Self::Null => PatchField::Null,
+            Self::Value(v) => PatchField::Value(v),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_nullable(opt: Option<T>) -> Self {
+        match opt {
+            Some(v) => Self::Value(v),
+            None => Self::Null,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_keep_none(opt: Option<T>) -> Self {
+        match opt {
+            Some(v) => Self::Value(v),
+            None => Self::Absent,
+        }
+    }
+
+    pub fn deserialize_with<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>
+    where
+        T: Deserialize<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Value(v)),
+            None => Ok(Self::Null),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize_with(deserializer)
+    }
+}
+
+/// Especificação completa de app usada em testes (`None` mantém segredos e limpa opcionais).
+#[cfg(test)]
 pub struct AppSpec<'a> {
     pub name: &'a str,
     pub source_kind: &'a str,
@@ -155,6 +225,29 @@ pub struct AppSpec<'a> {
     pub memory_mb: Option<u64>,
     pub cpus: Option<f64>,
     pub pids_limit: u32,
+}
+
+/// Patch parcial por ID (`PATCH /api/apps/{id}`).
+pub struct AppPatch<'a> {
+    pub name: Option<&'a str>,
+    pub source_kind: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub git_ref: PatchField<&'a str>,
+    pub port: PatchField<u16>,
+    pub host_port: PatchField<u16>,
+    pub domain: PatchField<&'a str>,
+    pub env: PatchField<&'a BTreeMap<String, String>>,
+    pub git_token: PatchField<&'a str>,
+    pub auto_deploy: PatchField<bool>,
+    pub build_env: PatchField<&'a BTreeMap<String, String>>,
+    pub build_secrets: PatchField<&'a BTreeMap<String, String>>,
+    pub health_path: PatchField<&'a str>,
+    pub health_timeout_secs: PatchField<u64>,
+    pub health_status_max: PatchField<u16>,
+    pub drain_secs: PatchField<u64>,
+    pub memory_mb: PatchField<u64>,
+    pub cpus: PatchField<f64>,
+    pub pids_limit: PatchField<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,6 +285,53 @@ type R<T> = rusqlite::Result<T>;
 
 fn vault_err(msg: String) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(msg)))
+}
+
+enum TargetApp<'a> {
+    ByName(&'a str),
+    ById(i64),
+}
+
+fn hook_domain_conflict_err() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error { code: rusqlite::ErrorCode::ConstraintViolation, extended_code: 2067 },
+        Some("hook_domain".to_string()),
+    )
+}
+
+fn resolve_opt<T>(patch: PatchField<T>, existing: Option<T>) -> Option<T> {
+    match patch {
+        PatchField::Absent => existing,
+        PatchField::Null => None,
+        PatchField::Value(v) => Some(v),
+    }
+}
+
+fn resolve_clearable_str(patch: PatchField<&str>, existing: Option<String>) -> Option<String> {
+    match patch {
+        PatchField::Absent => existing,
+        PatchField::Null | PatchField::Value("") => None,
+        PatchField::Value(v) => Some(v.to_string()),
+    }
+}
+
+fn resolve_default<T>(patch: PatchField<T>, existing: Option<T>, default: T) -> T {
+    match patch {
+        PatchField::Absent => existing.unwrap_or(default),
+        PatchField::Null => default,
+        PatchField::Value(v) => v,
+    }
+}
+
+fn resolve_map(
+    patch: PatchField<&BTreeMap<String, String>>,
+    existing: Option<BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    match patch {
+        PatchField::Absent => existing.unwrap_or_default(),
+        PatchField::Null => BTreeMap::new(),
+        PatchField::Value(m) => m.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -388,23 +528,110 @@ impl Db {
         Ok(())
     }
 
-    /// Cria ou atualiza (pelo nome). Container, upstream e live_fence atuais são preservados.
-    /// Campos secretos cifrados por app (DEK em `vault_deks`).
+    /// Define `hook_domain` atomicamente em `Immediate`, retornando `false` se algum app já usa o domínio.
+    pub fn set_hook_domain(&self, domain: Option<&str>) -> R<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let clean = domain.filter(|d| !d.is_empty());
+        if let Some(d) = clean {
+            let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE domain = ?1)", [d], |r| r.get(0))?;
+            if used {
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('hook_domain', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [clean.unwrap_or("")],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Cria ou atualiza pelo nome em `Immediate` (helper para testes).
+    #[cfg(test)]
     pub fn upsert_app(&self, s: &AppSpec) -> R<App> {
+        let patch = AppPatch {
+            name: Some(s.name),
+            source_kind: Some(s.source_kind),
+            source: Some(s.source),
+            git_ref: PatchField::from_nullable(s.git_ref),
+            port: PatchField::from_nullable(s.port),
+            host_port: PatchField::from_nullable(s.host_port),
+            domain: PatchField::from_nullable(s.domain),
+            env: PatchField::from_keep_none(s.env),
+            git_token: PatchField::from_keep_none(s.git_token),
+            auto_deploy: PatchField::Value(s.auto_deploy),
+            build_env: PatchField::from_keep_none(s.build_env),
+            build_secrets: PatchField::from_keep_none(s.build_secrets),
+            health_path: PatchField::Value(s.health_path),
+            health_timeout_secs: PatchField::Value(s.health_timeout_secs),
+            health_status_max: PatchField::Value(s.health_status_max),
+            drain_secs: PatchField::Value(s.drain_secs),
+            memory_mb: PatchField::from_nullable(s.memory_mb),
+            cpus: PatchField::from_nullable(s.cpus),
+            pids_limit: PatchField::Value(s.pids_limit),
+        };
+        self.upsert_patch_checked(s.name, &patch, |_| Ok(()))
+    }
+
+    pub fn upsert_patch_checked(
+        &self,
+        name: &str,
+        patch: &AppPatch,
+        validate: impl FnOnce(&App) -> Result<(), String>,
+    ) -> R<App> {
+        Ok(self.write_app_tx(TargetApp::ByName(name), patch, validate)?.expect("upsert sempre retorna app"))
+    }
+
+    pub fn patch_app_checked(
+        &self,
+        id: i64,
+        patch: &AppPatch,
+        validate: impl FnOnce(&App) -> Result<(), String>,
+    ) -> R<Option<App>> {
+        self.write_app_tx(TargetApp::ById(id), patch, validate)
+    }
+
+    fn write_app_tx(
+        &self,
+        target: TargetApp<'_>,
+        p: &AppPatch<'_>,
+        validate: impl FnOnce(&App) -> Result<(), String>,
+    ) -> R<Option<App>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing = tx
-            .query_row(
-                &format!(
-                    "SELECT {APP_SELECT_COLS} FROM apps a
-                     LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
-                     WHERE a.name = ?1"
-                ),
-                [s.name],
-                |r| row_app(&self.vault, r),
-            )
-            .optional()?;
+        let existing = match target {
+            TargetApp::ByName(name) => tx
+                .query_row(
+                    &format!(
+                        "SELECT {APP_SELECT_COLS} FROM apps a
+                         LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+                         WHERE a.name = ?1"
+                    ),
+                    [name],
+                    |r| row_app(&self.vault, r),
+                )
+                .optional()?,
+            TargetApp::ById(id) => {
+                let row = tx
+                    .query_row(
+                        &format!(
+                            "SELECT {APP_SELECT_COLS} FROM apps a
+                             LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+                             WHERE a.id = ?1"
+                        ),
+                        [id],
+                        |r| row_app(&self.vault, r),
+                    )
+                    .optional()?;
+                if row.is_none() {
+                    return Ok(None);
+                }
+                row
+            }
+        };
 
         if let Some(ref cur) = existing {
             let doomed: bool =
@@ -412,22 +639,91 @@ impl Db {
             if doomed {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            if let Some(new_name) = p.name
+                && new_name != cur.name
+            {
+                return Err(rusqlite::Error::InvalidParameterName("o nome do app não pode ser alterado".into()));
+            }
         }
 
-        let env_map = s.env.cloned().unwrap_or_else(|| existing.as_ref().map(|a| a.env.clone()).unwrap_or_default());
-        let build_env_map =
-            s.build_env.cloned().unwrap_or_else(|| existing.as_ref().map(|a| a.build_env.clone()).unwrap_or_default());
-        let build_secrets_map = s
-            .build_secrets
-            .cloned()
-            .unwrap_or_else(|| existing.as_ref().map(|a| a.build_secrets.clone()).unwrap_or_default());
-        let git_token_plain = match s.git_token {
-            Some("") => None,
-            Some(t) => Some(t.to_string()),
-            None => existing.as_ref().and_then(|a| a.git_token.clone()),
+        let name = existing
+            .as_ref()
+            .map(|a| a.name.clone())
+            .or_else(|| p.name.map(str::to_string))
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName("nome do app obrigatório".into()))?;
+        let source_kind = p
+            .source_kind
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|a| a.source_kind.clone()))
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName("origem obrigatória".into()))?;
+        let source = p
+            .source
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|a| a.source.clone()))
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName("fonte obrigatória".into()))?;
+
+        let git_ref = resolve_clearable_str(p.git_ref, existing.as_ref().and_then(|a| a.git_ref.clone()));
+        let port = resolve_opt(p.port, existing.as_ref().and_then(|a| a.port));
+        let host_port = resolve_opt(p.host_port, existing.as_ref().and_then(|a| a.host_port));
+        let domain = resolve_clearable_str(p.domain, existing.as_ref().and_then(|a| a.domain.clone()));
+        let git_token = resolve_clearable_str(p.git_token, existing.as_ref().and_then(|a| a.git_token.clone()));
+        let auto_deploy = resolve_default(p.auto_deploy, existing.as_ref().map(|a| a.auto_deploy), false);
+        let env = resolve_map(p.env, existing.as_ref().map(|a| a.env.clone()));
+        let build_env = resolve_map(p.build_env, existing.as_ref().map(|a| a.build_env.clone()));
+        let build_secrets = resolve_map(p.build_secrets, existing.as_ref().map(|a| a.build_secrets.clone()));
+        let health_path = resolve_default(
+            p.health_path.map(str::to_string),
+            existing.as_ref().map(|a| a.health_path.clone()),
+            "/".to_string(),
+        );
+        let health_timeout_secs =
+            resolve_default(p.health_timeout_secs, existing.as_ref().map(|a| a.health_timeout_secs), 60);
+        let health_status_max =
+            resolve_default(p.health_status_max, existing.as_ref().map(|a| a.health_status_max), 399);
+        let drain_secs = resolve_default(p.drain_secs, existing.as_ref().map(|a| a.drain_secs), 5);
+        let memory_mb = resolve_opt(p.memory_mb, existing.as_ref().and_then(|a| a.memory_mb));
+        let cpus = resolve_opt(p.cpus, existing.as_ref().and_then(|a| a.cpus));
+        let pids_limit = resolve_default(p.pids_limit, existing.as_ref().map(|a| a.pids_limit), 256);
+
+        let mut candidate = App {
+            id: existing.as_ref().map(|a| a.id).unwrap_or(0),
+            name,
+            source_kind,
+            source,
+            git_ref,
+            port,
+            host_port,
+            env,
+            container: existing.as_ref().and_then(|a| a.container.clone()),
+            domain,
+            upstream: existing.as_ref().and_then(|a| a.upstream.clone()),
+            git_token,
+            auto_deploy,
+            build_env,
+            build_secrets,
+            health_path,
+            health_timeout_secs,
+            health_status_max,
+            drain_secs,
+            memory_mb,
+            cpus,
+            pids_limit,
+            live_fence: existing.as_ref().map(|a| a.live_fence).unwrap_or(0),
         };
 
-        let scope = format!("app:{}", s.name);
+        validate(&candidate).map_err(rusqlite::Error::InvalidParameterName)?;
+
+        if let Some(ref d) = candidate.domain {
+            let hook_domain: Option<String> = tx
+                .query_row("SELECT value FROM settings WHERE key = 'hook_domain'", [], |r| r.get(0))
+                .optional()?
+                .filter(|s: &String| !s.is_empty());
+            if hook_domain.as_deref() == Some(d.as_str()) {
+                return Err(hook_domain_conflict_err());
+            }
+        }
+
+        let scope = format!("app:{}", candidate.name);
         let wrapped_dek: Option<String> =
             tx.query_row("SELECT encrypted_dek FROM vault_deks WHERE scope = ?1", [&scope], |r| r.get(0)).optional()?;
         let dek = Zeroizing::new(match wrapped_dek {
@@ -440,17 +736,19 @@ impl Db {
             }
         });
 
-        let env_json = Zeroizing::new(serde_json::to_string(&env_map).expect("mapa de strings sempre serializa"));
-        let env_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:env", s.name), &env_json)
+        let env_json = Zeroizing::new(serde_json::to_string(&candidate.env).expect("mapa de strings sempre serializa"));
+        let env_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:env", candidate.name), &env_json)
             .map_err(vault_err)?;
-        let build_env_json = serde_json::to_string(&build_env_map).expect("mapa de strings sempre serializa");
+        let build_env_json = serde_json::to_string(&candidate.build_env).expect("mapa de strings sempre serializa");
         let bs_json =
-            Zeroizing::new(serde_json::to_string(&build_secrets_map).expect("mapa de strings sempre serializa"));
-        let bs_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:build_secrets", s.name), &bs_json)
-            .map_err(vault_err)?;
-        let git_token_enc = git_token_plain
+            Zeroizing::new(serde_json::to_string(&candidate.build_secrets).expect("mapa de strings sempre serializa"));
+        let bs_enc =
+            NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:build_secrets", candidate.name), &bs_json)
+                .map_err(vault_err)?;
+        let git_token_enc = candidate
+            .git_token
             .as_deref()
-            .map(|t| NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:git_token", s.name), t))
+            .map(|t| NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:git_token", candidate.name), t))
             .transpose()
             .map_err(vault_err)?;
 
@@ -482,55 +780,86 @@ impl Db {
                 pids_limit = excluded.pids_limit
              RETURNING id, container, upstream, live_fence",
             params![
-                s.name,
-                s.source_kind,
-                s.source,
-                s.git_ref,
-                s.port,
-                s.host_port,
-                s.domain,
+                candidate.name,
+                candidate.source_kind,
+                candidate.source,
+                candidate.git_ref,
+                candidate.port,
+                candidate.host_port,
+                candidate.domain,
                 env_enc,
                 git_token_enc,
-                s.auto_deploy,
+                candidate.auto_deploy,
                 build_env_json,
                 bs_enc,
-                s.health_path,
-                s.health_timeout_secs as i64,
-                s.health_status_max as i64,
-                s.drain_secs as i64,
-                s.memory_mb.map(|v| v as i64),
-                s.cpus,
-                s.pids_limit as i64,
+                candidate.health_path,
+                candidate.health_timeout_secs as i64,
+                candidate.health_status_max as i64,
+                candidate.drain_secs as i64,
+                candidate.memory_mb.map(|v| v as i64),
+                candidate.cpus,
+                candidate.pids_limit as i64,
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         tx.commit()?;
 
-        Ok(App {
-            id,
-            name: s.name.to_string(),
-            source_kind: s.source_kind.to_string(),
-            source: s.source.to_string(),
-            git_ref: s.git_ref.map(str::to_string),
-            port: s.port,
-            host_port: s.host_port,
-            env: env_map,
-            container,
-            domain: s.domain.map(str::to_string),
-            upstream,
-            git_token: git_token_plain,
-            auto_deploy: s.auto_deploy,
-            build_env: build_env_map,
-            build_secrets: build_secrets_map,
-            health_path: s.health_path.to_string(),
-            health_timeout_secs: s.health_timeout_secs,
-            health_status_max: s.health_status_max,
-            drain_secs: s.drain_secs,
-            memory_mb: s.memory_mb,
-            cpus: s.cpus,
-            pids_limit: s.pids_limit,
-            live_fence,
-        })
+        candidate.id = id;
+        candidate.container = container;
+        candidate.upstream = upstream;
+        candidate.live_fence = live_fence;
+        Ok(Some(candidate))
+    }
+
+    /// Atualiza apenas chaves específicas em `apps.env` atomicamente (cifrado em repouso).
+    pub fn patch_env(&self, id: i64, set: &BTreeMap<String, String>, unset: &[String]) -> R<Option<App>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut app) = tx
+            .query_row(
+                &format!(
+                    "SELECT {APP_SELECT_COLS} FROM apps a
+                     LEFT JOIN vault_deks vd ON vd.scope = 'app:' || a.name
+                     WHERE a.id = ?1"
+                ),
+                [id],
+                |r| row_app(&self.vault, r),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let doomed: bool =
+            tx.query_row(&format!("SELECT EXISTS ({DESTROY_PENDING} AND d.app_id = ?1)"), [id], |r| r.get(0))?;
+        if doomed {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+
+        for k in unset {
+            app.env.remove(k);
+        }
+        for (k, v) in set {
+            app.env.insert(k.clone(), v.clone());
+        }
+
+        let scope = format!("app:{}", app.name);
+        let wrapped_dek: Option<String> =
+            tx.query_row("SELECT encrypted_dek FROM vault_deks WHERE scope = ?1", [&scope], |r| r.get(0)).optional()?;
+        let dek = Zeroizing::new(match wrapped_dek {
+            Some(w) => self.vault.unwrap_dek(&scope, &w).map_err(vault_err)?,
+            None => {
+                let dek = NativeVault::generate_dek().map_err(vault_err)?;
+                let wrapped = self.vault.wrap_dek(&scope, &dek).map_err(vault_err)?;
+                tx.execute("INSERT INTO vault_deks (scope, encrypted_dek) VALUES (?1, ?2)", params![scope, wrapped])?;
+                dek
+            }
+        });
+        let env_json = Zeroizing::new(serde_json::to_string(&app.env).expect("mapa de strings sempre serializa"));
+        let env_enc = NativeVault::encrypt_with_dek(&dek, &format!("cais:v1:app:{}:env", app.name), &env_json)
+            .map_err(vault_err)?;
+        tx.execute("UPDATE apps SET env = ?2 WHERE id = ?1", params![id, env_enc])?;
+        tx.commit()?;
+        Ok(Some(app))
     }
 
     /// Apaga o app, sua DEK no cofre e, em cascata, seus deploys e logs.
@@ -601,11 +930,44 @@ impl Db {
         Ok(())
     }
 
-    /// Enfileira um deploy. Se o app já tem um deploy esperando na fila, devolve esse
-    /// (vários pushes seguidos viram um deploy só) e passa a valer o commit mais recente.
+    pub fn set_app_upstream(&self, id: i64, upstream: Option<&str>) -> R<()> {
+        self.conn().execute("UPDATE apps SET upstream = ?2 WHERE id = ?1", params![id, upstream])?;
+        Ok(())
+    }
+
+    pub fn has_active_deployment(&self, app_id: i64) -> R<bool> {
+        self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM deployments WHERE app_id = ?1 AND (status = 'running' OR (kind = 'destroy' AND status = 'queued')))",
+            [app_id],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn latest_deployment_id(&self, app_id: i64) -> R<Option<i64>> {
+        self.conn().query_row("SELECT MAX(id) FROM deployments WHERE app_id = ?1", [app_id], |r| r.get(0))
+    }
+
+    pub fn latest_deployment_ids(&self) -> R<HashMap<i64, i64>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT app_id, MAX(id) FROM deployments GROUP BY app_id")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn app_deployments(&self, app_id: i64, limit: usize) -> R<Vec<Deployment>> {
+        let conn = self.conn();
+        let mut st =
+            conn.prepare(&format!("SELECT {DEP_COLS} FROM deployments WHERE app_id = ?1 ORDER BY id DESC LIMIT ?2"))?;
+        st.query_map(params![app_id, limit as i64], row_dep)?.collect()
+    }
+
+    /// Enfileira um deploy. Verifica existência do app dentro da transação `Immediate` (zero TOCTOU).
     pub fn enqueue(&self, app_id: i64, commit: Option<&str>) -> R<i64> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE id = ?1)", [app_id], |r| r.get(0))?;
+        if !exists {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         let doomed: bool =
             tx.query_row(&format!("SELECT EXISTS ({DESTROY_PENDING} AND d.app_id = ?1)"), [app_id], |r| r.get(0))?;
         if doomed {
@@ -635,11 +997,14 @@ impl Db {
         Ok(id)
     }
 
-    /// Enfileira a remoção do app. Deploys que ainda esperavam na fila são cancelados; um que
-    /// já esteja rodando termina antes (cada app tem no máximo 1 deploy rodando por vez).
+    /// Enfileira a remoção do app dentro de transação `Immediate`. Retorna `QueryReturnedNoRows` se o app não existir.
     pub fn enqueue_destroy(&self, app_id: i64) -> R<i64> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE id = ?1)", [app_id], |r| r.get(0))?;
+        if !exists {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         tx.execute("UPDATE apps SET domain = NULL, upstream = NULL, auto_deploy = 0 WHERE id = ?1", [app_id])?;
         tx.execute(
             "UPDATE deployments SET status = 'cancelled', stage = 'cancelled', finished_at = datetime('now'),
@@ -1070,6 +1435,29 @@ mod tests {
         let cleared = db.upsert_app(&AppSpec { git_token: Some(""), ..test_spec("app0") }).unwrap();
         assert_eq!((cleared.git_token, cleared.auto_deploy), (None, false));
         assert!(!serde_json::to_string(&set).unwrap().contains("tok"));
+    }
+
+    #[test]
+    fn zero_toctou_hooks_domains_and_missing_app_enqueue() {
+        let (db, apps) = db_with_apps(1);
+        assert!(matches!(db.enqueue(9999, None), Err(rusqlite::Error::QueryReturnedNoRows)));
+        assert!(matches!(db.enqueue_destroy(9999), Err(rusqlite::Error::QueryReturnedNoRows)));
+
+        db.upsert_app(&AppSpec { domain: Some("app.exemplo.com"), ..test_spec("app0") }).unwrap();
+        assert!(!db.set_hook_domain(Some("app.exemplo.com")).unwrap());
+        assert!(db.set_hook_domain(Some("hooks.exemplo.com")).unwrap());
+
+        let err = db.upsert_app(&AppSpec { domain: Some("hooks.exemplo.com"), ..test_spec("app0") }).unwrap_err();
+        assert!(
+            matches!(err, rusqlite::Error::SqliteFailure(e, Some(m)) if e.code == rusqlite::ErrorCode::ConstraintViolation && m == "hook_domain")
+        );
+
+        let set = BTreeMap::from([("A".to_string(), "1".to_string()), ("B".to_string(), "2".to_string())]);
+        let patched = db.patch_env(apps[0], &set, &[]).unwrap().unwrap();
+        assert_eq!(patched.env, set);
+        let patched2 = db.patch_env(apps[0], &BTreeMap::new(), &["A".to_string()]).unwrap().unwrap();
+        assert_eq!(patched2.env, BTreeMap::from([("B".to_string(), "2".to_string())]));
+        assert!(db.patch_env(9999, &set, &[]).unwrap().is_none());
     }
 
     #[test]

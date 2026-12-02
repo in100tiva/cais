@@ -213,6 +213,7 @@ where
         let Some(ip_guard) = ip_limiter.try_acquire(peer.ip()) else {
             continue;
         };
+        crate::proxy::configure_tcp(&tcp);
         let (acceptor, handler, mut conn_shutdown) = (acceptor.clone(), handler.clone(), shutdown.clone());
         conns.spawn(async move {
             let (_permit, _ip_guard) = (permit, ip_guard);

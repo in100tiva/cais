@@ -2,7 +2,9 @@
 
 use crate::db::{App, Db, InterruptedRecovery};
 use crate::vault::SecretScrubber;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
@@ -86,12 +88,8 @@ pub fn validate_git_url(s: &str) -> Result<(), String> {
 }
 
 pub fn validate_git_ref(s: &str) -> Result<(), String> {
-    let ok = !s.is_empty()
-        && s.len() <= 200
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && !s.contains("..")
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
-    ok.then_some(()).ok_or_else(|| "git_ref inválido (branch ou tag)".into())
+    let name = s.strip_prefix(TAG_PREFIX).unwrap_or(s);
+    crate::gitfetch::validate_ref_name(name)
 }
 
 /// Valida variável de runtime: permite `\n` e `\r` (montados via `/run/secrets/`),
@@ -176,29 +174,50 @@ fn is_port_conflict(error: &str) -> bool {
     error.contains("port is already allocated") || error.contains("address already in use")
 }
 
+pub const INTERNAL_NETWORK: &str = "cais-internal";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkMode {
+    Loopback,
+    Bridge,
+}
+
 /// Antes do Docker 28, `-p 127.0.0.1:...` podia ser alcançado por vizinhos na mesma rede
 /// (moby#45610): o app ficaria exposto por fora do proxy.
 fn loopback_publish_is_private(server_version: &str) -> bool {
     server_version.trim().split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major >= 28)
 }
 
-/// Espera o app responder HTTP de verdade usando `BufReader::read_line` na 1ª linha
-/// (não trava em keep-alive com resposta curta).
-async fn http_ready(
-    ctx: &Ctx,
-    container: &str,
-    port: u16,
-    host: &str,
-    app: &App,
-    cancel: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
-    http_ready_addr(ctx, container, ("127.0.0.1", port), host, app, cancel, true).await
+/// Resolve o modo de rede conforme `CAIS_NETWORK_MODE=auto|loopback|bridge` e a versão do Docker.
+pub fn resolve_network_mode(env_val: Option<&str>, server_version: &str) -> Result<NetworkMode, String> {
+    let mode = env_val.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
+    match mode.to_ascii_lowercase().as_str() {
+        "auto" => {
+            if loopback_publish_is_private(server_version) {
+                Ok(NetworkMode::Loopback)
+            } else {
+                Ok(NetworkMode::Bridge)
+            }
+        }
+        "loopback" => {
+            if loopback_publish_is_private(server_version) {
+                Ok(NetworkMode::Loopback)
+            } else {
+                Err(format!(
+                    "CAIS_NETWORK_MODE=loopback exige Docker Engine 28+ (servidor respondeu {:?}; use auto ou bridge)",
+                    server_version.trim()
+                ))
+            }
+        }
+        "bridge" => Ok(NetworkMode::Bridge),
+        other => Err(format!("CAIS_NETWORK_MODE inválido: {other:?} (use auto, loopback ou bridge)")),
+    }
 }
 
 async fn http_ready_addr(
     ctx: &Ctx,
     container: &str,
-    addr: (&str, u16),
+    addr: SocketAddr,
     host: &str,
     app: &App,
     cancel: &mut watch::Receiver<bool>,
@@ -232,7 +251,11 @@ async fn http_ready_addr(
                 return Err("o container parou ou reiniciou durante a inicialização".into());
             }
             _ if tokio::time::Instant::now() >= deadline => {
-                return Err(format!("o app não respondeu HTTP ({path}) na porta {} em {} s", addr.1, wait.as_secs()));
+                return Err(format!(
+                    "o app não respondeu HTTP ({path}) na porta {} em {} s",
+                    addr.port(),
+                    wait.as_secs()
+                ));
             }
             _ => {
                 tokio::select! {
@@ -269,7 +292,8 @@ pub fn env_file_content(env: &BTreeMap<String, String>) -> String {
     env.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
-/// `host_port`: a porta fixa do app ou a que o cais reservou para este deploy.
+/// `host_port`: porta loopback (quando em modo loopback); `bridge_network`: rede isolada
+/// (ex.: `cais-internal` em Docker < 28, sem publicar `-p` no host).
 pub fn run_args(
     app: &App,
     image: &str,
@@ -277,6 +301,7 @@ pub fn run_args(
     env_file: Option<&str>,
     secret_mounts: &[(String, String)],
     host_port: Option<u16>,
+    bridge_network: Option<&str>,
 ) -> Vec<String> {
     // --init: o processo do app deixa de ser o PID 1. Como PID 1, o Node ignora SIGTERM se o
     // app não tratar o sinal, e cada troca de container esperaria 10 s até o SIGKILL.
@@ -304,7 +329,10 @@ pub fn run_args(
     }
     a.push("--label".into());
     a.push(format!("cais.app={}", app.name));
-    if let (Some(host), Some(port)) = (host_port, app.port) {
+    if let Some(net) = bridge_network {
+        a.push("--network".into());
+        a.push(net.into());
+    } else if let (Some(host), Some(port)) = (host_port, app.port) {
         // Só loopback: `-p` em 0.0.0.0 fura o firewall (ufw). A exposição pública é do proxy.
         a.push("-p".into());
         a.push(format!("127.0.0.1:{host}:{port}"));
@@ -369,7 +397,34 @@ fn write_repo_file(dir: &Path, name: &str, content: &str) -> Result<(), String> 
     file.write_all(content.as_bytes()).map_err(|e| format!("não consegui gravar {name}: {e}"))
 }
 
-/// Prepara o checkout para o build. Devolve a porta sugerida quando o Dockerfile foi gerado.
+/// Extrai a 1ª porta numérica declarada em `EXPOSE <porta>[/proto]` de um Dockerfile.
+pub(crate) fn extract_dockerfile_expose(dockerfile: &str) -> Option<u16> {
+    for raw in dockerfile.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let Some(kw) = tokens.next() else { continue };
+        if !kw.eq_ignore_ascii_case("EXPOSE") {
+            continue;
+        }
+        for tok in tokens {
+            if tok.starts_with('#') {
+                break;
+            }
+            let num = tok.split('/').next().unwrap_or(tok);
+            if let Ok(port) = num.parse::<u16>()
+                && port > 0
+            {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+/// Prepara o checkout para o build. Devolve a porta sugerida quando o Dockerfile foi gerado ou extraída de `EXPOSE`.
 fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option<u16>, String> {
     // `.git` sai sempre: guarda o histórico e a URL de origem, e um Dockerfile com `COPY . .`
     // o levaria para a imagem. O `.dockerignore` não é garantia (o repositório pode trazer o seu).
@@ -378,7 +433,17 @@ fn prepare_checkout(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Option
         std::fs::remove_dir_all(&git_dir).map_err(|e| format!("não consegui remover .git: {e}"))?;
     }
     match std::fs::symlink_metadata(dir.join("Dockerfile")) {
-        Ok(meta) if meta.is_file() => return Ok(None),
+        Ok(meta) if meta.is_file() => {
+            let exposed = if app.domain.is_some() && app.port.is_none() {
+                read_repo_file(dir, "Dockerfile").and_then(|df| extract_dockerfile_expose(&df))
+            } else {
+                None
+            };
+            if let Some(p) = exposed {
+                ctx.db.log(dep, &format!("[cais] porta {p} detectada via EXPOSE no Dockerfile"));
+            }
+            return Ok(exposed);
+        }
         Ok(_) => return Err("o Dockerfile do repositório não é um arquivo comum (link ou pasta)".into()),
         Err(_) => {}
     }
@@ -865,16 +930,16 @@ async fn deploy(
 
     let scrubber = build_scrubber(app);
 
-    if app.port.is_some() || app.domain.is_some() || app.source_kind == "git" {
+    let net_mode = if app.port.is_some() || app.domain.is_some() || app.source_kind == "git" {
         let version = docker_output(ctx, &["version", "--format", "{{.Server.Version}}"])
             .await
             .map_err(|e| format!("não consegui falar com o Docker: {e}"))?;
-        if !loopback_publish_is_private(&version) {
-            return Err(format!(
-                "o servidor de containers respondeu versão {:?}: o cais exige Docker Engine 28 ou mais novo para apps com port (antes disso uma porta publicada em 127.0.0.1 pode ser alcançada por vizinhos de rede; Podman não é suportado).",
-                version.trim()
-            ));
-        }
+        resolve_network_mode(std::env::var("CAIS_NETWORK_MODE").ok().as_deref(), &version)?
+    } else {
+        NetworkMode::Loopback
+    };
+    if app.host_port.is_some() && net_mode == NetworkMode::Bridge {
+        return Err("host_port não é suportado no modo bridge (Docker < 28)".into());
     }
 
     let new = container_name(&app.name, dep);
@@ -908,6 +973,15 @@ async fn deploy(
             let _ = docker_output(ctx, &["rmi", &image]).await;
         }
         return Err("app com domínio precisa de port (a porta interna do container)".into());
+    }
+    if app.port.is_some()
+        && net_mode == NetworkMode::Bridge
+        && let Err(e) = ensure_internal_network(ctx).await
+    {
+        if app.source_kind == "git" {
+            let _ = docker_output(ctx, &["rmi", &image]).await;
+        }
+        return Err(e);
     }
 
     let _ = ctx.db.set_deploy_stage(dep, "starting");
@@ -955,18 +1029,20 @@ async fn deploy(
         }
     }
 
-    let rolling = app.port.is_some() && app.host_port.is_none();
+    let zero_downtime = app.port.is_some() && app.host_port.is_none();
+    let rolling_loopback = zero_downtime && net_mode == NetworkMode::Loopback;
+    let bridge_network = (app.port.is_some() && net_mode == NetworkMode::Bridge).then_some(INTERNAL_NETWORK);
     let mut host_port = app.host_port;
 
     let started = async {
         let mut tries = 0;
         loop {
-            if rolling {
+            if rolling_loopback {
                 host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
             }
-            let args = run_args(app, &image, &new, env_file.as_deref(), &secret_mounts, host_port);
+            let args = run_args(app, &image, &new, env_file.as_deref(), &secret_mounts, host_port, bridge_network);
             match run(ctx, dep, &ctx.docker, &args, &[], &scrubber, SHORT, Some(cancel.clone())).await {
-                Err(e) if rolling && tries < 20 && is_port_conflict(&e) => {
+                Err(e) if rolling_loopback && tries < 20 && is_port_conflict(&e) => {
                     tries += 1;
                     ctx.db.log(dep, "porta local ocupada: tentando a próxima");
                     let _ = docker_output(ctx, &["rm", "-f", &new]).await;
@@ -990,15 +1066,34 @@ async fn deploy(
             failure = Some("o container novo parou ou reiniciou logo após iniciar".into());
         }
     }
-    if let (None, Some(port)) = (&failure, host_port) {
+    let target_upstream: Option<SocketAddr> = if failure.is_none() {
+        if net_mode == NetworkMode::Bridge {
+            if let Some(port) = app.port {
+                match container_network_ip(ctx, &new, INTERNAL_NETWORK).await {
+                    Ok(ip) => Some(SocketAddr::new(ip, port)),
+                    Err(e) => {
+                        failure = Some(e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            host_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        }
+    } else {
+        None
+    };
+    if let (None, Some(target_addr)) = (&failure, target_upstream) {
         let host = app.domain.as_deref().unwrap_or("127.0.0.1");
-        failure = http_ready(ctx, &new, port, host, app, &mut cancel).await.err();
+        failure = http_ready_addr(ctx, &new, target_addr, host, app, &mut cancel, true).await.err();
     }
     if failure.is_none() {
         if *cancel.borrow() {
             failure = Some("deploy cancelado pelo usuário".into());
         } else {
-            let upstream = host_port.map(|p| format!("127.0.0.1:{p}"));
+            let upstream = target_upstream.map(|addr| addr.to_string());
             match ctx.db.set_app_live_fenced(app.id, &new, upstream.as_deref(), fence_token) {
                 Ok(true) => {
                     ctx.cancellations.lock().unwrap_or_else(|e| e.into_inner()).remove(&dep);
@@ -1023,7 +1118,7 @@ async fn deploy(
     let others: Vec<String> =
         app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new).collect();
     let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
-    if rolling && !others.is_empty() {
+    if zero_downtime && !others.is_empty() {
         ctx.db.log(
             dep,
             &format!("rota trocada; aguardando {} s os pedidos em andamento no container antigo", drain.as_secs()),
@@ -1067,7 +1162,165 @@ async fn destroy(ctx: &Ctx, dep: i64, app: &App) -> Result<(), String> {
     for image in built.unwrap_or_default().lines().filter(|i| i.starts_with(&format!("cais/{}:", app.name))) {
         let _ = docker_output(ctx, &["rmi", image]).await;
     }
+    // Tenta podar o cache do BuildKit do app sem falhar em daemons que não aceitam o filtro.
+    let _ = docker_output(ctx, &["builder", "prune", "-f", "--filter", &format!("id=cais-{}-", app.name)]).await;
     ctx.db.delete_app(app.id).map_err(|e| format!("erro de banco: {e}"))
+}
+
+async fn ensure_internal_network(ctx: &Ctx) -> Result<(), String> {
+    if docker_output(ctx, &["network", "inspect", INTERNAL_NETWORK]).await.is_ok() {
+        return Ok(());
+    }
+    match docker_output(ctx, &["network", "create", "--driver", "bridge", INTERNAL_NETWORK]).await {
+        Ok(_) => Ok(()),
+        Err(_) if docker_output(ctx, &["network", "inspect", INTERNAL_NETWORK]).await.is_ok() => Ok(()),
+        Err(e) => Err(format!("não consegui criar a rede interna {INTERNAL_NETWORK}: {e}")),
+    }
+}
+
+async fn container_network_ip(ctx: &Ctx, container: &str, network: &str) -> Result<IpAddr, String> {
+    let fmt = format!(
+        "{{{{with (index .NetworkSettings.Networks \"{network}\")}}}}{{{{if .IPAddress}}}}{{{{.IPAddress}}}}{{{{else}}}}{{{{.GlobalIPv6Address}}}}{{{{end}}}}{{{{end}}}}"
+    );
+    let out = docker_output(ctx, &["inspect", "-f", &fmt, container]).await?;
+    let ip = out.trim();
+    ip.parse::<IpAddr>().map_err(|_| format!("container {container} não recebeu IP válido na rede {network} ({ip:?})"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+fn parse_first_port_token(out: &str) -> Option<u16> {
+    out.split_whitespace().find_map(|tok| tok.split('/').next()?.parse::<u16>().ok().filter(|&p| p > 0))
+}
+
+async fn inspect_live_upstream(
+    ctx: &Ctx,
+    container: &str,
+    app_port: Option<u16>,
+    prev_upstream: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Ok(ip) = container_network_ip(ctx, container, INTERNAL_NETWORK).await {
+        let port = match app_port {
+            Some(p) => Some(p),
+            None => {
+                let exposed = docker_output(
+                    ctx,
+                    &["inspect", "-f", "{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}", container],
+                )
+                .await
+                .ok()
+                .and_then(|o| parse_first_port_token(&o));
+                exposed.or_else(|| prev_upstream.and_then(|u| u.parse::<SocketAddr>().ok()).map(|a| a.port()))
+            }
+        };
+        return Ok(port.map(|p| SocketAddr::new(ip, p).to_string()));
+    }
+
+    if let Some(port) = app_port {
+        let fmt = format!("{{{{(index (index .NetworkSettings.Ports \"{port}/tcp\") 0).HostPort}}}}");
+        let out = docker_output(ctx, &["inspect", "-f", &fmt, container]).await?;
+        let host_port: u16 =
+            out.trim().parse().map_err(|_| format!("não consegui descobrir a porta publicada de {container}"))?;
+        return Ok(Some(format!("127.0.0.1:{host_port}")));
+    }
+
+    let out = docker_output(
+        ctx,
+        &[
+            "inspect",
+            "-f",
+            "{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{(index $b 0).HostPort}} {{end}}{{end}}",
+            container,
+        ],
+    )
+    .await?;
+    Ok(parse_first_port_token(&out).map(|host_port| format!("127.0.0.1:{host_port}")))
+}
+
+/// Executa `start`, `stop` ou `restart` sobre o container live de `app` e devolve o novo `upstream`.
+pub async fn control_container(ctx: &Ctx, app: &App, action: ContainerAction) -> Result<Option<String>, String> {
+    validate_name(&app.name)?;
+    let Some(container) = app.container.as_deref() else {
+        return Err("app ainda não possui container; faça um deploy primeiro".into());
+    };
+    if !is_container_of(&app.name, container) {
+        return Err("container registrado não pertence a este app".into());
+    }
+    match action {
+        ContainerAction::Stop => {
+            docker_output(ctx, &["stop", container]).await?;
+            Ok(None)
+        }
+        ContainerAction::Start => {
+            docker_output(ctx, &["start", container]).await?;
+            inspect_live_upstream(ctx, container, app.port, app.upstream.as_deref()).await
+        }
+        ContainerAction::Restart => {
+            docker_output(ctx, &["restart", container]).await?;
+            inspect_live_upstream(ctx, container, app.port, app.upstream.as_deref()).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanupReport {
+    pub ran: bool,
+    pub disk_used_pct: Option<u8>,
+    pub threshold_pct: Option<u8>,
+    pub containers_pruned: String,
+    pub images_pruned: String,
+    pub builder_pruned: String,
+}
+
+pub(crate) fn parse_df_used_pct(output: &str) -> Option<u8> {
+    let line = output.lines().nth(1)?;
+    line.split_whitespace().find_map(|tok| tok.strip_suffix('%').and_then(|n| n.parse::<u8>().ok()))
+}
+
+async fn disk_used_pct(path: &Path) -> Option<u8> {
+    let out = Command::new("df").arg("-P").arg(path).stdin(Stdio::null()).output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_used_pct(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Remove containers órfãos do cais, imagens sem uso e cache do BuildKit quando o disco
+/// atinge `disk_threshold_pct` ou quando `force == true`.
+pub async fn docker_cleanup(ctx: &Ctx, disk_threshold_pct: Option<u8>, force: bool) -> Result<CleanupReport, String> {
+    let used = disk_used_pct(&ctx.data_dir).await;
+    let should_run = force
+        || match (used, disk_threshold_pct) {
+            (Some(u), Some(t)) => u >= t,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+    if !should_run {
+        return Ok(CleanupReport {
+            ran: false,
+            disk_used_pct: used,
+            threshold_pct: disk_threshold_pct,
+            containers_pruned: String::new(),
+            images_pruned: String::new(),
+            builder_pruned: String::new(),
+        });
+    }
+    let containers_pruned = docker_output(ctx, &["container", "prune", "-f", "--filter", "label=cais.app"]).await?;
+    let images_pruned = docker_output(ctx, &["image", "prune", "-f"]).await?;
+    let builder_pruned = docker_output(ctx, &["builder", "prune", "-f"]).await?;
+    Ok(CleanupReport {
+        ran: true,
+        disk_used_pct: used,
+        threshold_pct: disk_threshold_pct,
+        containers_pruned: containers_pruned.trim().to_string(),
+        images_pruned: images_pruned.trim().to_string(),
+        builder_pruned: builder_pruned.trim().to_string(),
+    })
 }
 
 /// Ao iniciar: desfaz deploys interrompidos antes da troca e finaliza limpeza dos que já estavam live.
@@ -1324,7 +1577,7 @@ mod tests {
         ] {
             assert!(validate_git_url(bad).is_err(), "{bad}");
         }
-        for bad in ["", "-b", "a..b", "a b", "x;y"] {
+        for bad in ["", "-b", "a..b", "a b", "x;y", "HEAD", "refs/tags/", "a//b", "a.lock"] {
             assert!(validate_git_ref(bad).is_err(), "{bad}");
         }
         for bad in ["", "1A", "A=B", "A B", "A-B"] {
@@ -1356,6 +1609,7 @@ mod tests {
         validate_image("nginx@sha256:abc123").unwrap();
         validate_git_url("https://github.com/org/repo.git").unwrap();
         validate_git_ref("feature/x-1").unwrap();
+        validate_git_ref("refs/tags/v1.2.3").unwrap();
         validate_env("NEXT_PUBLIC_URL", "https://x.y/?a=b c").unwrap();
         validate_env("PATH", "/app/bin:/usr/bin").unwrap();
     }
@@ -1367,7 +1621,7 @@ mod tests {
         a.cpus = Some(1.5);
         a.pids_limit = 128;
         let mounts = vec![("/abs/secrets/7/PEM".to_string(), "PEM".to_string())];
-        let args = run_args(&a, "nginx:1.27", "cais-site-7", Some("/d/env-7"), &mounts, Some(8080));
+        let args = run_args(&a, "nginx:1.27", "cais-site-7", Some("/d/env-7"), &mounts, Some(8080), None);
         assert!(!args.iter().any(|x| x.contains("segredo") || x == "-e" || x == "TOKEN"));
         assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
         assert!(args.windows(2).any(|w| w == ["--ulimit", "core=0:0"]));
@@ -1381,10 +1635,46 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-p", "127.0.0.1:8080:80"]));
         assert_eq!(args.last().unwrap(), "nginx:1.27");
 
-        let bare = run_args(&app(None), "nginx:1.27", "c", None, &[], None);
+        let bare = run_args(&app(None), "nginx:1.27", "c", None, &[], None, None);
         assert!(!bare.contains(&"-p".to_string()) && !bare.contains(&"--env-file".to_string()));
         assert!(!bare.contains(&"--memory".to_string()) && !bare.contains(&"--cpus".to_string()));
         assert!(bare.windows(2).any(|w| w == ["--pids-limit", "256"]));
+
+        // Modo bridge (Docker < 28): usa --network cais-internal e NUNCA publica -p no host.
+        let bridge = run_args(&app(None), "nginx:1.27", "cais-site-8", None, &[], None, Some(INTERNAL_NETWORK));
+        assert!(bridge.windows(2).any(|w| w == ["--network", INTERNAL_NETWORK]));
+        assert!(!bridge.contains(&"-p".to_string()));
+    }
+
+    #[test]
+    fn resolves_network_mode_safely_and_extracts_expose_and_df() {
+        assert_eq!(resolve_network_mode(None, "28.0.0").unwrap(), NetworkMode::Loopback);
+        assert_eq!(resolve_network_mode(Some("auto"), "27.5.1").unwrap(), NetworkMode::Bridge);
+        assert_eq!(resolve_network_mode(Some("bridge"), "29.0.0").unwrap(), NetworkMode::Bridge);
+        assert!(resolve_network_mode(Some("loopback"), "27.5.1").is_err());
+        assert!(resolve_network_mode(Some("host"), "28.0.0").is_err());
+
+        assert_eq!(extract_dockerfile_expose("FROM node:24\n# EXPOSE 9999\nexpose 3000/tcp 8080\n"), Some(3000));
+        assert_eq!(extract_dockerfile_expose("FROM node:24\nEXPOSE $PORT\nEXPOSE 8080/udp\n"), Some(8080));
+        assert_eq!(extract_dockerfile_expose("FROM node:24\nCMD [\"node\",\"s.js\"]\n"), None);
+
+        let df_out = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 720 280 72% /\n";
+        assert_eq!(parse_df_used_pct(df_out), Some(72));
+
+        // prepare_checkout extrai EXPOSE do Dockerfile do repo quando app.domain está definido.
+        let dir = std::env::temp_dir().join(format!("cais-expose-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Dockerfile"), "FROM node:24-slim\nEXPOSE 4000/tcp\n").unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let (ctx, _tx) = test_ctx(db, dir.clone());
+        let mut a = app(None);
+        a.port = None;
+        a.domain = Some("a.exemplo.com".into());
+        assert_eq!(prepare_checkout(&ctx, 1, &a, &dir).unwrap(), Some(4000));
+        std::fs::write(dir.join("Dockerfile"), "FROM node:24-slim\nCMD [\"node\",\"s.js\"]\n").unwrap();
+        assert_eq!(prepare_checkout(&ctx, 1, &a, &dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1456,11 +1746,84 @@ mod tests {
         let (_cancel_tx, mut cancel_rx) = watch::channel(false);
         tokio::time::timeout(
             Duration::from_secs(2),
-            http_ready_addr(&ctx, "c", ("127.0.0.1", port), "127.0.0.1", &a, &mut cancel_rx, false),
+            http_ready_addr(
+                &ctx,
+                "c",
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                "127.0.0.1",
+                &a,
+                &mut cancel_rx,
+                false,
+            ),
         )
         .await
         .expect("não deve travar em keep-alive")
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_container_restores_upstream_when_app_port_is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cais-ctrl-portless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Caso 1: loopback com app.port = None (Git app com porta detectada no build).
+        let docker_loopback = dir.join("docker-lb");
+        std::fs::write(
+            &docker_loopback,
+            "#!/bin/sh\ncase \"$1\" in\n  start|restart) exit 0 ;;\n  inspect)\n    case \"$3\" in\n      *Networks*) exit 1 ;;\n      *NetworkSettings.Ports*) echo \"20011 \" ;;\n      *) exit 1 ;;\n    esac\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_loopback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = Db::open(":memory:").unwrap();
+        let (mut ctx, _tx) = test_ctx(db, dir.clone());
+        ctx.docker = docker_loopback.to_string_lossy().into_owned();
+        let mut a = app(None);
+        a.port = None;
+        a.container = Some("cais-site-1".into());
+        a.upstream = Some("127.0.0.1:20011".into());
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Start).await.unwrap().as_deref(),
+            Some("127.0.0.1:20011")
+        );
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Restart).await.unwrap().as_deref(),
+            Some("127.0.0.1:20011")
+        );
+
+        // Caso 2: bridge IPv6 com app.port = None via ExposedPorts e fallback para upstream anterior.
+        let docker_bridge_v6 = dir.join("docker-v6");
+        std::fs::write(
+            &docker_bridge_v6,
+            "#!/bin/sh\ncase \"$1\" in\n  start|restart) exit 0 ;;\n  inspect)\n    case \"$3\" in\n      *Networks*) echo \"fd00:ca15::2\" ;;\n      *ExposedPorts*) echo \"3000/tcp \" ;;\n      *) exit 1 ;;\n    esac\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_bridge_v6, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = docker_bridge_v6.to_string_lossy().into_owned();
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Restart).await.unwrap().as_deref(),
+            Some("[fd00:ca15::2]:3000")
+        );
+
+        // Caso 3: bridge sem ExposedPorts usa a porta de app.upstream anterior com o novo IP.
+        let docker_bridge_prev = dir.join("docker-prev");
+        std::fs::write(
+            &docker_bridge_prev,
+            "#!/bin/sh\ncase \"$1\" in\n  start|restart) exit 0 ;;\n  inspect)\n    case \"$3\" in\n      *Networks*) echo \"172.18.0.9\" ;;\n      *ExposedPorts*) echo \"\" ;;\n      *) exit 1 ;;\n    esac\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_bridge_prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = docker_bridge_prev.to_string_lossy().into_owned();
+        a.upstream = Some("172.18.0.2:4000".into());
+        assert_eq!(
+            control_container(&ctx, &a, ContainerAction::Start).await.unwrap().as_deref(),
+            Some("172.18.0.9:4000")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
