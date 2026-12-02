@@ -84,7 +84,7 @@ fica exposto à internet — só o caminho do webhook passa pelo proxy.
 
 - Linux com **Docker 28 ou mais novo** (com BuildKit/buildx) e **git**.
 - Portas 80 e 443 livres para o proxy, se for usar HTTPS automático.
-- Para compilar: Rust 1.88 ou mais novo.
+- Para compilar: Rust 1.89 ou mais novo.
 
 ## Instalação
 
