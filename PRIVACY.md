@@ -35,12 +35,14 @@ Tudo fica no banco SQLite local da instância, no servidor do operador.
 
 - Não vendemos nem compartilhamos seus dados com terceiros.
 - Não usamos seus dados para anúncios nem para treinar modelos.
-- Não pedimos acesso a repositórios, e-mails, arquivos ou contatos.
+- Não pedimos acesso a repositórios, à sua caixa de mensagens, a arquivos ou a contatos. O
+  escopo de e-mail serve só para ler o endereço da conta.
 
 ## Seus direitos
 
-Você pode pedir para ver, corrigir ou apagar seus dados. Abra uma issue em
-<https://github.com/in100tiva/cais/issues> ou fale com o proprietário da instância. Ao apagar a
+Você pode pedir para ver, corrigir ou apagar seus dados. Envie o pedido ao proprietário da
+instância pelo e-mail de suporte que aparece na tela de login do Google. Não abra issue pública
+com dados pessoais. Ao apagar a
 conta no painel, a sessão e os vínculos com GitHub e Google são removidos junto. Os registros
 de auditoria seguem a retenção da instância.
 
