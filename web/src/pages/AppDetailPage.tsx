@@ -64,6 +64,9 @@ export function AppDetailPage({
     void load();
   }, [load]);
 
+  // Referência estável: o TabLogsDeploys reabre o stream de logs quando ela muda.
+  const reloadApp = useCallback(() => void load(), [load]);
+
   const handleDeploy = async () => {
     if (!app) return;
     try {
@@ -262,7 +265,7 @@ export function AppDetailPage({
         {tab === "env" && <TabEnv app={app} onUpdated={setApp} />}
         {tab === "domains" && <TabDomains appId={app.id} />}
         {tab === "storage" && <TabVolumesFiles appId={app.id} />}
-        {tab === "logs" && <TabLogsDeploys app={app} onReloadApp={() => void load()} />}
+        {tab === "logs" && <TabLogsDeploys app={app} onReloadApp={reloadApp} />}
         {tab === "terminal" && <TabTerminal app={app} />}
         {tab === "tasks" && <TabTasks appId={app.id} />}
       </div>
