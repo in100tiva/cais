@@ -2,6 +2,7 @@ import { useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { ApiHttpError, apiJson, setStoredToken } from "../api";
 import { Icon } from "../components/Icon";
+import { BrandLogo } from "../components/BrandLogo";
 import { LangCompactSelect } from "../components/LangSelector";
 import type { ThemeMode } from "../components/Layout";
 import { Toggle } from "../components/Toggle";
@@ -93,9 +94,7 @@ export function LoginPage({
         </svg>
 
         <div class="brand-mark" style={{ position: "relative", zIndex: 1 }}>
-          <span class="brand-icon" aria-hidden="true">
-            C
-          </span>
+          <BrandLogo size={36} class="brand-icon" />
           <span>Cais</span>
         </div>
 
@@ -146,9 +145,12 @@ export function LoginPage({
         </div>
 
         <div class="auth-card">
-          <p class="kicker" style={{ marginBottom: "6px" }}>
-            Cais PaaS
-          </p>
+          <div class="auth-card-brand">
+            <BrandLogo size={24} />
+            <p class="kicker" style={{ margin: 0 }}>
+              Cais PaaS
+            </p>
+          </div>
           <h2 class="serif-title" style={{ margin: "0 0 18px", fontSize: "23px", lineHeight: 1.15 }}>
             {t("auth.title")}
           </h2>

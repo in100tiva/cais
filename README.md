@@ -1,4 +1,7 @@
-# cais
+<h1>
+  <img src="docs/logo.svg" alt="Cais" width="32" height="32" align="absmiddle" />
+  &nbsp;cais
+</h1>
 
 [![CI](https://github.com/in100tiva/cais/actions/workflows/ci.yml/badge.svg)](https://github.com/in100tiva/cais/actions/workflows/ci.yml)
 [![Licença: Apache-2.0](https://img.shields.io/badge/licen%C3%A7a-Apache--2.0-blue.svg)](LICENSE)

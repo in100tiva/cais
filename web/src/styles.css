@@ -437,21 +437,23 @@ html[data-theme-transition]::view-transition-new(root) {
 }
 
 .brand-mark-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   font-weight: 700;
   font-size: 15.5px;
   letter-spacing: -0.02em;
 }
 
+.brand-logo-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
 .brand-icon {
   width: 32px;
   height: 32px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: var(--accent-fg);
-  display: grid;
-  place-items: center;
-  font-weight: 800;
-  font-size: 14px;
+  border-radius: 8px;
   flex-shrink: 0;
 }
 
@@ -1759,8 +1761,8 @@ html[data-theme-transition]::view-transition-new(root) {
 }
 
 .auth-hero .brand-icon {
-  background: #ffffff;
-  color: #0f0f0f;
+  width: 36px;
+  height: 36px;
 }
 
 .auth-hero .kicker {
@@ -1838,6 +1840,13 @@ html[data-theme-transition]::view-transition-new(root) {
   padding: 28px;
   box-shadow: var(--shadow-card);
   animation: screen-in 0.34s cubic-bezier(0.22, 0.9, 0.3, 1) both;
+}
+
+.auth-card-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 10px;
 }
 
 .auth-mode-switch {

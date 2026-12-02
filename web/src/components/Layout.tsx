@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { useI18n } from "../i18n";
 import { THEME_TRANSITION_ATTR, toggleThemeCircular } from "../lib/themeTransition";
 import type { UserInfo } from "../types";
+import { BrandLogo } from "./BrandLogo";
 import { Icon, type IconName } from "./Icon";
 import { LangCompactSelect } from "./LangSelector";
 
@@ -73,9 +74,7 @@ function SidebarContent({
             onNavigateItem("/");
           }}
         >
-          <span class="brand-icon" aria-hidden="true">
-            C
-          </span>
+          <BrandLogo size={32} class="brand-icon" />
           <span class="nav-label brand-wordmark">Cais</span>
         </a>
       </div>
@@ -416,7 +415,10 @@ export function Layout({
             onClick={() => setMobileOpen(true)}
           >
             <Icon name="menu" size={18} />
-            <span class="brand-mark-compact">Cais</span>
+            <span class="brand-mark-compact">
+              <BrandLogo size={22} />
+              <span>Cais</span>
+            </span>
           </button>
           <div class="row" style={{ gap: "6px" }}>
             <button
