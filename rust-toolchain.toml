@@ -1,0 +1,5 @@
+[toolchain]
+# Mesma versão na máquina, no CI e na imagem (Dockerfile): lint novo só entra quando mudarmos aqui.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
