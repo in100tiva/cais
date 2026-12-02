@@ -39,6 +39,9 @@
   "common.deleted": "Registro removido",
   "common.updated": "Registro atualizado",
   "common.confirmDelete": "Tem certeza que deseja excluir {{name}}?",
+  "common.filterOptions": "Filtrar opções...",
+  "common.noOptions": "Nenhuma opção corresponde a esse filtro.",
+  "common.selectPlaceholder": "Selecionar...",
 
   "auth.tagline": "Seus apps atracam com segurança.",
   "auth.subtitle": "Plataforma PaaS self-hosted em binário único Rust sobre Docker, SQLite e TLS automático.",

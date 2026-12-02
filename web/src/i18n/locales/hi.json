@@ -39,6 +39,9 @@
   "common.deleted": "रिकॉर्ड हटाया गया",
   "common.updated": "रिकॉर्ड अपडेट किया गया",
   "common.confirmDelete": "क्या आप वाकई {{name}} को हटाना चाहते हैं?",
+  "common.filterOptions": "विकल्प फ़िल्टर करें...",
+  "common.noOptions": "इस फ़िल्टर से कोई विकल्प मेल नहीं खाता।",
+  "common.selectPlaceholder": "चुनें...",
 
   "auth.tagline": "आपके ऐप सुरक्षित रूप से डॉक होते हैं।",
   "auth.subtitle": "Docker, SQLite और स्वचालित TLS के साथ एकल Rust बाइनरी में सेल्फ-होस्टेड PaaS प्लेटफ़ॉर्म।",

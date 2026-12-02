@@ -1,30 +1,38 @@
 import type { JSX } from "preact";
 import { SUPPORTED_LOCALES, useI18n } from "../i18n";
 import type { LocaleCode } from "../types";
+import { SelectMenu, type SelectOption } from "./dropdown";
 import { Icon } from "./Icon";
 
-export function LangCompactSelect({ persistBackend = true }: { persistBackend?: boolean }): JSX.Element {
+export function LangCompactSelect({
+  persistBackend = true,
+  align = "end",
+}: {
+  persistBackend?: boolean;
+  align?: "start" | "end";
+}): JSX.Element {
   const { locale, setLocale, t } = useI18n();
+
+  const options: SelectOption[] = SUPPORTED_LOCALES.map((loc) => ({
+    value: loc.code,
+    label: loc.nativeName,
+    hint: loc.shortLabel,
+  }));
+
   return (
-    <label class="row" style={{ gap: "6px", flex: 1 }}>
-      <Icon name="globe" size={14} />
-      <select
-        class="select"
-        aria-label={t("nav.language")}
-        value={locale}
-        style={{ padding: "5px 8px", fontSize: "12px" }}
-        onChange={(e) => {
-          const val = (e.target as HTMLSelectElement).value as LocaleCode;
-          void setLocale(val, persistBackend);
-        }}
-      >
-        {SUPPORTED_LOCALES.map((loc) => (
-          <option key={loc.code} value={loc.code}>
-            {loc.nativeName}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div class="lang-compact">
+      <Icon name="globe" size={15} class="lang-compact-icon" />
+      <div class="lang-compact-menu nav-label">
+        <SelectMenu
+          value={locale}
+          options={options}
+          onChange={(val) => void setLocale(val as LocaleCode, persistBackend)}
+          ariaLabel={t("nav.language")}
+          size="sm"
+          align={align}
+        />
+      </div>
+    </div>
   );
 }
 

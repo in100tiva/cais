@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "vite",
     "check:i18n": "node scripts/check-i18n.mjs",
+    "check:ui": "node scripts/check-ui.mjs",
+    "test:geometry": "node --test src/lib/panelGeometry.test.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/check-i18n.mjs && tsc --noEmit && vite build"
+    "build": "node scripts/check-i18n.mjs && node scripts/check-ui.mjs && node --test src/lib/panelGeometry.test.mjs && tsc --noEmit && vite build"
   },
   "dependencies": {
     "preact": "^10.25.4"

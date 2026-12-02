@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import { SelectMenu, type SelectOption } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
+import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
 import type { AppView, NotificationChannel, NotificationKind, UptimeCheck } from "../types";
 
@@ -28,6 +30,7 @@ export function AlertsPage(): JSX.Element {
   const [smtpPort, setSmtpPort] = useState("587");
   const [smtpUser, setSmtpUser] = useState("");
   const [smtpPass, setSmtpPass] = useState("");
+  const [chEnabled, setChEnabled] = useState(true);
 
   // Uptime form
   const [mName, setMName] = useState("");
@@ -83,7 +86,7 @@ export function AlertsPage(): JSX.Element {
         name: chName.trim(),
         kind: chKind,
         config: buildChannelConfig(),
-        enabled: true,
+        enabled: chEnabled,
       });
       pushToast("success", t("common.created"));
       setChName("");
@@ -94,6 +97,7 @@ export function AlertsPage(): JSX.Element {
       setApiKey("");
       setHmacSecret("");
       setSmtpPass("");
+      setChEnabled(true);
       void load();
     } catch (err) {
       pushToast("error", (err as Error).message);
@@ -148,11 +152,32 @@ export function AlertsPage(): JSX.Element {
     }
   };
 
+  const channelKindOptions: SelectOption[] = [
+    { value: "discord", label: "Discord" },
+    { value: "slack", label: "Slack" },
+    { value: "telegram", label: "Telegram" },
+    { value: "ntfy", label: "ntfy" },
+    { value: "resend", label: "Resend" },
+    { value: "smtp", label: "SMTP" },
+    { value: "webhook", label: "Webhook" },
+  ];
+
+  const monitorKindOptions: SelectOption[] = [
+    { value: "http", label: "HTTP / HTTPS" },
+    { value: "tcp", label: "TCP" },
+  ];
+
+  const appOptions: SelectOption[] = [
+    { value: "", label: t("alerts.linkedApp") },
+    ...apps.map((a) => ({ value: String(a.id), label: a.name })),
+  ];
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("alerts.title")}</h1>
+          <div class="kicker">UPTIME · NOTIFY</div>
+          <h1 class="page-title serif-title">{t("alerts.title")}</h1>
           <p class="page-subtitle">{t("alerts.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -164,7 +189,12 @@ export function AlertsPage(): JSX.Element {
       </div>
 
       <div class="card stack">
-        <h2 class="card-title">{t("alerts.channelsTitle")}</h2>
+        <div>
+          <div class="kicker">01 · CHANNELS</div>
+          <h2 class="card-title" style={{ marginBottom: 0 }}>
+            {t("alerts.channelsTitle")}
+          </h2>
+        </div>
         <form class="stack" onSubmit={handleAddChannel}>
           <div class="grid-2">
             <div class="field">
@@ -178,19 +208,12 @@ export function AlertsPage(): JSX.Element {
             </div>
             <div class="field">
               <label class="field-label">{t("alerts.channelKind")}</label>
-              <select
-                class="select"
+              <SelectMenu
                 value={chKind}
-                onChange={(e) => setChKind((e.target as HTMLSelectElement).value as NotificationKind)}
-              >
-                <option value="discord">Discord</option>
-                <option value="slack">Slack</option>
-                <option value="telegram">Telegram</option>
-                <option value="ntfy">ntfy</option>
-                <option value="resend">Resend</option>
-                <option value="smtp">SMTP</option>
-                <option value="webhook">Webhook</option>
-              </select>
+                options={channelKindOptions}
+                onChange={(v) => setChKind(v as NotificationKind)}
+                ariaLabel={t("alerts.channelKind")}
+              />
             </div>
           </div>
 
@@ -354,7 +377,12 @@ export function AlertsPage(): JSX.Element {
             </div>
           )}
 
-          <div class="row" style={{ justifyContent: "flex-end" }}>
+          <div class="row-between">
+            <Toggle
+              checked={chEnabled}
+              onChange={setChEnabled}
+              label={t("common.enabled")}
+            />
             <button type="submit" class="btn btn-primary btn-sm">
               <Icon name="plus" size={14} />
               <span>{t("alerts.addChannel")}</span>
@@ -363,11 +391,11 @@ export function AlertsPage(): JSX.Element {
         </form>
 
         {channels.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("alerts.noChannels")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {channels.map((ch) => (
@@ -410,7 +438,12 @@ export function AlertsPage(): JSX.Element {
       </div>
 
       <div class="card stack">
-        <h2 class="card-title">{t("alerts.uptimeTitle")}</h2>
+        <div>
+          <div class="kicker">02 · HEALTH MONITORS</div>
+          <h2 class="card-title" style={{ marginBottom: 0 }}>
+            {t("alerts.uptimeTitle")}
+          </h2>
+        </div>
         <form class="stack" onSubmit={handleAddMonitor}>
           <div class="grid-4">
             <div class="field">
@@ -424,14 +457,12 @@ export function AlertsPage(): JSX.Element {
             </div>
             <div class="field">
               <label class="field-label">{t("alerts.monitorKind")}</label>
-              <select
-                class="select"
+              <SelectMenu
                 value={mKind}
-                onChange={(e) => setMKind((e.target as HTMLSelectElement).value as "http" | "tcp")}
-              >
-                <option value="http">HTTP / HTTPS</option>
-                <option value="tcp">TCP</option>
-              </select>
+                options={monitorKindOptions}
+                onChange={(v) => setMKind(v as "http" | "tcp")}
+                ariaLabel={t("alerts.monitorKind")}
+              />
             </div>
             <div class="field">
               <label class="field-label">{t("alerts.monitorTarget")}</label>
@@ -446,7 +477,7 @@ export function AlertsPage(): JSX.Element {
             <div class="field">
               <label class="field-label">{t("alerts.intervalSecs")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={15}
                 value={mInterval}
@@ -457,21 +488,14 @@ export function AlertsPage(): JSX.Element {
 
           <div class="row-between">
             {apps.length > 0 ? (
-              <div class="row" style={{ flex: 1 }}>
-                <select
-                  class="select"
-                  style={{ maxWidth: "280px" }}
-                  aria-label={t("alerts.linkedApp")}
+              <div style={{ flex: 1, maxWidth: "300px" }}>
+                <SelectMenu
                   value={mAppId}
-                  onChange={(e) => setMAppId((e.target as HTMLSelectElement).value)}
-                >
-                  <option value="">{t("alerts.linkedApp")}</option>
-                  {apps.map((a) => (
-                    <option key={a.id} value={String(a.id)}>
-                      {a.name}
-                    </option>
-                  ))}
-                </select>
+                  options={appOptions}
+                  onChange={setMAppId}
+                  searchable={appOptions.length >= 8}
+                  ariaLabel={t("alerts.linkedApp")}
+                />
               </div>
             ) : (
               <span />
@@ -484,11 +508,11 @@ export function AlertsPage(): JSX.Element {
         </form>
 
         {monitors.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("alerts.noMonitors")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <thead>
                 <tr>
@@ -523,7 +547,7 @@ export function AlertsPage(): JSX.Element {
                         <div class="row" style={{ gap: "8px" }}>
                           <StatusBadge tone={tone} label={label} />
                           {mon.last_latency_ms != null && (
-                            <span class="mono muted" style={{ fontSize: "12px" }}>
+                            <span class="mono tabular-nums muted" style={{ fontSize: "12px" }}>
                               {t("alerts.latency", { ms: mon.last_latency_ms })}
                             </span>
                           )}

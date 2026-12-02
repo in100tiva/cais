@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson } from "../api";
+import { ActionMenu, type ActionMenuLine } from "../components/dropdown";
 import { Icon, type IconName } from "../components/Icon";
+import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { TabDomains } from "../components/app/TabDomains";
@@ -43,6 +45,8 @@ export function AppDetailPage({
   const [app, setApp] = useState<AppView | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<AppTab>(initialAppTab);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -91,13 +95,16 @@ export function AppDetailPage({
 
   const handleDelete = async () => {
     if (!app) return;
-    if (!window.confirm(t("apps.deleteConfirm", { name: app.name }))) return;
+    setDeleting(true);
     try {
       await apiJson("DELETE", `/api/apps/${app.id}`);
       pushToast("success", t("common.deleted"));
+      setDeleteOpen(false);
       onNavigate("/apps");
     } catch (err) {
       pushToast("error", (err as Error).message);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -107,7 +114,7 @@ export function AppDetailPage({
 
   if (!app) {
     return (
-      <div class="stack">
+      <div class="stack screen-in">
         <div class="notice notice-err">{t("apps.notFound")}</div>
         <div>
           <button type="button" class="btn btn-sm" onClick={() => onNavigate("/apps")}>
@@ -136,10 +143,55 @@ export function AppDetailPage({
     { id: "tasks", labelKey: "apps.tabTasks", icon: "clock" },
   ];
 
+  const menuLines: ActionMenuLine[] = [];
+
+  if (app.container) {
+    menuLines.push(
+      {
+        id: "toggle",
+        label: app.upstream ? t("apps.stop") : t("apps.start"),
+        icon: <Icon name={app.upstream ? "stop" : "play"} size={14} />,
+        onSelect: () => void handleLifecycle(app.upstream ? "stop" : "start"),
+      },
+      {
+        id: "restart",
+        label: t("apps.restart"),
+        icon: <Icon name="refresh" size={14} />,
+        onSelect: () => void handleLifecycle("restart"),
+      },
+    );
+  }
+
+  if (app.domain) {
+    menuLines.push({
+      id: "open-url",
+      label: app.domain,
+      hint: `https://${app.domain}`,
+      icon: <Icon name="external" size={14} />,
+      onSelect: () => window.open(`https://${app.domain}`, "_blank", "noopener,noreferrer"),
+    });
+  }
+
+  if (menuLines.length > 0) {
+    menuLines.push({ kind: "separator", id: "sep-danger" });
+  }
+
+  menuLines.push({
+    id: "delete",
+    label: t("common.delete"),
+    icon: <Icon name="trash" size={14} />,
+    tone: "danger",
+    opensModal: true,
+    onSelect: () => setDeleteOpen(true),
+  });
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
+          <p class="kicker tabular-nums" style={{ marginBottom: "6px" }}>
+            {(app.build_pack || app.source_kind).toUpperCase()} · #{app.id}
+          </p>
           <div class="row" style={{ gap: "10px", marginBottom: "6px" }}>
             <button
               type="button"
@@ -149,7 +201,7 @@ export function AppDetailPage({
             >
               <Icon name="back" size={15} />
             </button>
-            <h1 class="page-title">{app.name}</h1>
+            <h1 class="page-title serif-title">{app.name}</h1>
             <StatusBadge tone={tone} label={statusLabel} />
           </div>
           <div class="row muted mono" style={{ fontSize: "12.5px" }}>
@@ -168,25 +220,24 @@ export function AppDetailPage({
             <span>{t("apps.deployNow")}</span>
           </button>
           {app.container && (
-            <>
-              <button
-                type="button"
-                class="btn btn-sm"
-                onClick={() => void handleLifecycle(app.upstream ? "stop" : "start")}
-              >
-                <Icon name={app.upstream ? "stop" : "play"} size={14} />
-                <span>{app.upstream ? t("apps.stop") : t("apps.start")}</span>
-              </button>
-              <button type="button" class="btn btn-sm" onClick={() => void handleLifecycle("restart")}>
-                <Icon name="refresh" size={14} />
-                <span>{t("apps.restart")}</span>
-              </button>
-            </>
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void handleLifecycle(app.upstream ? "stop" : "start")}
+            >
+              <Icon name={app.upstream ? "stop" : "play"} size={14} />
+              <span>{app.upstream ? t("apps.stop") : t("apps.start")}</span>
+            </button>
           )}
-          <button type="button" class="btn btn-danger btn-sm" onClick={() => void handleDelete()}>
-            <Icon name="trash" size={14} />
-            <span>{t("common.delete")}</span>
-          </button>
+          <ActionMenu
+            ariaLabel={`${t("common.actions")} · ${app.name}`}
+            align="end"
+            width={240}
+            triggerClassName="btn btn-icon btn-sm"
+            lines={menuLines}
+          >
+            {() => <Icon name="moreVertical" size={15} />}
+          </ActionMenu>
         </div>
       </div>
 
@@ -206,13 +257,44 @@ export function AppDetailPage({
         ))}
       </div>
 
-      {tab === "general" && <TabGeneral app={app} onUpdated={setApp} />}
-      {tab === "env" && <TabEnv app={app} onUpdated={setApp} />}
-      {tab === "domains" && <TabDomains appId={app.id} />}
-      {tab === "storage" && <TabVolumesFiles appId={app.id} />}
-      {tab === "logs" && <TabLogsDeploys app={app} onReloadApp={() => void load()} />}
-      {tab === "terminal" && <TabTerminal app={app} />}
-      {tab === "tasks" && <TabTasks appId={app.id} />}
+      <div key={tab} class="tab-panel">
+        {tab === "general" && <TabGeneral app={app} onUpdated={setApp} />}
+        {tab === "env" && <TabEnv app={app} onUpdated={setApp} />}
+        {tab === "domains" && <TabDomains appId={app.id} />}
+        {tab === "storage" && <TabVolumesFiles appId={app.id} />}
+        {tab === "logs" && <TabLogsDeploys app={app} onReloadApp={() => void load()} />}
+        {tab === "terminal" && <TabTerminal app={app} />}
+        {tab === "tasks" && <TabTasks appId={app.id} />}
+      </div>
+
+      <Modal
+        open={deleteOpen}
+        title={t("common.delete")}
+        onClose={() => !deleting && setDeleteOpen(false)}
+      >
+        <div class="stack">
+          <p style={{ margin: 0 }}>{t("apps.deleteConfirm", { name: app.name })}</p>
+          <div class="row" style={{ justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              class="btn"
+              disabled={deleting}
+              onClick={() => setDeleteOpen(false)}
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={deleting}
+              onClick={() => void handleDelete()}
+            >
+              <Icon name="trash" size={14} />
+              <span>{t("common.delete")}</span>
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

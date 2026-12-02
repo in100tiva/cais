@@ -57,9 +57,14 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
   };
 
   return (
-    <div class="stack">
+    <div class="stack tab-panel">
       <div class="card stack">
-        <h3 class="card-title">{t("appTasks.title")}</h3>
+        <div>
+          <div class="kicker">CRON · UTC</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appTasks.title")}
+          </h3>
+        </div>
         <form class="stack" onSubmit={handleAdd}>
           <div class="grid-3">
             <div class="field">
@@ -74,7 +79,7 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
             <div class="field">
               <label class="field-label">{t("appTasks.cronExpr")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 required
                 value={schedule}
                 onInput={(e) => setSchedule((e.target as HTMLInputElement).value)}
@@ -84,7 +89,7 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
             <div class="field">
               <label class="field-label">{t("appTasks.timeout")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={5}
                 value={timeoutSecs}
@@ -110,11 +115,11 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
         </form>
 
         {tasks.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("appTasks.noTasks")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <thead>
                 <tr>
@@ -132,7 +137,7 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
                   return (
                     <tr key={task.id}>
                       <td style={{ fontWeight: 600 }}>{task.name}</td>
-                      <td class="mono">{task.cron_expr || task.schedule}</td>
+                      <td class="mono tabular-nums">{task.cron_expr || task.schedule}</td>
                       <td class="mono">{task.command}</td>
                       <td>
                         {autoDisabled ? (
@@ -144,7 +149,7 @@ export function TabTasks({ appId }: { appId: number }): JSX.Element {
                           />
                         )}
                         {failures > 0 && (
-                          <div class="muted" style={{ fontSize: "11.5px", marginTop: "3px" }}>
+                          <div class="muted tabular-nums" style={{ fontSize: "11.5px", marginTop: "3px" }}>
                             {t("appTasks.failures", { count: failures })}
                           </div>
                         )}

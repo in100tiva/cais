@@ -3,6 +3,7 @@ import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../../api";
 import { Icon } from "../Icon";
 import { pushToast } from "../Toast";
+import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
 import type { AppVolume, InlineFile } from "../../types";
 
@@ -89,46 +90,50 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
   };
 
   return (
-    <div class="stack">
+    <div class="stack tab-panel">
       <div class="card stack">
-        <h3 class="card-title">{t("appStorage.volumesTitle")}</h3>
-        <form class="row" onSubmit={handleAddVolume}>
-          <input
-            class="input mono"
-            style={{ flex: "1 1 150px" }}
-            required
-            placeholder={t("appStorage.volName")}
-            value={volName}
-            onInput={(e) => setVolName((e.target as HTMLInputElement).value)}
-          />
-          <input
-            class="input mono"
-            style={{ flex: "1.4 1 200px" }}
-            required
-            placeholder={t("appStorage.containerPath")}
-            value={containerPath}
-            onInput={(e) => setContainerPath((e.target as HTMLInputElement).value)}
-          />
-          <label class="checkbox-row">
+        <div>
+          <div class="kicker">01 · VOLUMES</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appStorage.volumesTitle")}
+          </h3>
+        </div>
+        <form class="stack" onSubmit={handleAddVolume}>
+          <div class="grid-2">
             <input
-              type="checkbox"
-              checked={readOnly}
-              onChange={(e) => setReadOnly((e.target as HTMLInputElement).checked)}
+              class="input mono"
+              required
+              placeholder={t("appStorage.volName")}
+              value={volName}
+              onInput={(e) => setVolName((e.target as HTMLInputElement).value)}
             />
-            <span>{t("appStorage.readOnly")}</span>
-          </label>
-          <button type="submit" class="btn btn-primary btn-sm">
-            <Icon name="plus" size={14} />
-            <span>{t("appStorage.addVolume")}</span>
-          </button>
+            <input
+              class="input mono"
+              required
+              placeholder={t("appStorage.containerPath")}
+              value={containerPath}
+              onInput={(e) => setContainerPath((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="row-between">
+            <Toggle
+              checked={readOnly}
+              onChange={setReadOnly}
+              label={t("appStorage.readOnly")}
+            />
+            <button type="submit" class="btn btn-primary btn-sm">
+              <Icon name="plus" size={14} />
+              <span>{t("appStorage.addVolume")}</span>
+            </button>
+          </div>
         </form>
 
         {volumes.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("appStorage.noVolumes")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {volumes.map((v) => (
@@ -161,7 +166,12 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
       </div>
 
       <div class="card stack">
-        <h3 class="card-title">{t("appStorage.filesTitle")}</h3>
+        <div>
+          <div class="kicker">02 · INLINE MOUNT</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appStorage.filesTitle")}
+          </h3>
+        </div>
         <form class="stack" onSubmit={handleAddFile}>
           <div class="grid-2">
             <div class="field">
@@ -177,7 +187,7 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
             <div class="field">
               <label class="field-label">{t("appStorage.fileMode")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 value={fileMode}
                 onInput={(e) => setFileMode((e.target as HTMLInputElement).value)}
               />
@@ -201,11 +211,11 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
         </form>
 
         {files.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("appStorage.noFiles")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {files.map((f) => (
@@ -213,7 +223,7 @@ export function TabVolumesFiles({ appId }: { appId: number }): JSX.Element {
                     <td class="mono" style={{ fontWeight: 600 }}>
                       {f.container_path}
                     </td>
-                    <td class="mono muted">
+                    <td class="mono tabular-nums muted">
                       {typeof f.mode === "number" ? `0${f.mode.toString(8)}` : "0644"}
                     </td>
                     <td style={{ textAlign: "right" }}>

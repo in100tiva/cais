@@ -1,7 +1,9 @@
 import { useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../../api";
+import { SelectMenu, type SelectOption } from "../dropdown";
 import { pushToast } from "../Toast";
+import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
 import type {
   AppView,
@@ -188,22 +190,59 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
     }
   };
 
+  const sourceKindOptions: SelectOption[] = [
+    { value: "git", label: t("apps.sourceGit") },
+    { value: "image", label: t("apps.sourceImage") },
+    { value: "compose", label: t("apps.sourceCompose") },
+  ];
+
+  const buildPackOptions: SelectOption[] = [
+    { value: "auto", label: t("apps.packAuto") },
+    { value: "dockerfile", label: t("apps.packDockerfile") },
+    { value: "compose", label: t("apps.packCompose") },
+    { value: "railpack", label: t("apps.packRailpack") },
+    { value: "static", label: t("apps.packStatic") },
+    { value: "image", label: t("apps.packImage") },
+  ];
+
+  const registryOptions: SelectOption[] = [
+    { value: "", label: t("appGeneral.noRegistry") },
+    ...registries.map((r) => ({ value: String(r.id), label: `${r.name} (${r.url})` })),
+  ];
+
+  const ghAppOptions: SelectOption[] = [
+    { value: "", label: t("appGeneral.noGithubApp") },
+    ...ghApps.map((g) => ({ value: String(g.id), label: `${g.name} (${g.slug})` })),
+  ];
+
+  const cfZoneOptions: SelectOption[] = [
+    { value: "", label: t("appGeneral.noCfZone") },
+    ...cfZones.map((z) => ({ value: z.zone_id, label: z.name })),
+  ];
+
+  const nodeOptions: SelectOption[] = [
+    { value: "", label: t("appGeneral.localNode") },
+    ...nodes.map((n) => ({ value: String(n.id), label: `${n.name} (${n.role})` })),
+  ];
+
   return (
-    <form class="stack" onSubmit={handleSave}>
+    <form class="stack tab-panel" onSubmit={handleSave}>
       <div class="card stack">
-        <h3 class="card-title">{t("appGeneral.sourceSection")}</h3>
+        <div>
+          <div class="kicker">01 · GIT · IMAGE</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appGeneral.sourceSection")}
+          </h3>
+        </div>
         <div class="grid-2">
           <div class="field">
             <label class="field-label">{t("apps.sourceType")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={sourceKind}
-              onChange={(e) => setSourceKind((e.target as HTMLSelectElement).value)}
-            >
-              <option value="git">{t("apps.sourceGit")}</option>
-              <option value="image">{t("apps.sourceImage")}</option>
-              <option value="compose">{t("apps.sourceCompose")}</option>
-            </select>
+              options={sourceKindOptions}
+              onChange={setSourceKind}
+              ariaLabel={t("apps.sourceType")}
+            />
           </div>
           {sourceKind !== "compose" && (
             <div class="field">
@@ -243,24 +282,18 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
                 {app.has_git_token && <span class="field-hint">{t("apps.gitTokenSaved")}</span>}
               </div>
             </div>
-            <div class="row">
-              <label class="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={autoDeploy}
-                  onChange={(e) => setAutoDeploy((e.target as HTMLInputElement).checked)}
-                />
-                <span>{t("apps.autoDeploy")}</span>
-              </label>
+            <div class="row" style={{ gap: "20px" }}>
+              <Toggle
+                checked={autoDeploy}
+                onChange={setAutoDeploy}
+                label={t("apps.autoDeploy")}
+              />
               {app.has_git_token && (
-                <label class="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={clearToken}
-                    onChange={(e) => setClearToken((e.target as HTMLInputElement).checked)}
-                  />
-                  <span>{t("appGeneral.clearToken")}</span>
-                </label>
+                <Toggle
+                  checked={clearToken}
+                  onChange={setClearToken}
+                  label={t("appGeneral.clearToken")}
+                />
               )}
             </div>
           </>
@@ -268,42 +301,36 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
       </div>
 
       <div class="card stack">
-        <h3 class="card-title">{t("appGeneral.buildSection")}</h3>
+        <div>
+          <div class="kicker">02 · BUILD</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appGeneral.buildSection")}
+          </h3>
+        </div>
         <div class="grid-3">
           <div class="field">
             <label class="field-label">{t("apps.buildPack")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={buildPack}
-              onChange={(e) => setBuildPack((e.target as HTMLSelectElement).value)}
-            >
-              <option value="auto">{t("apps.packAuto")}</option>
-              <option value="dockerfile">{t("apps.packDockerfile")}</option>
-              <option value="compose">{t("apps.packCompose")}</option>
-              <option value="railpack">{t("apps.packRailpack")}</option>
-              <option value="static">{t("apps.packStatic")}</option>
-              <option value="image">{t("apps.packImage")}</option>
-            </select>
+              options={buildPackOptions}
+              onChange={setBuildPack}
+              ariaLabel={t("apps.buildPack")}
+            />
           </div>
           <div class="field">
             <label class="field-label">{t("appGeneral.registry")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={registryId}
-              onChange={(e) => setRegistryId((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">{t("appGeneral.noRegistry")}</option>
-              {registries.map((r) => (
-                <option key={r.id} value={String(r.id)}>
-                  {r.name} ({r.url})
-                </option>
-              ))}
-            </select>
+              options={registryOptions}
+              onChange={setRegistryId}
+              searchable={registryOptions.length >= 8}
+              ariaLabel={t("appGeneral.registry")}
+            />
           </div>
           <div class="field">
             <label class="field-label">{t("appGeneral.imagesToKeep")}</label>
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               type="number"
               min={1}
               max={50}
@@ -374,24 +401,26 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
           </div>
         )}
 
-        <label class="checkbox-row">
-          <input
-            type="checkbox"
-            checked={disableCache}
-            onChange={(e) => setDisableCache((e.target as HTMLInputElement).checked)}
-          />
-          <span>{t("appGeneral.disableCache")}</span>
-        </label>
+        <Toggle
+          checked={disableCache}
+          onChange={setDisableCache}
+          label={t("appGeneral.disableCache")}
+        />
       </div>
 
       <div class="grid-2">
         <div class="card stack">
-          <h3 class="card-title">{t("appGeneral.healthSection")}</h3>
+          <div>
+            <div class="kicker">03 · HEALTH & ZERO-DOWNTIME</div>
+            <h3 class="card-title" style={{ marginBottom: 0 }}>
+              {t("appGeneral.healthSection")}
+            </h3>
+          </div>
           <div class="grid-2">
             <div class="field">
               <label class="field-label">{t("apps.port")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={1}
                 max={65535}
@@ -402,7 +431,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
             <div class="field">
               <label class="field-label">{t("apps.hostPort")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={1}
                 max={65535}
@@ -421,7 +450,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
             <div class="field">
               <label class="field-label">{t("appGeneral.healthTimeout")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={1}
                 value={healthTimeout}
@@ -431,7 +460,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
             <div class="field">
               <label class="field-label">{t("appGeneral.healthStatusMax")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={200}
                 max={599}
@@ -442,7 +471,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
             <div class="field">
               <label class="field-label">{t("appGeneral.drainSecs")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={0}
                 value={drainSecs}
@@ -453,11 +482,16 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
         </div>
 
         <div class="card stack">
-          <h3 class="card-title">{t("appGeneral.limitsSection")}</h3>
+          <div>
+            <div class="kicker">04 · CGROUPS</div>
+            <h3 class="card-title" style={{ marginBottom: 0 }}>
+              {t("appGeneral.limitsSection")}
+            </h3>
+          </div>
           <div class="field">
             <label class="field-label">{t("appGeneral.memoryMb")}</label>
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               type="number"
               min={32}
               placeholder="512"
@@ -468,7 +502,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
           <div class="field">
             <label class="field-label">{t("appGeneral.cpus")}</label>
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               type="number"
               step="0.1"
               min={0.1}
@@ -480,7 +514,7 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
           <div class="field">
             <label class="field-label">{t("appGeneral.pidsLimit")}</label>
             <input
-              class="input mono"
+              class="input mono tabular-nums"
               type="number"
               min={16}
               value={pidsLimit}
@@ -491,88 +525,66 @@ export function TabGeneral({ app, onUpdated }: TabGeneralProps): JSX.Element {
       </div>
 
       <div class="card stack">
-        <h3 class="card-title">{t("appGeneral.integrationsSection")}</h3>
+        <div>
+          <div class="kicker">05 · EDGE · PREVIEWS · NODE</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appGeneral.integrationsSection")}
+          </h3>
+        </div>
         <div class="grid-3">
           <div class="field">
             <label class="field-label">{t("appGeneral.githubApp")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={githubAppId}
-              onChange={(e) => setGithubAppId((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">{t("appGeneral.noGithubApp")}</option>
-              {ghApps.map((g) => (
-                <option key={g.id} value={String(g.id)}>
-                  {g.name} ({g.slug})
-                </option>
-              ))}
-            </select>
+              options={ghAppOptions}
+              onChange={setGithubAppId}
+              searchable={ghAppOptions.length >= 8}
+              ariaLabel={t("appGeneral.githubApp")}
+            />
           </div>
           <div class="field">
             <label class="field-label">{t("appGeneral.cfZone")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={cfZoneId}
-              onChange={(e) => setCfZoneId((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">{t("appGeneral.noCfZone")}</option>
-              {cfZones.map((z) => (
-                <option key={z.zone_id} value={z.zone_id}>
-                  {z.name}
-                </option>
-              ))}
-            </select>
+              options={cfZoneOptions}
+              onChange={setCfZoneId}
+              searchable={cfZoneOptions.length >= 8}
+              ariaLabel={t("appGeneral.cfZone")}
+            />
           </div>
           <div class="field">
             <label class="field-label">{t("appGeneral.executionNode")}</label>
-            <select
-              class="select"
+            <SelectMenu
               value={nodeId}
-              onChange={(e) => setNodeId((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">{t("appGeneral.localNode")}</option>
-              {nodes.map((n) => (
-                <option key={n.id} value={String(n.id)}>
-                  {n.name} ({n.role})
-                </option>
-              ))}
-            </select>
+              options={nodeOptions}
+              onChange={setNodeId}
+              searchable={nodeOptions.length >= 8}
+              ariaLabel={t("appGeneral.executionNode")}
+            />
           </div>
         </div>
 
-        <div class="grid-2">
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={prPreviews}
-              onChange={(e) => setPrPreviews((e.target as HTMLInputElement).checked)}
-            />
-            <span>{t("appGeneral.prPreviews")}</span>
-          </label>
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={cfTunnel}
-              onChange={(e) => setCfTunnel((e.target as HTMLInputElement).checked)}
-            />
-            <span>{t("appGeneral.cfTunnel")}</span>
-          </label>
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={cfAccess}
-              onChange={(e) => setCfAccess((e.target as HTMLInputElement).checked)}
-            />
-            <span>{t("appGeneral.cfAccess")}</span>
-          </label>
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={cfPurge}
-              onChange={(e) => setCfPurge((e.target as HTMLInputElement).checked)}
-            />
-            <span>{t("appGeneral.cfPurge")}</span>
-          </label>
+        <div class="grid-2" style={{ paddingTop: "4px" }}>
+          <Toggle
+            checked={prPreviews}
+            onChange={setPrPreviews}
+            label={t("appGeneral.prPreviews")}
+          />
+          <Toggle
+            checked={cfTunnel}
+            onChange={setCfTunnel}
+            label={t("appGeneral.cfTunnel")}
+          />
+          <Toggle
+            checked={cfAccess}
+            onChange={setCfAccess}
+            label={t("appGeneral.cfAccess")}
+          />
+          <Toggle
+            checked={cfPurge}
+            onChange={setCfPurge}
+            label={t("appGeneral.cfPurge")}
+          />
         </div>
       </div>
 

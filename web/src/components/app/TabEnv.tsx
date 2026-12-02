@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../../api";
+import { SelectMenu, type SelectOption } from "../dropdown";
 import { Icon } from "../Icon";
 import { pushToast } from "../Toast";
 import { useI18n } from "../../i18n";
@@ -218,13 +219,38 @@ export function TabEnv({
     }
   };
 
+  const secretModeOptions: SelectOption[] = [
+    { value: "native", label: t("appEnv.modeNative") },
+    { value: "pull", label: t("appEnv.modePull") },
+    { value: "zero_exposure", label: t("appEnv.modeZeroExposure") },
+  ];
+
+  const providerOptions: SelectOption[] = [
+    { value: "", label: t("appEnv.noProvider") },
+    ...providers.map((p) => ({ value: String(p.id), label: `${p.name} (${p.kind})` })),
+  ];
+
+  const offlinePolicyOptions: SelectOption[] = [
+    { value: "cache", label: t("appEnv.policyCache") },
+    { value: "fail_closed", label: t("appEnv.policyFail") },
+  ];
+
+  const sharedScopeOptions: SelectOption[] = [
+    { value: "global", label: t("appEnv.scopeGlobal") },
+    { value: "project", label: t("appEnv.scopeProject") },
+    { value: "environment", label: t("appEnv.scopeEnv") },
+  ];
+
   return (
-    <div class="stack">
+    <div class="stack tab-panel">
       <div class="card stack">
         <div class="row-between">
-          <h3 class="card-title" style={{ margin: 0 }}>
-            {t("appEnv.secretProviderTitle")}
-          </h3>
+          <div>
+            <div class="kicker">01 · SECRETS · ZERO-EXPOSURE</div>
+            <h3 class="card-title" style={{ margin: 0 }}>
+              {t("appEnv.secretProviderTitle")}
+            </h3>
+          </div>
           {secretMode !== "native" && (
             <button
               type="button"
@@ -242,31 +268,23 @@ export function TabEnv({
           <div class="grid-4">
             <div class="field">
               <label class="field-label">{t("appEnv.secretModeLabel")}</label>
-              <select
-                class="select"
+              <SelectMenu
                 value={secretMode}
-                onChange={(e) => setSecretMode((e.target as HTMLSelectElement).value)}
-              >
-                <option value="native">{t("appEnv.modeNative")}</option>
-                <option value="pull">{t("appEnv.modePull")}</option>
-                <option value="zero_exposure">{t("appEnv.modeZeroExposure")}</option>
-              </select>
+                options={secretModeOptions}
+                onChange={setSecretMode}
+                ariaLabel={t("appEnv.secretModeLabel")}
+              />
             </div>
             <div class="field">
               <label class="field-label">{t("appEnv.providerSelectLabel")}</label>
-              <select
-                class="select"
-                disabled={secretMode === "native"}
+              <SelectMenu
                 value={secretProviderId}
-                onChange={(e) => setSecretProviderId((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("appEnv.noProvider")}</option>
-                {providers.map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name} ({p.kind})
-                  </option>
-                ))}
-              </select>
+                options={providerOptions}
+                onChange={setSecretProviderId}
+                disabled={secretMode === "native"}
+                searchable={providerOptions.length >= 8}
+                ariaLabel={t("appEnv.providerSelectLabel")}
+              />
             </div>
             <div class="field">
               <label class="field-label">{t("appEnv.namespaceLabel")}</label>
@@ -280,15 +298,13 @@ export function TabEnv({
             </div>
             <div class="field">
               <label class="field-label">{t("appEnv.offlinePolicyLabel")}</label>
-              <select
-                class="select"
-                disabled={secretMode === "native"}
+              <SelectMenu
                 value={offlinePolicy}
-                onChange={(e) => setOfflinePolicy((e.target as HTMLSelectElement).value)}
-              >
-                <option value="cache">{t("appEnv.policyCache")}</option>
-                <option value="fail_closed">{t("appEnv.policyFail")}</option>
-              </select>
+                options={offlinePolicyOptions}
+                onChange={setOfflinePolicy}
+                disabled={secretMode === "native"}
+                ariaLabel={t("appEnv.offlinePolicyLabel")}
+              />
             </div>
           </div>
 
@@ -317,27 +333,35 @@ export function TabEnv({
           class={`tab-btn${cat === "runtime" ? " active" : ""}`}
           onClick={() => setCat("runtime")}
         >
-          {t("appEnv.runtimeTab")} ({app.env_keys.length})
+          <span>{t("appEnv.runtimeTab")}</span>
+          <span class="mono tabular-nums">({app.env_keys.length})</span>
         </button>
         <button
           type="button"
           class={`tab-btn${cat === "build_env" ? " active" : ""}`}
           onClick={() => setCat("build_env")}
         >
-          {t("appEnv.buildPublicTab")} ({app.build_env_keys.length})
+          <span>{t("appEnv.buildPublicTab")}</span>
+          <span class="mono tabular-nums">({app.build_env_keys.length})</span>
         </button>
         <button
           type="button"
           class={`tab-btn${cat === "build_secrets" ? " active" : ""}`}
           onClick={() => setCat("build_secrets")}
         >
-          {t("appEnv.buildSecretTab")} ({app.build_secret_keys.length})
+          <span>{t("appEnv.buildSecretTab")}</span>
+          <span class="mono tabular-nums">({app.build_secret_keys.length})</span>
         </button>
       </div>
 
-      <div class="grid-2">
+      <div class="grid-2 tab-panel" key={cat}>
         <div class="card stack">
-          <h3 class="card-title">{t("appEnv.currentKeys", { count: currentKeys.length })}</h3>
+          <div>
+            <div class="kicker">02 · .ENV</div>
+            <h3 class="card-title" style={{ marginBottom: 0 }}>
+              {t("appEnv.currentKeys", { count: currentKeys.length })}
+            </h3>
+          </div>
           <form class="row" onSubmit={handleAddSingle}>
             <input
               class="input mono"
@@ -361,11 +385,11 @@ export function TabEnv({
           </form>
 
           {currentKeys.length === 0 ? (
-            <p class="muted" style={{ margin: 0 }}>
+            <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
               {t("appEnv.noKeys")}
             </p>
           ) : (
-            <div class="table-wrap">
+            <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
               <table class="table">
                 <tbody>
                   {currentKeys.map((k) => (
@@ -396,7 +420,12 @@ export function TabEnv({
         </div>
 
         <div class="card stack">
-          <h3 class="card-title">{t("appEnv.bulkTitle")}</h3>
+          <div>
+            <div class="kicker">BULK · DOTENV</div>
+            <h3 class="card-title" style={{ marginBottom: 0 }}>
+              {t("appEnv.bulkTitle")}
+            </h3>
+          </div>
           <textarea
             class="textarea mono"
             style={{ minHeight: "170px" }}
@@ -418,7 +447,12 @@ export function TabEnv({
       </div>
 
       <div class="card stack">
-        <h3 class="card-title">{t("appEnv.sharedTitle")}</h3>
+        <div>
+          <div class="kicker">03 · SHARED ENVS</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appEnv.sharedTitle")}
+          </h3>
+        </div>
         <form class="row" onSubmit={handleCreateShared}>
           <input
             class="input mono"
@@ -437,16 +471,14 @@ export function TabEnv({
             value={sharedVal}
             onInput={(e) => setSharedVal((e.target as HTMLInputElement).value)}
           />
-          <select
-            class="select"
-            style={{ flex: "0 1 150px" }}
-            value={sharedScope}
-            onChange={(e) => setSharedScope((e.target as HTMLSelectElement).value)}
-          >
-            <option value="global">{t("appEnv.scopeGlobal")}</option>
-            <option value="project">{t("appEnv.scopeProject")}</option>
-            <option value="environment">{t("appEnv.scopeEnv")}</option>
-          </select>
+          <div style={{ flex: "0 1 170px", minWidth: "150px" }}>
+            <SelectMenu
+              value={sharedScope}
+              options={sharedScopeOptions}
+              onChange={setSharedScope}
+              ariaLabel={t("appEnv.sharedScope")}
+            />
+          </div>
           <button type="submit" class="btn btn-sm">
             <Icon name="plus" size={14} />
             <span>{t("appEnv.addShared")}</span>
@@ -454,11 +486,11 @@ export function TabEnv({
         </form>
 
         {sharedEnvs.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("appEnv.noShared")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {sharedEnvs.map((item) => (

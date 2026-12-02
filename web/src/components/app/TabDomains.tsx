@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../../api";
+import { SelectMenu, type SelectOption } from "../dropdown";
 import { Icon } from "../Icon";
 import { pushToast } from "../Toast";
+import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
 import type { AppDomain } from "../../types";
 
@@ -90,10 +92,21 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
     }
   };
 
+  const redirectOptions: SelectOption[] = [
+    { value: "", label: t("appDomains.redirectNone") },
+    { value: "to_www", label: t("appDomains.redirectToWww") },
+    { value: "to_apex", label: t("appDomains.redirectToApex") },
+  ];
+
   return (
-    <div class="stack">
+    <div class="stack tab-panel">
       <div class="card stack">
-        <h3 class="card-title">{t("appDomains.title")}</h3>
+        <div>
+          <div class="kicker">01 · {t("apps.tabDomains")}</div>
+          <h3 class="card-title" style={{ marginBottom: 0 }}>
+            {t("appDomains.title")}
+          </h3>
+        </div>
         <form class="stack" onSubmit={handleAddDomain}>
           <div class="grid-3">
             <div class="field">
@@ -108,20 +121,17 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
             </div>
             <div class="field">
               <label class="field-label">{t("appDomains.redirectWww")}</label>
-              <select
-                class="select"
+              <SelectMenu
                 value={redirectWww}
-                onChange={(e) => setRedirectWww((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("appDomains.redirectNone")}</option>
-                <option value="to_www">{t("appDomains.redirectToWww")}</option>
-                <option value="to_apex">{t("appDomains.redirectToApex")}</option>
-              </select>
+                options={redirectOptions}
+                onChange={setRedirectWww}
+                ariaLabel={t("appDomains.redirectWww")}
+              />
             </div>
             <div class="field">
               <label class="field-label">{t("appDomains.portOverride")}</label>
               <input
-                class="input mono"
+                class="input mono tabular-nums"
                 type="number"
                 min={1}
                 max={65535}
@@ -151,24 +161,18 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
             </div>
           </div>
 
-          <div class="row-between">
-            <div class="row">
-              <label class="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={isPrimary}
-                  onChange={(e) => setIsPrimary((e.target as HTMLInputElement).checked)}
-                />
-                <span>{t("appDomains.isPrimary")}</span>
-              </label>
-              <label class="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={maintenance}
-                  onChange={(e) => setMaintenance((e.target as HTMLInputElement).checked)}
-                />
-                <span>{t("appDomains.maintenanceMode")}</span>
-              </label>
+          <div class="row-between" style={{ paddingTop: "4px" }}>
+            <div class="row" style={{ gap: "18px" }}>
+              <Toggle
+                checked={isPrimary}
+                onChange={setIsPrimary}
+                label={t("appDomains.isPrimary")}
+              />
+              <Toggle
+                checked={maintenance}
+                onChange={setMaintenance}
+                label={t("appDomains.maintenanceMode")}
+              />
             </div>
             <button type="submit" class="btn btn-primary btn-sm">
               <Icon name="plus" size={14} />
@@ -178,11 +182,11 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
         </form>
 
         {domains.length === 0 ? (
-          <p class="muted" style={{ margin: 0 }}>
+          <p class="muted" style={{ margin: 0, paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
             {t("appDomains.noDomains")}
           </p>
         ) : (
-          <div class="table-wrap">
+          <div style={{ overflowX: "auto", borderTop: "1px solid var(--border)" }}>
             <table class="table">
               <tbody>
                 {domains.map((d) => (
@@ -202,7 +206,7 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
                         {d.maintenance_mode && (
                           <span class="badge badge-warn">{t("appDomains.maintenanceBadge")}</span>
                         )}
-                        {d.port_override && <span class="badge mono">:{d.port_override}</span>}
+                        {d.port_override && <span class="badge mono tabular-nums">:{d.port_override}</span>}
                       </div>
                     </td>
                     <td style={{ textAlign: "right" }}>
@@ -225,6 +229,7 @@ export function TabDomains({ appId }: { appId: number }): JSX.Element {
 
       <div class="card stack">
         <div>
+          <div class="kicker">02 · TLS · PEM</div>
           <h3 class="card-title" style={{ marginBottom: "4px" }}>
             {t("appDomains.customTlsTitle")}
           </h3>

@@ -1,15 +1,23 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useId, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import { apiFetch, apiJson, extractArray } from "../api";
+import {
+  ActionMenu,
+  SelectMenu,
+  type ActionMenuLine,
+  type SelectOption,
+} from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
+import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
 import type { AppView, BuildPack, ClusterNode, Environment, Project } from "../types";
 
 export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void }): JSX.Element {
   const { t } = useI18n();
+  const baseId = useId();
   const [apps, setApps] = useState<AppView[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [envsByProject, setEnvsByProject] = useState<Record<number, Environment[]>>({});
@@ -21,6 +29,8 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
   const [createAppOpen, setCreateAppOpen] = useState(false);
   const [createProjOpen, setCreateProjOpen] = useState(false);
   const [createEnvOpen, setCreateEnvOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<AppView | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Create App form
   const [name, setName] = useState("");
@@ -210,21 +220,90 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
     }
   };
 
-  const handleToggleContainer = async (app: AppView, action: "start" | "stop") => {
+  const handleLifecycle = async (app: AppView, action: "start" | "stop" | "restart") => {
     try {
       await apiJson("POST", `/api/apps/${app.id}/${action}`);
-      pushToast("success", action === "start" ? t("apps.containerStarted") : t("apps.containerStopped"));
+      const msg =
+        action === "start"
+          ? t("apps.containerStarted")
+          : action === "stop"
+            ? t("apps.containerStopped")
+            : t("apps.containerRestarted");
+      pushToast("success", msg);
       void load();
     } catch (err) {
       pushToast("error", (err as Error).message);
     }
   };
 
+  const handleDeleteApp = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiJson("DELETE", `/api/apps/${deleteTarget.id}`);
+      pushToast("success", t("common.deleted"));
+      setDeleteTarget(null);
+      void load();
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const projectFilterOptions: SelectOption[] = [
+    { value: "", label: t("apps.allProjects") },
+    ...projects.map((p) => ({ value: String(p.id), label: p.name })),
+  ];
+
+  const envFilterOptions: SelectOption[] = [
+    { value: "", label: t("apps.allEnvs") },
+    ...visibleEnvs.map((env) => ({ value: String(env.id), label: env.name })),
+  ];
+
+  const createEnvOptions: SelectOption[] = [
+    { value: "", label: t("common.none") },
+    ...allEnvs.map((env) => ({
+      value: String(env.id),
+      label: `${env.projectName} / ${env.name}`,
+    })),
+  ];
+
+  const sourceTypeOptions: SelectOption[] = [
+    { value: "git", label: t("apps.sourceGit") },
+    { value: "image", label: t("apps.sourceImage") },
+    { value: "compose", label: t("apps.sourceCompose") },
+  ];
+
+  const buildPackOptions: SelectOption[] = [
+    { value: "auto", label: t("apps.packAuto") },
+    { value: "dockerfile", label: t("apps.packDockerfile") },
+    { value: "compose", label: t("apps.packCompose") },
+    { value: "railpack", label: t("apps.packRailpack") },
+    { value: "static", label: t("apps.packStatic") },
+    { value: "image", label: t("apps.packImage") },
+  ];
+
+  const nodeOptions: SelectOption[] = [
+    { value: "", label: t("appGeneral.localNode") },
+    ...nodes.map((n) => ({
+      value: String(n.id),
+      label: n.name,
+      hint: n.role,
+    })),
+  ];
+
+  const newEnvProjOptions: SelectOption[] = projects.map((p) => ({
+    value: String(p.id),
+    label: p.name,
+  }));
+
   return (
-    <div class="stack">
+    <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <h1 class="page-title">{t("apps.title")}</h1>
+          <p class="kicker">GIT · DOCKER · COMPOSE</p>
+          <h1 class="page-title serif-title">{t("apps.title")}</h1>
           <p class="page-subtitle">{t("apps.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -257,38 +336,32 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
             />
           </div>
           {projects.length > 0 && (
-            <div style={{ flex: "1 1 160px" }}>
-              <select
-                class="select"
+            <div style={{ flex: "1 1 180px" }}>
+              <SelectMenu
                 value={projectFilter}
-                onChange={(e) => {
-                  setProjectFilter((e.target as HTMLSelectElement).value);
+                options={projectFilterOptions}
+                onChange={(val) => {
+                  setProjectFilter(val);
                   setEnvFilter("");
                 }}
-              >
-                <option value="">{t("apps.allProjects")}</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
+                ariaLabel={t("apps.selectProject")}
+                placeholder={t("apps.allProjects")}
+                size="md"
+                searchable={projectFilterOptions.length >= 8}
+              />
             </div>
           )}
           {visibleEnvs.length > 0 && (
-            <div style={{ flex: "1 1 160px" }}>
-              <select
-                class="select"
+            <div style={{ flex: "1 1 180px" }}>
+              <SelectMenu
                 value={envFilter}
-                onChange={(e) => setEnvFilter((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("apps.allEnvs")}</option>
-                {visibleEnvs.map((env) => (
-                  <option key={env.id} value={String(env.id)}>
-                    {env.name}
-                  </option>
-                ))}
-              </select>
+                options={envFilterOptions}
+                onChange={setEnvFilter}
+                ariaLabel={t("apps.selectEnv")}
+                placeholder={t("apps.allEnvs")}
+                size="md"
+                searchable={envFilterOptions.length >= 8}
+              />
             </div>
           )}
         </div>
@@ -315,7 +388,7 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                 <th>{t("apps.sourceType")}</th>
                 <th>{t("apps.domain")}</th>
                 <th>{t("common.status")}</th>
-                <th>{t("common.actions")}</th>
+                <th style={{ textAlign: "right" }}>{t("common.actions")}</th>
               </tr>
             </thead>
             <tbody>
@@ -326,6 +399,72 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                   : app.container
                     ? t("apps.statusStopped")
                     : t("apps.statusPending");
+
+                const actionLines: ActionMenuLine[] = [
+                  {
+                    id: "details",
+                    label: t("apps.tabGeneral"),
+                    hint: app.name,
+                    icon: <Icon name="apps" size={14} />,
+                    onSelect: () => onNavigate(`/apps/${app.id}`),
+                  },
+                  {
+                    id: "deploy",
+                    label: t("apps.deployNow"),
+                    icon: <Icon name="rocket" size={14} />,
+                    onSelect: () => void handleDeploy(app),
+                  },
+                  {
+                    id: "logs",
+                    label: t("apps.tabLogs"),
+                    icon: <Icon name="logs" size={14} />,
+                    onSelect: () => onNavigate(`/apps/${app.id}?tab=logs`),
+                  },
+                ];
+
+                if (app.container) {
+                  actionLines.push(
+                    {
+                      id: "toggle",
+                      label: app.upstream ? t("apps.stop") : t("apps.start"),
+                      icon: <Icon name={app.upstream ? "stop" : "play"} size={14} />,
+                      onSelect: () => void handleLifecycle(app, app.upstream ? "stop" : "start"),
+                    },
+                    {
+                      id: "restart",
+                      label: t("apps.restart"),
+                      icon: <Icon name="refresh" size={14} />,
+                      onSelect: () => void handleLifecycle(app, "restart"),
+                    },
+                  );
+                }
+
+                if (app.domain) {
+                  actionLines.push(
+                    { kind: "separator", id: `sep-url-${app.id}` },
+                    {
+                      id: "open-url",
+                      label: app.domain,
+                      hint: `https://${app.domain}`,
+                      icon: <Icon name="external" size={14} />,
+                      onSelect: () =>
+                        window.open(`https://${app.domain}`, "_blank", "noopener,noreferrer"),
+                    },
+                  );
+                }
+
+                actionLines.push(
+                  { kind: "separator", id: `sep-del-${app.id}` },
+                  {
+                    id: "delete",
+                    label: t("common.delete"),
+                    icon: <Icon name="trash" size={14} />,
+                    tone: "danger",
+                    opensModal: true,
+                    onSelect: () => setDeleteTarget(app),
+                  },
+                );
+
                 return (
                   <tr key={app.id}>
                     <td>
@@ -339,12 +478,20 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                       >
                         {app.name}
                       </a>
-                      <div class="muted mono" style={{ fontSize: "11.5px" }}>
+                      <div class="muted mono tabular-nums" style={{ fontSize: "11.5px" }}>
                         {app.build_pack || app.source_kind}
                         {app.port ? ` :${app.port}` : ""}
                       </div>
                     </td>
-                    <td class="mono" style={{ fontSize: "12px", maxWidth: "280px", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <td
+                      class="mono"
+                      style={{
+                        fontSize: "12px",
+                        maxWidth: "280px",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
                       {app.source}
                       {app.git_ref ? ` (${app.git_ref})` : ""}
                     </td>
@@ -361,21 +508,19 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                       <StatusBadge tone={tone} label={statusLabel} />
                     </td>
                     <td>
-                      <div class="row" style={{ gap: "6px" }}>
+                      <div class="row" style={{ gap: "6px", justifyContent: "flex-end" }}>
                         <button type="button" class="btn btn-sm" onClick={() => void handleDeploy(app)}>
                           <Icon name="rocket" size={13} />
                           <span>{t("apps.deployNow")}</span>
                         </button>
-                        {app.container && (
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-sm"
-                            onClick={() => void handleToggleContainer(app, app.upstream ? "stop" : "start")}
-                          >
-                            <Icon name={app.upstream ? "stop" : "play"} size={13} />
-                            <span>{app.upstream ? t("apps.stop") : t("apps.start")}</span>
-                          </button>
-                        )}
+                        <ActionMenu
+                          ariaLabel={`${t("common.actions")} · ${app.name}`}
+                          align="end"
+                          width={240}
+                          lines={actionLines}
+                        >
+                          {() => <Icon name="moreVertical" size={15} />}
+                        </ActionMenu>
                       </div>
                     </td>
                   </tr>
@@ -389,8 +534,11 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
       <Modal open={createAppOpen} title={t("apps.createTitle")} onClose={() => setCreateAppOpen(false)}>
         <form class="stack" onSubmit={handleCreateApp}>
           <div class="field">
-            <label class="field-label">{t("apps.appName")}</label>
+            <label class="field-label" for={`${baseId}-app-name`}>
+              {t("apps.appName")}
+            </label>
             <input
+              id={`${baseId}-app-name`}
               class="input mono"
               required
               placeholder="api-web"
@@ -402,63 +550,61 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
 
           {allEnvs.length > 0 && (
             <div class="field">
-              <label class="field-label">{t("apps.selectEnv")}</label>
-              <select
-                class="select"
+              <label id={`${baseId}-env-lbl`} class="field-label">
+                {t("apps.selectEnv")}
+              </label>
+              <SelectMenu
+                id={`${baseId}-env`}
                 value={envId}
-                onChange={(e) => setEnvId((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("common.none")}</option>
-                {allEnvs.map((env) => (
-                  <option key={env.id} value={String(env.id)}>
-                    {env.projectName} / {env.name}
-                  </option>
-                ))}
-              </select>
+                options={createEnvOptions}
+                onChange={setEnvId}
+                ariaLabelledBy={`${baseId}-env-lbl`}
+                searchable={createEnvOptions.length >= 8}
+              />
             </div>
           )}
 
           <div class="grid-2">
             <div class="field">
-              <label class="field-label">{t("apps.sourceType")}</label>
-              <select
-                class="select"
+              <label id={`${baseId}-source-lbl`} class="field-label">
+                {t("apps.sourceType")}
+              </label>
+              <SelectMenu
+                id={`${baseId}-source`}
                 value={sourceType}
-                onChange={(e) => {
-                  const val = (e.target as HTMLSelectElement).value as "git" | "image" | "compose";
-                  setSourceType(val);
-                  if (val === "image") setBuildPack("image");
-                  else if (val === "compose") setBuildPack("compose");
+                options={sourceTypeOptions}
+                onChange={(val) => {
+                  const next = val as "git" | "image" | "compose";
+                  setSourceType(next);
+                  if (next === "image") setBuildPack("image");
+                  else if (next === "compose") setBuildPack("compose");
                   else if (buildPack === "image" || buildPack === "compose") setBuildPack("auto");
                 }}
-              >
-                <option value="git">{t("apps.sourceGit")}</option>
-                <option value="image">{t("apps.sourceImage")}</option>
-                <option value="compose">{t("apps.sourceCompose")}</option>
-              </select>
+                ariaLabelledBy={`${baseId}-source-lbl`}
+              />
             </div>
             <div class="field">
-              <label class="field-label">{t("apps.buildPack")}</label>
-              <select
-                class="select"
+              <label id={`${baseId}-pack-lbl`} class="field-label">
+                {t("apps.buildPack")}
+              </label>
+              <SelectMenu
+                id={`${baseId}-pack`}
                 value={buildPack}
-                onChange={(e) => setBuildPack((e.target as HTMLSelectElement).value as BuildPack)}
-              >
-                <option value="auto">{t("apps.packAuto")}</option>
-                <option value="dockerfile">{t("apps.packDockerfile")}</option>
-                <option value="compose">{t("apps.packCompose")}</option>
-                <option value="railpack">{t("apps.packRailpack")}</option>
-                <option value="static">{t("apps.packStatic")}</option>
-                <option value="image">{t("apps.packImage")}</option>
-              </select>
+                options={buildPackOptions}
+                onChange={(val) => setBuildPack(val as BuildPack)}
+                ariaLabelledBy={`${baseId}-pack-lbl`}
+              />
             </div>
           </div>
 
           {sourceType === "git" ? (
             <>
               <div class="field">
-                <label class="field-label">{t("apps.gitUrl")}</label>
+                <label class="field-label" for={`${baseId}-git-url`}>
+                  {t("apps.gitUrl")}
+                </label>
                 <input
+                  id={`${baseId}-git-url`}
                   class="input mono"
                   required
                   placeholder="https://github.com/org/repo"
@@ -468,16 +614,22 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label">{t("apps.gitRef")}</label>
+                  <label class="field-label" for={`${baseId}-git-ref`}>
+                    {t("apps.gitRef")}
+                  </label>
                   <input
+                    id={`${baseId}-git-ref`}
                     class="input mono"
                     value={gitRef}
                     onInput={(e) => setGitRef((e.target as HTMLInputElement).value)}
                   />
                 </div>
                 <div class="field">
-                  <label class="field-label">{t("apps.gitToken")}</label>
+                  <label class="field-label" for={`${baseId}-git-token`}>
+                    {t("apps.gitToken")}
+                  </label>
                   <input
+                    id={`${baseId}-git-token`}
                     class="input mono"
                     type="password"
                     value={gitToken}
@@ -485,19 +637,20 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
                   />
                 </div>
               </div>
-              <label class="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={autoDeploy}
-                  onChange={(e) => setAutoDeploy((e.target as HTMLInputElement).checked)}
-                />
-                <span>{t("apps.autoDeploy")}</span>
-              </label>
+              <Toggle
+                id={`${baseId}-auto-deploy`}
+                checked={autoDeploy}
+                onChange={setAutoDeploy}
+                label={t("apps.autoDeploy")}
+              />
             </>
           ) : sourceType === "image" ? (
             <div class="field">
-              <label class="field-label">{t("apps.imageRef")}</label>
+              <label class="field-label" for={`${baseId}-image-ref`}>
+                {t("apps.imageRef")}
+              </label>
               <input
+                id={`${baseId}-image-ref`}
                 class="input mono"
                 required
                 placeholder="nginx:alpine"
@@ -509,8 +662,11 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
 
           {(buildPack === "compose" || sourceType === "compose") && (
             <div class="field">
-              <label class="field-label">{t("appGeneral.composeYaml")}</label>
+              <label class="field-label" for={`${baseId}-compose-yaml`}>
+                {t("appGeneral.composeYaml")}
+              </label>
               <textarea
+                id={`${baseId}-compose-yaml`}
                 class="textarea mono"
                 value={composeYaml}
                 onInput={(e) => setComposeYaml((e.target as HTMLTextAreaElement).value)}
@@ -520,9 +676,12 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
 
           <div class="grid-2">
             <div class="field">
-              <label class="field-label">{t("apps.port")}</label>
+              <label class="field-label" for={`${baseId}-port`}>
+                {t("apps.port")}
+              </label>
               <input
-                class="input mono"
+                id={`${baseId}-port`}
+                class="input mono tabular-nums"
                 type="number"
                 min={1}
                 max={65535}
@@ -532,8 +691,11 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
               />
             </div>
             <div class="field">
-              <label class="field-label">{t("apps.domain")}</label>
+              <label class="field-label" for={`${baseId}-domain`}>
+                {t("apps.domain")}
+              </label>
               <input
+                id={`${baseId}-domain`}
                 class="input mono"
                 placeholder={t("appDomains.domainPlaceholder")}
                 value={domain}
@@ -544,31 +706,27 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
 
           {nodes.length > 0 && (
             <div class="field">
-              <label class="field-label">{t("appGeneral.executionNode")}</label>
-              <select
-                class="select"
+              <label id={`${baseId}-node-lbl`} class="field-label">
+                {t("appGeneral.executionNode")}
+              </label>
+              <SelectMenu
+                id={`${baseId}-node`}
                 value={nodeId}
-                onChange={(e) => setNodeId((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">{t("appGeneral.localNode")}</option>
-                {nodes.map((n) => (
-                  <option key={n.id} value={String(n.id)}>
-                    {n.name} ({n.role})
-                  </option>
-                ))}
-              </select>
+                options={nodeOptions}
+                onChange={setNodeId}
+                ariaLabelledBy={`${baseId}-node-lbl`}
+                searchable={nodeOptions.length >= 8}
+              />
             </div>
           )}
 
           {sourceType === "git" && (
-            <label class="checkbox-row">
-              <input
-                type="checkbox"
-                checked={prPreviews}
-                onChange={(e) => setPrPreviews((e.target as HTMLInputElement).checked)}
-              />
-              <span>{t("appGeneral.prPreviews")}</span>
-            </label>
+            <Toggle
+              id={`${baseId}-pr-previews`}
+              checked={prPreviews}
+              onChange={setPrPreviews}
+              label={t("appGeneral.prPreviews")}
+            />
           )}
 
           <div class="row" style={{ justifyContent: "flex-end", marginTop: "8px" }}>
@@ -585,8 +743,11 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
       <Modal open={createProjOpen} title={t("apps.createProjectTitle")} onClose={() => setCreateProjOpen(false)}>
         <form class="stack" onSubmit={handleCreateProject}>
           <div class="field">
-            <label class="field-label">{t("apps.projectName")}</label>
+            <label class="field-label" for={`${baseId}-proj-name`}>
+              {t("apps.projectName")}
+            </label>
             <input
+              id={`${baseId}-proj-name`}
               class="input"
               required
               value={projName}
@@ -594,8 +755,11 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
             />
           </div>
           <div class="field">
-            <label class="field-label">{t("apps.projectDesc")}</label>
+            <label class="field-label" for={`${baseId}-proj-desc`}>
+              {t("apps.projectDesc")}
+            </label>
             <input
+              id={`${baseId}-proj-desc`}
               class="input"
               value={projDesc}
               onInput={(e) => setProjDesc((e.target as HTMLInputElement).value)}
@@ -615,22 +779,24 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
       <Modal open={createEnvOpen} title={t("apps.createEnvTitle")} onClose={() => setCreateEnvOpen(false)}>
         <form class="stack" onSubmit={handleCreateEnv}>
           <div class="field">
-            <label class="field-label">{t("apps.selectProject")}</label>
-            <select
-              class="select"
+            <label id={`${baseId}-new-env-proj-lbl`} class="field-label">
+              {t("apps.selectProject")}
+            </label>
+            <SelectMenu
+              id={`${baseId}-new-env-proj`}
               value={newEnvProjId}
-              onChange={(e) => setNewEnvProjId((e.target as HTMLSelectElement).value)}
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={String(p.id)}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              options={newEnvProjOptions}
+              onChange={setNewEnvProjId}
+              ariaLabelledBy={`${baseId}-new-env-proj-lbl`}
+              searchable={newEnvProjOptions.length >= 8}
+            />
           </div>
           <div class="field">
-            <label class="field-label">{t("apps.envName")}</label>
+            <label class="field-label" for={`${baseId}-new-env-name`}>
+              {t("apps.envName")}
+            </label>
             <input
+              id={`${baseId}-new-env-name`}
               class="input"
               required
               value={newEnvName}
@@ -646,6 +812,37 @@ export function AppsPage({ onNavigate }: { onNavigate: (path: string) => void })
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        title={t("common.delete")}
+        onClose={() => !deleting && setDeleteTarget(null)}
+      >
+        <div class="stack">
+          <p style={{ margin: 0 }}>
+            {t("apps.deleteConfirm", { name: deleteTarget?.name || "" })}
+          </p>
+          <div class="row" style={{ justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              class="btn"
+              disabled={deleting}
+              onClick={() => setDeleteTarget(null)}
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={deleting}
+              onClick={() => void handleDeleteApp()}
+            >
+              <Icon name="trash" size={14} />
+              <span>{t("common.delete")}</span>
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

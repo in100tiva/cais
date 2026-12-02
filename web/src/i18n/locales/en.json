@@ -39,6 +39,9 @@
   "common.deleted": "Record deleted",
   "common.updated": "Record updated",
   "common.confirmDelete": "Are you sure you want to delete {{name}}?",
+  "common.filterOptions": "Filter options...",
+  "common.noOptions": "No options match this filter.",
+  "common.selectPlaceholder": "Select...",
 
   "auth.tagline": "Your apps dock safely.",
   "auth.subtitle": "Self-hosted PaaS in a single Rust binary over Docker, SQLite, and automatic TLS.",
