@@ -133,11 +133,20 @@ export function deployTerminal(status: string): boolean {
   return status === "succeeded" || status === "failed" || status === "cancelled";
 }
 
+/**
+ * Instante em ms. O banco grava `AAAA-MM-DD HH:MM:SS` em UTC e sem fuso; o navegador leria como
+ * hora local (no Brasil, 3 h de diferença). Esse formato vira UTC; ISO com fuso passa direto.
+ */
+export function instante(texto: string): number {
+  const doBanco = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(texto);
+  return Date.parse(doBanco ? `${texto.replace(" ", "T")}Z` : texto);
+}
+
 /** "há 3 dias", "ontem", "agora": usa Intl.RelativeTimeFormat no idioma da tela. */
 export function tempoRelativo(iso: string, agoraMs: number, locale: string): string {
-  const instante = Date.parse(iso);
-  if (Number.isNaN(instante)) return "";
-  const diffSeg = (instante - agoraMs) / 1000;
+  const instante_ = instante(iso);
+  if (Number.isNaN(instante_)) return "";
+  const diffSeg = (instante_ - agoraMs) / 1000;
   const formato = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
   const unidades: [Intl.RelativeTimeFormatUnit, number][] = [
     ["year", 31536000],

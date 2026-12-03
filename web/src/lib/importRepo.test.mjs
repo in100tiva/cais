@@ -8,6 +8,7 @@ import {
   chaveRotuloFramework,
   deployTerminal,
   faseDoDeploy,
+  instante,
   normalizarNomeApp,
   parsearEnv,
   refValida,
@@ -239,5 +240,14 @@ describe("acharRepo", () => {
     assert.equal(acharRepo(lista, "outro/repo"), null);
     assert.equal(acharRepo([], "dono/api"), null);
     assert.equal(acharRepo(lista, "  "), null);
+  });
+});
+
+describe("instante", () => {
+  it("data do banco sem fuso é UTC; ISO com fuso passa direto", () => {
+    assert.equal(instante("2026-12-03 13:37:28"), Date.UTC(2026, 11, 3, 13, 37, 28));
+    assert.equal(instante("2026-12-03T13:37:28Z"), Date.UTC(2026, 11, 3, 13, 37, 28));
+    assert.equal(instante("2026-12-03T10:37:28-03:00"), Date.UTC(2026, 11, 3, 13, 37, 28));
+    assert.ok(Number.isNaN(instante("ontem")));
   });
 });
