@@ -81,6 +81,11 @@ describe("refValida", () => {
 });
 
 describe("parsearEnv", () => {
+  it("comentário no fim da linha não entra no valor", () => {
+    const { entradas } = parsearEnv(`A=1 # um\nB="x # y" # dois\nC=senha#forte\nD='it"s'\nE=`);
+    assert.deepEqual(entradas.map((e) => e.valor), ["1", "x # y", "senha#forte", 'it"s', ""]);
+  });
+
   it("lê KEY=VALUE, ignora vazio e comentário, remove export e aspas", () => {
     const texto = [
       "# comentário",
@@ -200,6 +205,8 @@ describe("dirRaizValido", () => {
 
   it("rejeita barra inicial, .. e caracteres fora da lista", () => {
     assert.equal(dirRaizValido("/etc"), false);
+    assert.equal(dirRaizValido("/"), false);
+    assert.equal(dirRaizValido("///"), false);
     assert.equal(dirRaizValido("a/../b"), false);
     assert.equal(dirRaizValido("a//b"), false);
     assert.equal(dirRaizValido("a b"), false);

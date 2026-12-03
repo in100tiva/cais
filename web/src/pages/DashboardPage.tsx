@@ -119,7 +119,7 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Ele
             <span>{t("common.refresh")}</span>
           </button>
           {canCreateApp && (
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => onNavigate("/apps")}>
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => onNavigate("/apps?novo=1")}>
               <Icon name="plus" size={14} />
               <span>{t("dashboard.newApp")}</span>
             </button>
@@ -264,7 +264,7 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Ele
         </p>
         <div class="row">
           {canCreateApp && (
-            <button type="button" class="btn btn-sm" onClick={() => onNavigate("/apps")}>
+            <button type="button" class="btn btn-sm" onClick={() => onNavigate("/apps?novo=1")}>
               <Icon name="plus" size={14} />
               <span>{t("dashboard.newApp")}</span>
             </button>

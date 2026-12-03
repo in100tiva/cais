@@ -9,6 +9,7 @@ import {
 } from "../components/dropdown";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
+import { ImportAppModal } from "../components/import/ImportAppModal";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { Toggle } from "../components/Toggle";
@@ -39,6 +40,8 @@ export function AppsPage({
   const [loading, setLoading] = useState(true);
 
   const [createAppOpen, setCreateAppOpen] = useState(false);
+  // `/apps?novo=1` (botão da Visão Geral) abre direto no import.
+  const [importOpen, setImportOpen] = useState(() => new URLSearchParams(window.location.search).has("novo"));
   const [createProjOpen, setCreateProjOpen] = useState(false);
   const [createEnvOpen, setCreateEnvOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AppView | null>(null);
@@ -340,7 +343,7 @@ export function AppsPage({
             </button>
           )}
           {canCreateApp && (
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateAppOpen(true)}>
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => setImportOpen(true)}>
               <Icon name="plus" size={14} />
               <span>{t("apps.newApp")}</span>
             </button>
@@ -397,7 +400,7 @@ export function AppsPage({
           <h3>{loading ? t("common.loading") : t("apps.emptyTitle")}</h3>
           {!loading && <p>{t("apps.emptyDesc")}</p>}
           {!loading && canCreateApp && (
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => setCreateAppOpen(true)}>
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => setImportOpen(true)}>
               <Icon name="plus" size={14} />
               <span>{t("apps.newApp")}</span>
             </button>
@@ -562,6 +565,20 @@ export function AppsPage({
           </table>
         </div>
       )}
+
+      <ImportAppModal
+        open={importOpen}
+        onClose={() => {
+          setImportOpen(false);
+          // Sem isto, recarregar a página reabriria o import.
+          if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
+        }}
+        onNavigate={onNavigate}
+        onManual={() => {
+          setImportOpen(false);
+          setCreateAppOpen(true);
+        }}
+      />
 
       <Modal open={createAppOpen} title={t("apps.createTitle")} onClose={() => setCreateAppOpen(false)}>
         <form class="stack" onSubmit={handleCreateApp}>
