@@ -64,10 +64,11 @@ export function parsearEnv(texto: string): { entradas: LinhaEnv[]; invalidas: nu
       return;
     }
     const chave = semExport.slice(0, igual).trim();
-    const bruto = semExport.slice(igual + 1).trim();
+    const cru = semExport.slice(igual + 1);
+    const bruto = cru.trim();
     // Comentário no fim da linha sai; "#" colado ao texto ou dentro de aspas é parte do valor.
     const citado = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(bruto);
-    const valor = citado ? citado[2] : bruto.replace(/\s+#.*$/, "");
+    const valor = citado ? citado[2] : cru.replace(/\s+#.*$/, "").trim();
     if (!chaveEnvValida(chave)) {
       invalidas.push(indice + 1);
       return;

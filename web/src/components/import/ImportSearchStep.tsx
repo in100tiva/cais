@@ -90,7 +90,7 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (repos.length === 0) return;
+    if (carregando || repos.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setAtivo((i) => Math.min(i + 1, repos.length - 1));
@@ -140,7 +140,7 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
 
       {carregando ? (
         <p class="muted">{t("import.search.loading")}</p>
-      ) : repos.length === 0 ? (
+      ) : erro ? null : repos.length === 0 ? (
         <div>
           <p>{t("import.search.empty")}</p>
           <p class="muted">{t("import.search.emptyDesc")}</p>
