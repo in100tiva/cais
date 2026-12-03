@@ -23,7 +23,8 @@ export function DeleteAppDialog({
   useEffect(() => {
     if (open) setDigitado("");
   }, [open]);
-  const confere = digitado.trim() === name;
+  // Nome vazio nunca confere: sem alvo, o botão fica desligado.
+  const confere = name !== "" && digitado.trim() === name;
 
   return (
     <Modal open={open} title={t("apps.deleteTitle")} onClose={() => !deleting && onCancel()}>
