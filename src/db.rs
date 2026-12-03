@@ -4861,11 +4861,59 @@ impl Db {
         Ok(out)
     }
 
-    /// Dá `<app>.<base>` a todo app que ainda não tem (preview de PR fica de fora): os apps criados
-    /// antes de a base existir também ganham o endereço padrão, como na Vercel. Devolve quantos ganharam.
-    pub fn backfill_auto_app_domains(&self) -> R<usize> {
+    /// Grava o domínio base e acerta os domínios automáticos numa transação só: cada `<app>.<antiga>`
+    /// vira `<app>.<nova>` na mesma linha (mantém principal, senha, redirect e manutenção) e todo app
+    /// sem o automático (preview de PR fica de fora) ganha `<app>.<nova>`, inclusive os criados antes
+    /// de a base existir, como na Vercel. Base vazia, ou nome novo já ocupado, apaga o antigo.
+    /// Devolve (antigos trocados ou removidos, apps que ganharam).
+    /// simplificação: automático é reconhecido pelo nome `<app>.<base>`; um domínio igual cadastrado à
+    /// mão também é trocado. Se isso incomodar, marcar a linha (`app_domains.auto`) na criação.
+    pub fn set_apps_base_domain(&self, base: &str) -> R<(usize, usize)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let antiga: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = ?1", [APPS_BASE_DOMAIN_KEY], |r| r.get(0))
+            .optional()?;
+        let mut trocados = 0;
+        if let Some(antiga) = antiga.filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(base)) {
+            let velhos: Vec<(i64, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT d.id, a.name FROM app_domains d JOIN apps a ON a.id = d.app_id
+                     WHERE lower(d.domain) = lower(a.name || '.' || ?1)",
+                )?;
+                st.query_map([&antiga], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+            };
+            for (dominio_id, nome) in velhos {
+                let novo = format!("{nome}.{base}");
+                let livre = !base.is_empty()
+                    && crate::deploy::validate_domain(&novo).is_ok()
+                    && !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM apps WHERE lower(domain) = lower(?1))
+                            OR EXISTS(SELECT 1 FROM app_domains WHERE lower(domain) = lower(?1))
+                            OR EXISTS(SELECT 1 FROM settings WHERE key = 'hook_domain' AND lower(value) = lower(?1))",
+                        [&novo],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                if livre {
+                    tx.execute("UPDATE app_domains SET domain = ?1 WHERE id = ?2", params![novo, dominio_id])?;
+                } else {
+                    tx.execute("DELETE FROM app_domains WHERE id = ?1", [dominio_id])?;
+                    if !base.is_empty() {
+                        log!("cais: {novo} já está em uso; o domínio automático antigo de {nome} saiu sem substituto");
+                    }
+                }
+                trocados += 1;
+            }
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![APPS_BASE_DOMAIN_KEY, base],
+        )?;
+        if base.is_empty() {
+            tx.commit()?;
+            return Ok((trocados, 0));
+        }
         let apps: Vec<(i64, String)> = {
             let mut st = tx.prepare(
                 "SELECT id, name FROM apps
@@ -4886,7 +4934,7 @@ impl Db {
             }
         }
         tx.commit()?;
-        Ok(ganharam)
+        Ok((trocados, ganharam))
     }
 
     pub fn pr_preview_by_preview_app(&self, preview_app_id: i64) -> R<Option<PrPreview>> {

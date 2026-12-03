@@ -788,11 +788,10 @@ async fn put_settings(
         PatchField::Value(ref aud) => ctx.db.set_setting("cf_access_aud", aud.trim())?,
     }
     if let Some(base) = apps_base {
-        ctx.db.set_setting(APPS_BASE_DOMAIN_KEY, base)?;
-        if !base.is_empty() {
-            let n = ctx.db.backfill_auto_app_domains()?;
-            log!("cais: domínio base {base}: {n} app(s) existente(s) ganharam o domínio automático");
-        }
+        let (trocados, ganharam) = ctx.db.set_apps_base_domain(base)?;
+        log!(
+            "cais: domínio base {base:?}: {trocados} automático(s) antigo(s) trocado(s) ou removido(s), {ganharam} app(s) ganharam o novo"
+        );
     }
     if let Some(Extension(p)) = principal {
         let _ = ctx.db.record_audit(&p.actor, "settings.update", "settings", "", None);
@@ -5668,6 +5667,99 @@ GlvqZdKBzKerbVBRqaVezOeV
         let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
         assert!(v.as_array().unwrap().iter().all(|d| d["is_default"] != json!(true)));
+    }
+
+    #[tokio::test]
+    async fn trocar_a_base_troca_o_dominio_automatico_e_mantem_o_proprio() {
+        let (addr, _, _tx) = spawn_api().await;
+        let put_base = |base: serde_json::Value| async move {
+            let (s, v) =
+                req_json(addr, "PUT", "/api/settings", Some(ADMIN_TOKEN), Some(json!({ "apps_base_domain": base })))
+                    .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        };
+        let dominios = |id: i64| async move {
+            let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let mut d: Vec<String> =
+                v.as_array().unwrap().iter().map(|d| d["domain"].as_str().unwrap().to_string()).collect();
+            d.sort();
+            d
+        };
+        put_base(json!("antiga.com")).await;
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "site", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            &format!("/api/apps/{id}/domains"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "domain": "loja.cliente.com.br" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br", "site.antiga.com"]);
+        // O automático vira o principal e ganha senha: a troca da base não pode perder nenhum dos dois.
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            &format!("/api/apps/{id}/domains"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "domain": "site.antiga.com", "is_primary": true, "basic_auth_user": "eu", "basic_auth_password": "segredo" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+
+        put_base(json!("nova.com")).await;
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br", "site.nova.com"]);
+        let (_, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
+        let novo = v.as_array().unwrap().iter().find(|d| d["domain"] == json!("site.nova.com")).unwrap();
+        assert_eq!((novo["is_primary"].clone(), novo["has_basic_auth"].clone()), (json!(true), json!(true)), "{novo}");
+        let (s, _) = req_raw(addr, "GET", "/tls/ask?domain=site.antiga.com", &[], &[]).await;
+        assert_ne!(s, StatusCode::OK, "o endereço da base antiga não pode mais ganhar certificado");
+
+        // Gravar a mesma base de novo não apaga nada; base vazia só remove o automático.
+        put_base(json!("nova.com")).await;
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br", "site.nova.com"]);
+        put_base(json!(null)).await;
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br"]);
+    }
+
+    #[tokio::test]
+    async fn trocar_a_base_com_o_nome_novo_ocupado_so_remove_o_antigo() {
+        let (addr, _, _tx) = spawn_api().await;
+        let (s, v) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "apps_base_domain": "antiga.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let mut ids = Vec::new();
+        for corpo in [
+            json!({ "name": "site", "image": "nginx", "port": 80 }),
+            json!({ "name": "outro", "image": "nginx", "port": 80, "domain": "site.nova.com" }),
+        ] {
+            let (s, v) = req_json(addr, "POST", "/api/apps", Some(ADMIN_TOKEN), Some(corpo)).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            ids.push(v["id"].as_i64().unwrap());
+        }
+        let (s, v) =
+            req_json(addr, "PUT", "/api/settings", Some(ADMIN_TOKEN), Some(json!({ "apps_base_domain": "nova.com" })))
+                .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, v) = req_json(addr, "GET", &format!("/api/apps/{}/domains", ids[0]), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(v, json!([]), "site.nova.com já é de outro app: o antigo sai sem substituto");
     }
 
     #[tokio::test]
