@@ -789,6 +789,10 @@ async fn put_settings(
     }
     if let Some(base) = apps_base {
         ctx.db.set_setting(APPS_BASE_DOMAIN_KEY, base)?;
+        if !base.is_empty() {
+            let n = ctx.db.backfill_auto_app_domains()?;
+            log!("cais: domínio base {base}: {n} app(s) existente(s) ganharam o domínio automático");
+        }
     }
     if let Some(Extension(p)) = principal {
         let _ = ctx.db.record_audit(&p.actor, "settings.update", "settings", "", None);
@@ -5298,6 +5302,41 @@ fn router_with_oauth_override(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn base_nova_da_dominio_aos_apps_que_ja_existiam_menos_preview() {
+        let (addr, ctx, _tx) = spawn_api().await;
+        let cria = |name: &'static str| async move {
+            let (s, v) = req_json(
+                addr,
+                "POST",
+                "/api/apps",
+                Some(ADMIN_TOKEN),
+                Some(json!({ "name": name, "image": "nginx", "port": 80 })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            v["id"].as_i64().unwrap()
+        };
+        let lp = cria("lp").await;
+        let preview = cria("lp-pr-7").await;
+        ctx.db.upsert_pr_preview(lp, 7, "b", "abc", false, None, None, Some(preview), "running").unwrap();
+
+        for _ in 0..2 {
+            let (s, v) = req_json(
+                addr,
+                "PUT",
+                "/api/settings",
+                Some(ADMIN_TOKEN),
+                Some(json!({ "apps_base_domain": "apps.exemplo.com" })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+        let dominios = |id: i64| ctx.db.app_domains(id).unwrap().into_iter().map(|d| d.domain).collect::<Vec<_>>();
+        assert_eq!(dominios(lp), vec!["lp.apps.exemplo.com".to_string()], "gravar 2 vezes não duplica");
+        assert!(dominios(preview).is_empty(), "preview de PR não ganha domínio automático");
+    }
 
     #[test]
     fn api_base_exige_host_exato_sem_usuario() {

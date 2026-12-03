@@ -1213,6 +1213,14 @@ fn insert_auto_app_domain(tx: &rusqlite::Transaction<'_>, app_id: i64, app_name:
         .filter(|s: &String| !s.is_empty());
     let Some(base) = base else { return Ok(()) };
     let domain = format!("{app_name}.{base}");
+    let ja_tem: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_domains WHERE app_id = ?1 AND lower(domain) = lower(?2))",
+        params![app_id, domain],
+        |r| r.get(0),
+    )?;
+    if ja_tem {
+        return Ok(());
+    }
     if let Err(e) = crate::deploy::validate_domain(&domain) {
         log!("cais: domínio automático de {app_name} não criado: {e}");
         return Ok(());
@@ -4851,6 +4859,34 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Dá `<app>.<base>` a todo app que ainda não tem (preview de PR fica de fora): os apps criados
+    /// antes de a base existir também ganham o endereço padrão, como na Vercel. Devolve quantos ganharam.
+    pub fn backfill_auto_app_domains(&self) -> R<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let apps: Vec<(i64, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, name FROM apps
+                 WHERE id NOT IN (SELECT preview_app_id FROM pr_previews WHERE preview_app_id IS NOT NULL)
+                 ORDER BY id",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let contar = |id: i64| -> R<i64> {
+            tx.query_row("SELECT COUNT(*) FROM app_domains WHERE app_id = ?1", [id], |r| r.get(0))
+        };
+        let mut ganharam = 0;
+        for (id, name) in apps {
+            let antes = contar(id)?;
+            insert_auto_app_domain(&tx, id, &name)?;
+            if contar(id)? > antes {
+                ganharam += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(ganharam)
     }
 
     pub fn pr_preview_by_preview_app(&self, preview_app_id: i64) -> R<Option<PrPreview>> {
