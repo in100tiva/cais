@@ -145,6 +145,7 @@
   "apps.port": "Port interne du conteneur",
   "apps.hostPort": "Port fixe sur l'hôte (optionnel)",
   "apps.domain": "Domaine principal (optionnel)",
+  "apps.domainColumn": "Domaine",
   "apps.deployNow": "Déployer",
   "apps.deployQueued": "Déploiement #{{id}} en file d'attente",
   "apps.start": "Démarrer",

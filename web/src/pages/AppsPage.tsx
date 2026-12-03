@@ -142,7 +142,7 @@ export function AppsPage({
       const hit =
         a.name.toLowerCase().includes(q) ||
         a.source.toLowerCase().includes(q) ||
-        (a.domain || "").toLowerCase().includes(q);
+        (a.primary_domain || "").toLowerCase().includes(q);
       if (!hit) return false;
     }
     return true;
@@ -419,7 +419,7 @@ export function AppsPage({
               <tr>
                 <th>{t("common.name")}</th>
                 <th>{t("apps.sourceType")}</th>
-                <th>{t("apps.domain")}</th>
+                <th>{t("apps.domainColumn")}</th>
                 <th>{t("common.status")}</th>
                 <th style={{ textAlign: "right" }}>{t("common.actions")}</th>
               </tr>
@@ -476,16 +476,16 @@ export function AppsPage({
                   );
                 }
 
-                if (app.domain) {
+                if (app.primary_domain) {
                   actionLines.push(
                     { kind: "separator", id: `sep-url-${app.id}` },
                     {
                       id: "open-url",
-                      label: app.domain,
-                      hint: `https://${app.domain}`,
+                      label: app.primary_domain,
+                      hint: `https://${app.primary_domain}`,
                       icon: <Icon name="external" size={14} />,
                       onSelect: () =>
-                        window.open(`https://${app.domain}`, "_blank", "noopener,noreferrer"),
+                        window.open(`https://${app.primary_domain}`, "_blank", "noopener,noreferrer"),
                     },
                   );
                 }
@@ -535,9 +535,9 @@ export function AppsPage({
                       {app.git_ref ? ` (${app.git_ref})` : ""}
                     </td>
                     <td class="mono" style={{ fontSize: "12.5px" }}>
-                      {app.domain ? (
-                        <a href={`https://${app.domain}`} target="_blank" rel="noopener noreferrer">
-                          {app.domain}
+                      {app.primary_domain ? (
+                        <a href={`https://${app.primary_domain}`} target="_blank" rel="noopener noreferrer">
+                          {app.primary_domain}
                         </a>
                       ) : (
                         <span class="muted">{t("common.none")}</span>

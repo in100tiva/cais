@@ -536,19 +536,23 @@ struct AppView {
     build_secret_keys: Vec<String>,
     has_git_token: bool,
     latest_deployment_id: Option<i64>,
+    /// Domínio para abrir o app: o principal de `app_domains`; sem nenhum, o campo antigo `apps.domain`.
+    primary_domain: Option<String>,
 }
 
-fn view_with_latest(app: App, latest_deployment_id: Option<i64>) -> AppView {
+fn view_with_latest(app: App, latest_deployment_id: Option<i64>, dominio: Option<String>) -> AppView {
+    let primary_domain = dominio.or_else(|| app.domain.clone());
     let env_keys = app.env.keys().cloned().collect();
     let build_env_keys = app.build_env.keys().cloned().collect();
     let build_secret_keys = app.build_secrets.keys().cloned().collect();
     let has_git_token = app.git_token.is_some();
-    AppView { app, env_keys, build_env_keys, build_secret_keys, has_git_token, latest_deployment_id }
+    AppView { app, env_keys, build_env_keys, build_secret_keys, has_git_token, latest_deployment_id, primary_domain }
 }
 
 fn view_app(db: &Db, app: App) -> Result<AppView, ApiError> {
     let latest = db.latest_deployment_id(app.id)?;
-    Ok(view_with_latest(app, latest))
+    let dominio = db.app_domains(app.id)?.into_iter().next().map(|d| d.domain);
+    Ok(view_with_latest(app, latest, dominio))
 }
 
 fn validate_merged_app(app: &App) -> Result<(), String> {
@@ -1267,13 +1271,14 @@ async fn patch_app_env(
 
 async fn list_apps(State(ctx): State<Ctx>) -> Result<Json<Vec<AppView>>, ApiError> {
     let latest = ctx.db.latest_deployment_ids()?;
+    let mut dominios = ctx.db.primary_domains()?;
     Ok(Json(
         ctx.db
             .apps()?
             .into_iter()
             .map(|a| {
                 let id = a.id;
-                view_with_latest(a, latest.get(&id).copied())
+                view_with_latest(a, latest.get(&id).copied(), dominios.remove(&id))
             })
             .collect(),
     ))
@@ -5667,6 +5672,45 @@ GlvqZdKBzKerbVBRqaVezOeV
         let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
         assert!(v.as_array().unwrap().iter().all(|d| d["is_default"] != json!(true)));
+    }
+
+    #[tokio::test]
+    async fn lista_e_detalhe_mostram_o_dominio_principal_do_app() {
+        let (addr, _, _tx) = spawn_api().await;
+        let (s, v) =
+            req_json(addr, "POST", "/api/apps", Some(ADMIN_TOKEN), Some(json!({ "name": "sem", "image": "nginx" })))
+                .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["primary_domain"].is_null(), "sem domínio nenhum: {v}");
+        let (s, v) =
+            req_json(addr, "PUT", "/api/settings", Some(ADMIN_TOKEN), Some(json!({ "apps_base_domain": "base.com" })))
+                .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, v) =
+            req_json(addr, "POST", "/api/apps", Some(ADMIN_TOKEN), Some(json!({ "name": "site", "image": "nginx" })))
+                .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        assert_eq!(v["primary_domain"], "site.base.com", "{v}");
+        // O domínio próprio marcado como principal passa na frente do automático.
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            &format!("/api/apps/{id}/domains"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "domain": "loja.cliente.com.br", "is_primary": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, v) = req_json(addr, "GET", "/api/apps", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let por_nome =
+            |nome: &str| v.as_array().unwrap().iter().find(|a| a["name"] == nome).unwrap()["primary_domain"].clone();
+        assert_eq!(por_nome("site"), "loja.cliente.com.br");
+        assert_eq!(por_nome("sem"), "sem.base.com", "o app antigo ganhou o automático ao salvar a base");
+        let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["primary_domain"], "loja.cliente.com.br");
     }
 
     #[tokio::test]

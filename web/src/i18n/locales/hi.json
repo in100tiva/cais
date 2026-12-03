@@ -145,6 +145,7 @@
   "apps.port": "कंटेनर आंतरिक पोर्ट",
   "apps.hostPort": "निश्चित होस्ट पोर्ट (वैकल्पिक)",
   "apps.domain": "मुख्य डोमेन (वैकल्पिक)",
+  "apps.domainColumn": "डोमेन",
   "apps.deployNow": "अभी डिप्लॉय करें",
   "apps.deployQueued": "डिप्लॉय #{{id}} कतार में है",
   "apps.start": "शुरू करें",

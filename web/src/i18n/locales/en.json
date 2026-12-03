@@ -145,6 +145,7 @@
   "apps.port": "Container internal port",
   "apps.hostPort": "Fixed host port (optional)",
   "apps.domain": "Primary domain (optional)",
+  "apps.domainColumn": "Domain",
   "apps.deployNow": "Deploy Now",
   "apps.deployQueued": "Deploy #{{id}} queued",
   "apps.start": "Start",
