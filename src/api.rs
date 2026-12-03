@@ -2907,8 +2907,12 @@ async fn check_app_domain(
     // O CNAME aponta ao domínio automático do app; para o próprio domínio automático, ao hook_domain.
     let cname_target =
         auto_app_domain(&ctx, &app.name)?.filter(|t| !t.eq_ignore_ascii_case(&item.domain)).or(hook.clone());
+    // HTTPS só depois do DNS: fora do IP do Cais o resultado não diz nada, e conectar no endereço
+    // que o domínio escolher daria a quem edita domínios uma sonda da rede interna.
     let work = async {
-        tokio::join!(check_dns(&item.domain, hook.as_deref(), cname_target.as_deref()), check_tls(&item.domain))
+        let dns = check_dns(&item.domain, hook.as_deref(), cname_target.as_deref()).await;
+        let tls = if dns.ok { check_tls(&item.domain).await } else { TlsCheck { ok: false, error: None } };
+        (dns, tls)
     };
     let (dns, tls) = tokio::time::timeout(DOMAIN_CHECK_TOTAL_TIMEOUT, work).await.unwrap_or_else(|_| {
         let msg = "tempo esgotado na checagem".to_string();
