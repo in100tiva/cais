@@ -182,7 +182,7 @@ export function AlertsPage({ user }: { user: UserInfo | null }): JSX.Element {
       <div class="page-header">
         <div>
           <div class="kicker">UPTIME · NOTIFY</div>
-          <h1 class="page-title serif-title">{t("alerts.title")}</h1>
+          <h1 class="page-title heading">{t("alerts.title")}</h1>
           <p class="page-subtitle">{t("alerts.subtitle")}</p>
         </div>
         <div class="header-actions">

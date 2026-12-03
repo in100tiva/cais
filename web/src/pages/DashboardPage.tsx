@@ -104,7 +104,7 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Ele
       <div class="page-header">
         <div>
           <p class="kicker">CAIS · HOST &amp; RUNTIME</p>
-          <h1 class="page-title serif-title">{t("dashboard.title")}</h1>
+          <h1 class="page-title heading">{t("dashboard.title")}</h1>
           <p class="page-subtitle">{t("dashboard.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -132,7 +132,7 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Ele
           <div class="row-between" style={{ alignItems: "flex-start" }}>
             <div>
               <p class="kicker">{t("nav.dashboard")}</p>
-              <div class="serif-title" style={{ fontSize: "21px", marginTop: "4px" }}>
+              <div class="heading" style={{ fontSize: "21px", marginTop: "4px" }}>
                 {t("dashboard.cpu")} · {t("dashboard.memory")} · {t("dashboard.disk")}
               </div>
             </div>
@@ -292,7 +292,7 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Ele
         <div class="row-between" style={{ marginBottom: "14px" }}>
           <div>
             <p class="kicker">{t("nav.apps")}</p>
-            <h2 class="card-title serif-title" style={{ margin: "3px 0 0", fontSize: "19px" }}>
+            <h2 class="card-title heading" style={{ margin: "3px 0 0", fontSize: "19px" }}>
               {t("dashboard.recentApps")}
             </h2>
           </div>

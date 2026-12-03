@@ -318,7 +318,7 @@ export function SettingsPage({
         <div class="page-header">
           <div>
             <div class="kicker">RBAC · RESTRICTED</div>
-            <h1 class="page-title serif-title">{t("settings.title")}</h1>
+            <h1 class="page-title heading">{t("settings.title")}</h1>
           </div>
         </div>
         <div class="card stack">
@@ -370,7 +370,7 @@ export function SettingsPage({
       <div class="page-header">
         <div>
           <div class="kicker">INSTANCE · OAUTH · RBAC · AUDIT</div>
-          <h1 class="page-title serif-title">{t("settings.title")}</h1>
+          <h1 class="page-title heading">{t("settings.title")}</h1>
           <p class="page-subtitle">{t("settings.subtitle")}</p>
         </div>
         <div class="header-actions">

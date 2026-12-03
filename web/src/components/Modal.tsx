@@ -1,7 +1,8 @@
 import type { ComponentChildren, JSX } from "preact";
 import { createPortal } from "preact/compat";
-import { useEffect } from "preact/hooks";
+import { useEffect, useRef } from "preact/hooks";
 import { useI18n } from "../i18n";
+import { FOCAVEIS, proximoFoco } from "../lib/focusTrap";
 import { Icon } from "./Icon";
 
 interface ModalProps {
@@ -14,16 +15,39 @@ interface ModalProps {
 export function Modal({ open, title, onClose, children }: ModalProps): JSX.Element | null {
   const { t } = useI18n();
 
+  const caixa = useRef<HTMLDivElement>(null);
+  // Os chamadores passam `onClose` novo a cada render; pelo ref, o efeito só roda ao abrir e fechar.
+  const fechar = useRef(onClose);
+  fechar.current = onClose;
+
   useEffect(() => {
     if (!open) return;
+    const quemAbriu = document.activeElement as HTMLElement | null;
+    const focaveis = () => Array.from(caixa.current?.querySelectorAll<HTMLElement>(FOCAVEIS) ?? []);
+    // Entra no primeiro campo; sem campo, no primeiro botão depois do X; sem nada, no próprio diálogo.
+    const lista = focaveis();
+    (caixa.current?.querySelector<HTMLElement>("input:not([disabled]), textarea:not([disabled])") ?? lista[1] ?? lista[0] ?? caixa.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
       // Respeita Escape já consumido por dropdowns/menus abertos dentro do modal.
       if (e.defaultPrevented) return;
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        fechar.current();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const f = focaveis();
+      const destino = proximoFoco(f.length, f.indexOf(document.activeElement as HTMLElement), e.shiftKey);
+      if (destino === null) return;
+      e.preventDefault();
+      f[destino].focus();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      // Foco volta para quem abriu, se ele ainda estiver na página.
+      if (quemAbriu?.isConnected) quemAbriu.focus();
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -35,7 +59,7 @@ export function Modal({ open, title, onClose, children }: ModalProps): JSX.Eleme
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div class="modal-dialog" role="dialog" aria-modal="true" aria-label={title}>
+      <div ref={caixa} class="modal-dialog" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
         <div class="modal-header">
           <h2 class="modal-title">{title}</h2>
           <button

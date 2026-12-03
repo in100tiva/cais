@@ -8,6 +8,7 @@ import {
   type SelectOption,
 } from "../components/dropdown";
 import { Icon } from "../components/Icon";
+import { DeleteAppDialog } from "../components/DeleteAppDialog";
 import { Modal } from "../components/Modal";
 import { ImportAppModal } from "../components/import/ImportAppModal";
 import { StatusBadge } from "../components/StatusBadge";
@@ -325,7 +326,7 @@ export function AppsPage({
       <div class="page-header">
         <div>
           <p class="kicker">GIT · DOCKER · COMPOSE</p>
-          <h1 class="page-title serif-title">{t("apps.title")}</h1>
+          <h1 class="page-title heading">{t("apps.title")}</h1>
           <p class="page-subtitle">{t("apps.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -864,36 +865,13 @@ export function AppsPage({
         </form>
       </Modal>
 
-      <Modal
+      <DeleteAppDialog
         open={Boolean(deleteTarget)}
-        title={t("common.delete")}
-        onClose={() => !deleting && setDeleteTarget(null)}
-      >
-        <div class="stack">
-          <p style={{ margin: 0 }}>
-            {t("apps.deleteConfirm", { name: deleteTarget?.name || "" })}
-          </p>
-          <div class="row" style={{ justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              class="btn"
-              disabled={deleting}
-              onClick={() => setDeleteTarget(null)}
-            >
-              {t("common.cancel")}
-            </button>
-            <button
-              type="button"
-              class="btn btn-danger"
-              disabled={deleting}
-              onClick={() => void handleDeleteApp()}
-            >
-              <Icon name="trash" size={14} />
-              <span>{t("common.delete")}</span>
-            </button>
-          </div>
-        </div>
-      </Modal>
+        name={deleteTarget?.name || ""}
+        deleting={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleDeleteApp()}
+      />
     </div>
   );
 }

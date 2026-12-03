@@ -153,7 +153,7 @@ export function TemplatesPage({
       <div class="page-header">
         <div>
           <p class="kicker">1-CLICK STACKS</p>
-          <h1 class="page-title serif-title">{t("templates.title")}</h1>
+          <h1 class="page-title heading">{t("templates.title")}</h1>
           <p class="page-subtitle">{t("templates.subtitle")}</p>
         </div>
         {readOnly && (
@@ -221,7 +221,7 @@ export function TemplatesPage({
                 <div class="row-between" style={{ marginBottom: "8px", alignItems: "flex-start" }}>
                   <div>
                     {tpl.category && <p class="kicker" style={{ marginBottom: "4px" }}>{tpl.category}</p>}
-                    <h3 class="serif-title" style={{ margin: 0, fontSize: "18.5px", lineHeight: 1.2 }}>
+                    <h3 class="heading" style={{ margin: 0, fontSize: "18.5px", lineHeight: 1.2 }}>
                       {tpl.name}
                     </h3>
                   </div>

@@ -3,7 +3,7 @@ import type { JSX } from "preact";
 import { apiFetch, apiJson } from "../api";
 import { ActionMenu, type ActionMenuLine } from "../components/dropdown";
 import { Icon, type IconName } from "../components/Icon";
-import { Modal } from "../components/Modal";
+import { DeleteAppDialog } from "../components/DeleteAppDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
 import { TabDomains } from "../components/app/TabDomains";
@@ -218,7 +218,7 @@ export function AppDetailPage({
             >
               <Icon name="back" size={15} />
             </button>
-            <h1 class="page-title serif-title">{app.name}</h1>
+            <h1 class="page-title heading">{app.name}</h1>
             <StatusBadge tone={tone} label={statusLabel} />
           </div>
           <div class="row muted mono" style={{ fontSize: "12.5px" }}>
@@ -313,34 +313,13 @@ export function AppDetailPage({
         {tab === "tasks" && <TabTasks appId={app.id} canEdit={canUpdate} />}
       </div>
 
-      <Modal
+      <DeleteAppDialog
         open={deleteOpen}
-        title={t("common.delete")}
-        onClose={() => !deleting && setDeleteOpen(false)}
-      >
-        <div class="stack">
-          <p style={{ margin: 0 }}>{t("apps.deleteConfirm", { name: app.name })}</p>
-          <div class="row" style={{ justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              class="btn"
-              disabled={deleting}
-              onClick={() => setDeleteOpen(false)}
-            >
-              {t("common.cancel")}
-            </button>
-            <button
-              type="button"
-              class="btn btn-danger"
-              disabled={deleting}
-              onClick={() => void handleDelete()}
-            >
-              <Icon name="trash" size={14} />
-              <span>{t("common.delete")}</span>
-            </button>
-          </div>
-        </div>
-      </Modal>
+        name={app.name}
+        deleting={deleting}
+        onCancel={() => setDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+      />
     </div>
   );
 }

@@ -145,7 +145,7 @@ export function DatabasesPage({ user }: { user: UserInfo | null }): JSX.Element 
       <div class="page-header">
         <div>
           <div class="kicker">POSTGRES · REDIS · MYSQL · MONGO</div>
-          <h1 class="page-title serif-title">{t("databases.title")}</h1>
+          <h1 class="page-title heading">{t("databases.title")}</h1>
           <p class="page-subtitle">{t("databases.subtitle")}</p>
         </div>
         <div class="header-actions">
