@@ -6,7 +6,7 @@ import { Icon } from "../Icon";
 import { pushToast } from "../Toast";
 import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
-import { limparDominio, wwwDaRaiz } from "../../lib/domains";
+import { dominioValido, limparDominio, wwwDaRaiz } from "../../lib/domains";
 import type { AppDomain } from "../../types";
 import { DomainCard } from "./DomainCard";
 
@@ -66,10 +66,8 @@ export function TabDomains({
         port_override: portOverride.trim() ? Number(portOverride) : null,
       });
       // O redirecionamento escolhido à mão em "Opções avançadas" vence a oferta do www.
-      if (www && comWww && !redirectWww) {
-        await apiJson("POST", `/api/apps/${appId}/domains`, { domain: www, redirect_www: "to_apex" });
-      }
-      pushToast("success", t("common.created"));
+      const criarWww = www && comWww && !redirectWww;
+      // O principal já existe: o formulário limpa antes do www, para uma falha dele não deixar o principal "pendente".
       setDomain("");
       setIsPrimary(false);
       setRedirectWww("");
@@ -77,6 +75,10 @@ export function TabDomains({
       setBasicPass("");
       setMaintenance(false);
       setPortOverride("");
+      if (criarWww) {
+        await apiJson("POST", `/api/apps/${appId}/domains`, { domain: www, redirect_www: "to_apex" });
+      }
+      pushToast("success", t("common.created"));
       void load();
     } catch (err) {
       pushToast("error", (err as Error).message);
@@ -140,9 +142,10 @@ export function TabDomains({
                 required
                 placeholder={t("appDomains.domainPlaceholder")}
                 value={domain}
+                aria-invalid={domain.trim() !== "" && !dominioValido(limpo)}
                 onInput={(e) => setDomain((e.target as HTMLInputElement).value)}
               />
-              <button type="submit" class="btn btn-primary">
+              <button type="submit" class="btn btn-primary" disabled={!dominioValido(limpo)}>
                 <Icon name="plus" size={14} />
                 <span>{t("common.add")}</span>
               </button>
@@ -181,6 +184,7 @@ export function TabDomains({
                   <input
                     id="dominio-usuario"
                     class="input mono"
+                    autocomplete="off"
                     value={basicUser}
                     onInput={(e) => setBasicUser((e.target as HTMLInputElement).value)}
                   />
@@ -191,6 +195,7 @@ export function TabDomains({
                     id="dominio-senha"
                     class="input mono"
                     type="password"
+                    autocomplete="new-password"
                     value={basicPass}
                     onInput={(e) => setBasicPass((e.target as HTMLInputElement).value)}
                   />

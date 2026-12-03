@@ -31,6 +31,17 @@ export function limparDominio(bruto: string): string {
     .replace(/\.$/, "");
 }
 
+// Mesma regra de `tls::valid_name` no backend: minúsculas, com ponto, sem curinga nem porta.
+export function dominioValido(d: string): boolean {
+  const rotulos = d.split(".");
+  return (
+    d.length <= 253 &&
+    rotulos.length > 1 &&
+    /[a-z]/.test(rotulos[rotulos.length - 1]) &&
+    rotulos.every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))
+  );
+}
+
 // Mesma lista de `expected_records` no backend.
 const SEGUNDO_NIVEL = new Set(
   "com net org gov edu co ac adv art blog dev app eco emp eng ind log med odo psi srv tur tv vet wiki".split(" "),
