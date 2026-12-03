@@ -27,7 +27,8 @@ export function TabOverview({
   const { t, locale } = useI18n();
   const deployId = app.latest_deployment_id ?? null;
   const [deploy, setDeploy] = useState<Deployment | null>(null);
-  const [domains, setDomains] = useState<AppDomain[]>([]);
+  // null = ainda não carregou ou falhou: não mostrar "Nenhum domínio" nesse caso.
+  const [domains, setDomains] = useState<AppDomain[] | null>(null);
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
 
@@ -42,19 +43,15 @@ export function TabOverview({
     const pedidoDominios = apiFetch<unknown>(`/api/apps/${app.id}/domains`, {
       signal: controller.signal,
     });
-    Promise.all([pedidoDeploy, pedidoDominios])
-      .then(([dep, res]) => {
-        if (controller.signal.aborted) return;
-        setDeploy(dep);
-        setDomains(extractArray<AppDomain>(res, ["domains"]));
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setErro((err as Error).message);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setCarregando(false);
-      });
+    // Pedidos independentes: a falha de um não esconde o resultado do outro.
+    void Promise.allSettled([pedidoDeploy, pedidoDominios]).then(([dep, dom]) => {
+      if (controller.signal.aborted) return;
+      setDeploy(dep.status === "fulfilled" ? dep.value : null);
+      setDomains(dom.status === "fulfilled" ? extractArray<AppDomain>(dom.value, ["domains"]) : null);
+      const falhas = [dep, dom].flatMap((r) => (r.status === "rejected" ? [(r.reason as Error).message] : []));
+      setErro(falhas.length > 0 ? falhas.join(" · ") : null);
+      setCarregando(false);
+    });
     return () => controller.abort();
   }, [app.id, deployId]);
 
@@ -75,7 +72,8 @@ export function TabOverview({
     }
   };
 
-  const dominioPrincipal = app.primary_domain ?? null;
+  // Lista recém-carregada vence o app em memória (que fica velho depois de editar domínios).
+  const dominioPrincipal = domains?.[0]?.domain ?? app.primary_domain ?? null;
   const commit = deploy?.commit_sha ? deploy.commit_sha.slice(0, 7) : null;
 
   return (
@@ -99,7 +97,9 @@ export function TabOverview({
 
         <div class="overview-field">
           <span class="muted overview-label">{t("overview.domains")}</span>
-          {domains.length > 0 ? (
+          {domains === null ? (
+            <span class="muted">—</span>
+          ) : domains.length > 0 ? (
             <div class="stack">
               {domains.map((d) => (
                 <a
