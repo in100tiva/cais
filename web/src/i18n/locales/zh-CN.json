@@ -145,6 +145,7 @@
   "apps.port": "容器内部端口",
   "apps.hostPort": "宿主机固定端口（可选）",
   "apps.domain": "主域名（可选）",
+  "apps.domainColumn": "域名",
   "apps.deployNow": "立即部署",
   "apps.deployQueued": "部署 #{{id}} 已加入队列",
   "apps.start": "启动",

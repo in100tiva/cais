@@ -2250,6 +2250,19 @@ impl Db {
         self.conn().query_row("SELECT MAX(id) FROM deployments WHERE app_id = ?1", [app_id], |r| r.get(0))
     }
 
+    /// Domínio que abre cada app: o principal de `app_domains`, senão o primeiro cadastrado.
+    pub fn primary_domains(&self) -> R<HashMap<i64, String>> {
+        let conn = self.conn();
+        // Os principais vêm antes de todos os outros: o primeiro de cada app é o que vale.
+        let mut st = conn.prepare("SELECT app_id, domain FROM app_domains ORDER BY is_primary DESC, id ASC")?;
+        let mut mapa = HashMap::new();
+        for linha in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (app_id, dominio) = linha?;
+            mapa.entry(app_id).or_insert(dominio);
+        }
+        Ok(mapa)
+    }
+
     pub fn latest_deployment_ids(&self) -> R<HashMap<i64, i64>> {
         let conn = self.conn();
         let mut st = conn.prepare("SELECT app_id, MAX(id) FROM deployments GROUP BY app_id")?;

@@ -145,6 +145,7 @@
   "apps.port": "Porta interna do container",
   "apps.hostPort": "Porta fixa no host (opcional)",
   "apps.domain": "Domínio principal (opcional)",
+  "apps.domainColumn": "Domínio",
   "apps.deployNow": "Fazer Deploy",
   "apps.deployQueued": "Deploy #{{id}} enfileirado",
   "apps.start": "Iniciar",

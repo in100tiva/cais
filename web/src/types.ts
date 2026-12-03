@@ -127,6 +127,8 @@ export interface AppView {
   host_port?: number | null;
   container?: string | null;
   domain?: string | null;
+  /** Domínio que abre o app (principal de app_domains; sem ele, `domain`). */
+  primary_domain?: string | null;
   upstream?: string | null;
   auto_deploy: boolean;
   health_path: string;
