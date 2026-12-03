@@ -2802,13 +2802,21 @@ const DOMAIN_CHECK_TLS_TIMEOUT: Duration = Duration::from_secs(5);
 const DOMAIN_CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Registros que o cliente cria para `domain` apontar ao Cais.
-/// simplificação: zona = 2 últimos rótulos; em zonas tipo `.com.br` o nome sai errado (`app.exemplo` em vez de `app`), conferir no painel do DNS.
+/// simplificação: sufixo de dois níveis por lista curta (`.com.br`, `.co.uk`); fora dela o nome sai com um rótulo a mais, trocar por Public Suffix List se aparecer.
 fn expected_records(domain: &str, cname_target: Option<&str>, ips: &[Ipv4Addr]) -> Vec<DnsRecord> {
+    const SEGUNDO_NIVEL: &[&str] = &[
+        "com", "net", "org", "gov", "edu", "co", "ac", "adv", "art", "blog", "dev", "app", "eco", "emp", "eng", "ind",
+        "log", "med", "odo", "psi", "srv", "tur", "tv", "vet", "wiki",
+    ];
     let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() <= 2 {
+    let zone = match labels.as_slice() {
+        [.., sl, tl] if labels.len() >= 3 && tl.len() == 2 && SEGUNDO_NIVEL.contains(sl) => 3,
+        _ => 2,
+    };
+    if labels.len() <= zone {
         return ips.iter().map(|ip| DnsRecord { kind: "A", name: "@".into(), value: ip.to_string() }).collect();
     }
-    let name = labels[..labels.len() - 2].join(".");
+    let name = labels[..labels.len() - zone].join(".");
     let mut out = Vec::new();
     if let Some(target) = cname_target {
         out.push(DnsRecord { kind: "CNAME", name: name.clone(), value: target.into() });
@@ -2896,11 +2904,9 @@ async fn check_app_domain(
     let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
     let item = ctx.db.app_domains(id)?.into_iter().find(|d| d.id == item_id).ok_or_else(|| not_found("domínio"))?;
     let hook = ctx.db.setting(HOOK_DOMAIN_KEY)?.filter(|h| !h.is_empty());
-    // Com base definida, o CNAME aponta ao domínio automático do app; senão, ao hook_domain.
-    let cname_target = match auto_app_domain(&ctx, &app.name)? {
-        Some(auto) => Some(auto),
-        None => hook.clone(),
-    };
+    // O CNAME aponta ao domínio automático do app; para o próprio domínio automático, ao hook_domain.
+    let cname_target =
+        auto_app_domain(&ctx, &app.name)?.filter(|t| !t.eq_ignore_ascii_case(&item.domain)).or(hook.clone());
     let work = async {
         tokio::join!(check_dns(&item.domain, hook.as_deref(), cname_target.as_deref()), check_tls(&item.domain))
     };
@@ -5507,6 +5513,17 @@ GlvqZdKBzKerbVBRqaVezOeV
             expected_records("exemplo.com", Some("exemplo.cais.dev"), &[ip]),
             vec![DnsRecord { kind: "A", name: "@".into(), value: "203.0.113.7".into() }]
         );
+    }
+
+    #[test]
+    fn expected_records_sufixo_de_dois_niveis() {
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let a = |name: &str| DnsRecord { kind: "A", name: name.into(), value: "203.0.113.7".into() };
+        assert_eq!(expected_records("cliente.com.br", None, &[ip]), vec![a("@")]);
+        assert_eq!(expected_records("app.cliente.com.br", None, &[ip]), vec![a("app")]);
+        assert_eq!(expected_records("www.loja.co.uk", None, &[ip]), vec![a("www")]);
+        // ccTLD sem segundo nível conhecido continua com 2 rótulos.
+        assert_eq!(expected_records("app.empresa.io", None, &[ip]), vec![a("app")]);
     }
 
     #[test]

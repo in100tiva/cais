@@ -1217,6 +1217,11 @@ fn insert_auto_app_domain(tx: &rusqlite::Transaction<'_>, app_id: i64, app_name:
         log!("cais: domínio automático de {app_name} não criado: {e}");
         return Ok(());
     }
+    // O dono já escolheu esse mesmo domínio no próprio app: não duplicar.
+    let proprio: Option<String> = tx.query_row("SELECT domain FROM apps WHERE id = ?1", [app_id], |r| r.get(0))?;
+    if proprio.is_some_and(|d| d.eq_ignore_ascii_case(&domain)) {
+        return Ok(());
+    }
     let taken: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM apps WHERE domain = ?1 AND id != ?2)
             OR EXISTS(SELECT 1 FROM app_domains WHERE domain = ?1)
