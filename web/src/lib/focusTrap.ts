@@ -1,6 +1,6 @@
 /** Seletor do que recebe foco pelo Tab dentro de um diálogo. */
 export const FOCAVEIS =
-  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * Para onde o Tab leva quando o foco está numa ponta do diálogo: Tab no último volta ao primeiro,

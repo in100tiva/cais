@@ -26,7 +26,10 @@ export function Modal({ open, title, onClose, children }: ModalProps): JSX.Eleme
     const focaveis = () => Array.from(caixa.current?.querySelectorAll<HTMLElement>(FOCAVEIS) ?? []);
     // Entra no primeiro campo; sem campo, no primeiro botão depois do X; sem nada, no próprio diálogo.
     const lista = focaveis();
-    (caixa.current?.querySelector<HTMLElement>("input:not([disabled]), textarea:not([disabled])") ?? lista[1] ?? lista[0] ?? caixa.current)?.focus();
+    const campo = lista.find((el) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement);
+    (campo ?? lista[1] ?? lista[0] ?? caixa.current)?.focus();
+    // Campo escondido (display: none) não recebe foco: aí o foco fica no próprio diálogo, nunca fora dele.
+    if (!caixa.current?.contains(document.activeElement)) caixa.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       // Respeita Escape já consumido por dropdowns/menus abertos dentro do modal.
       if (e.defaultPrevented) return;
