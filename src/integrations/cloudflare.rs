@@ -46,8 +46,10 @@ pub const CLOUDFLARE_TRUSTED_CIDRS: &[&str] = &[
 ];
 
 /// Deep link oficial da Cloudflare já pré-preenchido com as permissões do Cais (incluindo Tunnel).
+/// A Cloudflare descarta calada a chave que não reconhece: `dns` e `argotunnel` foram conferidas no
+/// formulário do painel em 03/12/2026 (`zone_dns` e `tunnel` sumiam e o token nascia sem DNS e Tunnel).
 pub fn api_token_template_url(label: &str) -> String {
-    let perms = r#"[{"key":"zone_dns","type":"edit"},{"key":"ssl_and_certificates","type":"edit"},{"key":"cache","type":"purge"},{"key":"workers_r2","type":"edit"},{"key":"access","type":"edit"},{"key":"tunnel","type":"edit"}]"#;
+    let perms = r#"[{"key":"dns","type":"edit"},{"key":"ssl_and_certificates","type":"edit"},{"key":"cache","type":"purge"},{"key":"workers_r2","type":"edit"},{"key":"access","type":"edit"},{"key":"argotunnel","type":"edit"}]"#;
     let name = if label.trim().is_empty() { "Cais PaaS" } else { label.trim() };
     format!(
         "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys={}&accountId=*&zoneId=all&name={}",
@@ -607,7 +609,11 @@ mod tests {
     fn template_url_and_flat_hostname_and_cloudflared_spec() {
         let url = api_token_template_url("Prod Cais");
         assert!(url.starts_with("https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys="));
-        assert!(url.contains("zone_dns") && url.contains("ssl_and_certificates") && url.contains("workers_r2"));
+        let tem = |key: &str| url.contains(&url_encode(&format!("\"key\":\"{key}\"")));
+        for key in ["dns", "ssl_and_certificates", "cache", "workers_r2", "access", "argotunnel"] {
+            assert!(tem(key), "falta {key} em {url}");
+        }
+        assert!(!tem("zone_dns") && !tem("tunnel"), "chave que a Cloudflare descarta: {url}");
         assert!(url.contains("name=Prod%20Cais"));
 
         assert_eq!(flat_preview_hostname(42, "Meu_App", "*.Exemplo.COM."), "pr-42-meu-app.exemplo.com");
