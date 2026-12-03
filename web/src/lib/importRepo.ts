@@ -64,11 +64,10 @@ export function parsearEnv(texto: string): { entradas: LinhaEnv[]; invalidas: nu
       return;
     }
     const chave = semExport.slice(0, igual).trim();
-    let valor = semExport.slice(igual + 1).trim();
-    const aspa = valor[0];
-    if (valor.length >= 2 && (aspa === '"' || aspa === "'") && valor.endsWith(aspa)) {
-      valor = valor.slice(1, -1);
-    }
+    const bruto = semExport.slice(igual + 1).trim();
+    // Comentário no fim da linha sai; "#" colado ao texto ou dentro de aspas é parte do valor.
+    const citado = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(bruto);
+    const valor = citado ? citado[2] : bruto.replace(/\s+#.*$/, "");
     if (!chaveEnvValida(chave)) {
       invalidas.push(indice + 1);
       return;
@@ -163,8 +162,9 @@ export function urlGitDoRepo(fullName: string): string {
  * sem "..", só letras, números, "-", "_", "." e "/" nos segmentos.
  */
 export function dirRaizValido(dir: string): boolean {
+  if (dir.trim().startsWith("/")) return false;
   const limpo = dir.trim().replace(/^\.\//, "").replace(/\/+$/, "");
   if (limpo === "" || limpo === ".") return true;
-  if (limpo.length > 128 || limpo.startsWith("/") || limpo.includes("..")) return false;
+  if (limpo.length > 128 || limpo.includes("..")) return false;
   return limpo.split("/").every((seg) => seg !== "" && seg !== "." && /^[A-Za-z0-9._-]+$/.test(seg));
 }
