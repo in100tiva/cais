@@ -788,11 +788,10 @@ async fn put_settings(
         PatchField::Value(ref aud) => ctx.db.set_setting("cf_access_aud", aud.trim())?,
     }
     if let Some(base) = apps_base {
-        ctx.db.set_setting(APPS_BASE_DOMAIN_KEY, base)?;
-        if !base.is_empty() {
-            let n = ctx.db.backfill_auto_app_domains()?;
-            log!("cais: domínio base {base}: {n} app(s) existente(s) ganharam o domínio automático");
-        }
+        let (removidos, ganharam) = ctx.db.set_apps_base_domain(base)?;
+        log!(
+            "cais: domínio base {base:?}: {removidos} domínio(s) automático(s) antigo(s) removido(s), {ganharam} app(s) ganharam o novo"
+        );
     }
     if let Some(Extension(p)) = principal {
         let _ = ctx.db.record_audit(&p.actor, "settings.update", "settings", "", None);
@@ -5668,6 +5667,57 @@ GlvqZdKBzKerbVBRqaVezOeV
         let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
         assert!(v.as_array().unwrap().iter().all(|d| d["is_default"] != json!(true)));
+    }
+
+    #[tokio::test]
+    async fn trocar_a_base_troca_o_dominio_automatico_e_mantem_o_proprio() {
+        let (addr, _, _tx) = spawn_api().await;
+        let put_base = |base: serde_json::Value| async move {
+            let (s, v) =
+                req_json(addr, "PUT", "/api/settings", Some(ADMIN_TOKEN), Some(json!({ "apps_base_domain": base })))
+                    .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        };
+        let dominios = |id: i64| async move {
+            let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let mut d: Vec<String> =
+                v.as_array().unwrap().iter().map(|d| d["domain"].as_str().unwrap().to_string()).collect();
+            d.sort();
+            d
+        };
+        put_base(json!("antiga.com")).await;
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "site", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            &format!("/api/apps/{id}/domains"),
+            Some(ADMIN_TOKEN),
+            Some(json!({ "domain": "loja.cliente.com.br" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br", "site.antiga.com"]);
+
+        put_base(json!("nova.com")).await;
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br", "site.nova.com"]);
+        let (s, _) = req_raw(addr, "GET", "/tls/ask?domain=site.antiga.com", &[], &[]).await;
+        assert_ne!(s, StatusCode::OK, "o endereço da base antiga não pode mais ganhar certificado");
+
+        // Gravar a mesma base de novo não apaga nada; base vazia só remove o automático.
+        put_base(json!("nova.com")).await;
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br", "site.nova.com"]);
+        put_base(json!(null)).await;
+        assert_eq!(dominios(id).await, ["loja.cliente.com.br"]);
     }
 
     #[tokio::test]
