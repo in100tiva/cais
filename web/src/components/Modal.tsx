@@ -1,4 +1,5 @@
 import type { ComponentChildren, JSX } from "preact";
+import { createPortal } from "preact/compat";
 import { useEffect } from "preact/hooks";
 import { useI18n } from "../i18n";
 import { Icon } from "./Icon";
@@ -26,7 +27,8 @@ export function Modal({ open, title, onClose, children }: ModalProps): JSX.Eleme
 
   if (!open) return null;
 
-  return (
+  // No body: um ancestral com `transform` (animação de página) prenderia o `position: fixed` a ele.
+  return createPortal(
     <div
       class="modal-backdrop"
       onClick={(e) => {
@@ -47,6 +49,7 @@ export function Modal({ open, title, onClose, children }: ModalProps): JSX.Eleme
         </div>
         {children}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
