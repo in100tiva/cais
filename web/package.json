@@ -9,8 +9,9 @@
     "check:ui": "node scripts/check-ui.mjs",
     "test:geometry": "node --test src/lib/panelGeometry.test.mjs",
     "test:qrcode": "node --test src/lib/qrcode.test.mjs",
+    "test:import": "node --test src/lib/importRepo.test.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/check-i18n.mjs && node scripts/check-ui.mjs && node --test src/lib/panelGeometry.test.mjs && node --test src/lib/qrcode.test.mjs && tsc --noEmit && vite build"
+    "build": "node scripts/check-i18n.mjs && node scripts/check-ui.mjs && node --test src/lib/panelGeometry.test.mjs && node --test src/lib/qrcode.test.mjs && node --test src/lib/importRepo.test.mjs && tsc --noEmit && vite build"
   },
   "dependencies": {
     "preact": "^10.25.4"
