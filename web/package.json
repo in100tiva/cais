@@ -11,7 +11,7 @@
     "test:qrcode": "node --test src/lib/qrcode.test.mjs",
     "test:import": "node --test src/lib/importRepo.test.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/check-i18n.mjs && node scripts/check-ui.mjs && node --test src/lib/panelGeometry.test.mjs && node --test src/lib/qrcode.test.mjs && node --test src/lib/importRepo.test.mjs && node --test src/lib/domains.test.mjs && tsc --noEmit && vite build"
+    "build": "node scripts/check-i18n.mjs && node scripts/check-ui.mjs && node --test src/lib/panelGeometry.test.mjs && node --test src/lib/qrcode.test.mjs && node --test src/lib/importRepo.test.mjs && node --test src/lib/domains.test.mjs && node --test src/lib/focusTrap.test.mjs && tsc --noEmit && vite build"
   },
   "dependencies": {
     "preact": "^10.25.4"

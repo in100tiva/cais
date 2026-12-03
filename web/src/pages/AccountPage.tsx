@@ -194,7 +194,7 @@ export function AccountPage({
       <div class="page-header">
         <div>
           <p class="kicker">ACCOUNT · 2FA · PERMISSIONS</p>
-          <h1 class="page-title serif-title">{t("account.title")}</h1>
+          <h1 class="page-title heading">{t("account.title")}</h1>
           <p class="page-subtitle">{t("account.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -223,7 +223,7 @@ export function AccountPage({
             )}
             <div class="stack" style={{ gap: "4px" }}>
               <div class="row" style={{ gap: "8px" }}>
-                <h2 class="card-title serif-title" style={{ margin: 0, fontSize: "20px" }}>
+                <h2 class="card-title heading" style={{ margin: 0, fontSize: "20px" }}>
                   {displayName}
                 </h2>
                 <StatusBadge

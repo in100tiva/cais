@@ -104,7 +104,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
         <div class="page-header">
           <div>
             <div class="kicker">RBAC · RESTRICTED</div>
-            <h1 class="page-title serif-title">{t("integrations.title")}</h1>
+            <h1 class="page-title heading">{t("integrations.title")}</h1>
           </div>
           {readOnly && (
             <div class="header-actions">
@@ -373,7 +373,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
       <div class="page-header">
         <div>
           <div class="kicker">CF · KEYHYBRID · GITHUB · MESH · MCP</div>
-          <h1 class="page-title serif-title">{t("integrations.title")}</h1>
+          <h1 class="page-title heading">{t("integrations.title")}</h1>
           <p class="page-subtitle">{t("integrations.subtitle")}</p>
         </div>
         <div class="header-actions">
@@ -404,7 +404,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
             <div class="kicker">01 · CLOUDFLARE 1-TOKEN</div>
             <div class="row" style={{ gap: "8px", marginBottom: "4px" }}>
               <Icon name="globe" size={18} />
-              <h2 class="card-title serif-title" style={{ margin: 0 }}>
+              <h2 class="card-title heading" style={{ margin: 0 }}>
                 {t("integrations.cfSectionTitle")}
               </h2>
             </div>
@@ -683,7 +683,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
             <div class="kicker">02 · ZERO-EXPOSURE SECRETS</div>
             <div class="row" style={{ gap: "8px", marginBottom: "4px" }}>
               <Icon name="key" size={18} />
-              <h2 class="card-title serif-title" style={{ margin: 0 }}>
+              <h2 class="card-title heading" style={{ margin: 0 }}>
                 {t("integrations.secretsTitle")}
               </h2>
             </div>
@@ -811,7 +811,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
         <div class="row-between">
           <div>
             <div class="kicker">03 · MANIFEST FLOW</div>
-            <h2 class="card-title serif-title" style={{ marginBottom: "4px" }}>
+            <h2 class="card-title heading" style={{ marginBottom: "4px" }}>
               {t("integrations.ghSectionTitle")}
             </h2>
             <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
@@ -881,7 +881,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
           <div class="row" style={{ gap: "8px" }}>
             <Icon name="server" size={18} />
             <div>
-              <h2 class="card-title serif-title" style={{ marginBottom: "2px" }}>
+              <h2 class="card-title heading" style={{ marginBottom: "2px" }}>
                 {t("integrations.nodesSectionTitle")}
               </h2>
               <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
@@ -1061,7 +1061,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
         <div class="row-between">
           <div>
             <div class="kicker">05 · JSON-RPC 2.0 · MCP</div>
-            <h2 class="card-title serif-title" style={{ marginBottom: "4px" }}>
+            <h2 class="card-title heading" style={{ marginBottom: "4px" }}>
               {t("integrations.mcpTitle")}
             </h2>
             <p class="muted" style={{ margin: 0, fontSize: "13px" }}>

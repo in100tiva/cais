@@ -180,7 +180,7 @@ export function LoginPage({
 
         <div style={{ position: "relative", zIndex: 1 }}>
           <p class="kicker">CAIS · SELF-HOSTED PAAS</p>
-          <h1 class="auth-headline serif-title">{t("auth.tagline")}</h1>
+          <h1 class="auth-headline heading">{t("auth.tagline")}</h1>
           <p class="auth-sub">{t("auth.subtitle")}</p>
           <div class="auth-features timeline">
             <div class="auth-feature-item timeline-item">
@@ -234,7 +234,7 @@ export function LoginPage({
 
           {mfaChallenge ? (
             <>
-              <h2 class="serif-title" style={{ margin: "0 0 8px", fontSize: "23px", lineHeight: 1.15 }}>
+              <h2 class="heading" style={{ margin: "0 0 8px", fontSize: "23px", lineHeight: 1.15 }}>
                 {t("auth.mfaTitle")}
               </h2>
               <p class="muted" style={{ margin: "0 0 14px", fontSize: "13px" }}>
@@ -324,7 +324,7 @@ export function LoginPage({
             </>
           ) : (
             <>
-              <h2 class="serif-title" style={{ margin: "0 0 6px", fontSize: "23px", lineHeight: 1.15 }}>
+              <h2 class="heading" style={{ margin: "0 0 6px", fontSize: "23px", lineHeight: 1.15 }}>
                 {t("auth.title")}
               </h2>
               <p class="muted" style={{ margin: "0 0 18px", fontSize: "13px" }}>
