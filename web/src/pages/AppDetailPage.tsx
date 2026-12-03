@@ -10,31 +10,14 @@ import { TabDomains } from "../components/app/TabDomains";
 import { TabEnv } from "../components/app/TabEnv";
 import { TabGeneral } from "../components/app/TabGeneral";
 import { TabLogsDeploys } from "../components/app/TabLogsDeploys";
+import { TabOverview } from "../components/app/TabOverview";
 import { TabTasks } from "../components/app/TabTasks";
 import { TabTerminal } from "../components/app/TabTerminal";
 import { TabVolumesFiles } from "../components/app/TabVolumesFiles";
 import { useI18n } from "../i18n";
+import { type AppTab, type SettingsSection, abaDaUrl } from "../lib/appTabs";
 import { canUseTerminal, hasPerm, isReadOnlyRole } from "../lib/rbac";
 import type { AppView, UserInfo } from "../types";
-
-type AppTab = "general" | "env" | "domains" | "storage" | "logs" | "terminal" | "tasks";
-
-function initialAppTab(allowTerminal: boolean): AppTab {
-  const q = new URLSearchParams(window.location.search).get("tab");
-  if (q === "terminal" && !allowTerminal) return "general";
-  if (
-    q === "general" ||
-    q === "env" ||
-    q === "domains" ||
-    q === "storage" ||
-    q === "logs" ||
-    q === "terminal" ||
-    q === "tasks"
-  ) {
-    return q;
-  }
-  return "general";
-}
 
 export function AppDetailPage({
   appId,
@@ -57,9 +40,21 @@ export function AppDetailPage({
 
   const [app, setApp] = useState<AppView | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<AppTab>(() => initialAppTab(canTerminal));
+  const [nav, setNav] = useState(() => abaDaUrl(window.location.search, canTerminal));
+  const { tab, section } = nav;
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // Troca de aba/seção vai para a URL sem recarregar; assim, recarregar a página mantém a aba.
+  const irPara = (novaTab: AppTab, novaSecao: SettingsSection = section) => {
+    setNav({ tab: novaTab, section: novaSecao });
+    const params = new URLSearchParams(window.location.search);
+    params.set("tab", novaTab);
+    if (novaTab === "settings") params.set("section", novaSecao);
+    else params.delete("section");
+    const qs = params.toString();
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}?${qs}`);
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -85,7 +80,7 @@ export function AppDetailPage({
     try {
       const res = await apiJson<{ deployment_id: number }>("POST", `/api/apps/${app.id}/deploy`);
       pushToast("success", t("apps.deployQueued", { id: res.deployment_id }));
-      setTab("logs");
+      irPara("deployments");
       void load();
     } catch (err) {
       pushToast("error", (err as Error).message);
@@ -150,12 +145,17 @@ export function AppDetailPage({
       : t("apps.statusPending");
 
   const tabs: Array<{ id: AppTab; labelKey: string; icon: IconName }> = [
+    { id: "overview", labelKey: "apps.tabOverview", icon: "dashboard" },
+    { id: "deployments", labelKey: "apps.tabDeployments", icon: "logs" },
+    ...(canTerminal ? [{ id: "terminal" as AppTab, labelKey: "apps.tabTerminal", icon: "terminal" as IconName }] : []),
+    { id: "settings", labelKey: "apps.tabSettings", icon: "settings" },
+  ];
+
+  const secoes: Array<{ id: SettingsSection; labelKey: string; icon: IconName }> = [
     { id: "general", labelKey: "apps.tabGeneral", icon: "settings" },
     { id: "env", labelKey: "apps.tabEnv", icon: "lock" },
     { id: "domains", labelKey: "apps.tabDomains", icon: "globe" },
     { id: "storage", labelKey: "apps.tabStorage", icon: "folder" },
-    { id: "logs", labelKey: "apps.tabLogs", icon: "logs" },
-    ...(canTerminal ? [{ id: "terminal" as AppTab, labelKey: "apps.tabTerminal", icon: "terminal" as IconName }] : []),
     { id: "tasks", labelKey: "apps.tabTasks", icon: "clock" },
   ];
 
@@ -178,13 +178,13 @@ export function AppDetailPage({
     );
   }
 
-  if (app.domain) {
+  if (app.primary_domain) {
     menuLines.push({
       id: "open-url",
-      label: app.domain,
-      hint: `https://${app.domain}`,
+      label: app.primary_domain,
+      hint: `https://${app.primary_domain}`,
       icon: <Icon name="external" size={14} />,
-      onSelect: () => window.open(`https://${app.domain}`, "_blank", "noopener,noreferrer"),
+      onSelect: () => window.open(`https://${app.primary_domain}`, "_blank", "noopener,noreferrer"),
     });
   }
 
@@ -206,9 +206,6 @@ export function AppDetailPage({
     <div class="stack screen-in">
       <div class="page-header">
         <div>
-          <p class="kicker tabular-nums" style={{ marginBottom: "6px" }}>
-            {(app.build_pack || app.source_kind).toUpperCase()} · #{app.id}
-          </p>
           <div class="row" style={{ gap: "10px", marginBottom: "6px" }}>
             <button
               type="button"
@@ -223,9 +220,9 @@ export function AppDetailPage({
           </div>
           <div class="row muted mono" style={{ fontSize: "12.5px" }}>
             <span>{app.source}</span>
-            {app.domain && (
-              <a href={`https://${app.domain}`} target="_blank" rel="noopener noreferrer">
-                https://{app.domain}
+            {app.primary_domain && (
+              <a href={`https://${app.primary_domain}`} target="_blank" rel="noopener noreferrer">
+                https://{app.primary_domain}
               </a>
             )}
           </div>
@@ -237,6 +234,17 @@ export function AppDetailPage({
               <Icon name="eye" size={12} />
               <span>{t("rbac.readOnlyInternPill")}</span>
             </span>
+          )}
+          {app.primary_domain && (
+            <a
+              class="btn btn-sm"
+              href={`https://${app.primary_domain}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <Icon name="external" size={14} />
+              <span>{t("apps.visit")}</span>
+            </a>
           )}
           {canUpdate && (
             <button type="button" class="btn btn-primary btn-sm" onClick={() => void handleDeploy()}>
@@ -276,7 +284,7 @@ export function AppDetailPage({
             role="tab"
             aria-selected={tab === item.id}
             class={`tab-btn${tab === item.id ? " active" : ""}`}
-            onClick={() => setTab(item.id)}
+            onClick={() => irPara(item.id)}
           >
             <Icon name={item.icon} size={14} />
             <span>{t(item.labelKey)}</span>
@@ -285,32 +293,59 @@ export function AppDetailPage({
       </div>
 
       <div key={tab} class="tab-panel">
-        {tab === "general" && (
-          <TabGeneral
+        {tab === "overview" && (
+          <TabOverview
             app={app}
-            onUpdated={setApp}
-            canEdit={canUpdate}
-            canFetchInfra={canFetchInfra}
+            canUpdate={canUpdate}
+            onTab={irPara}
+            onDeploy={() => void handleDeploy()}
           />
         )}
-        {tab === "env" && (
-          <TabEnv
-            app={app}
-            onUpdated={setApp}
-            canEdit={canUpdate}
-            canManageShared={canManageShared}
-            canFetchSecrets={canFetchSecrets}
-          />
-        )}
-        {tab === "domains" && (
-          <TabDomains appId={app.id} canEdit={canUpdate} canUploadTls={canUploadTls} />
-        )}
-        {tab === "storage" && <TabVolumesFiles appId={app.id} canEdit={canUpdate} />}
-        {tab === "logs" && (
+        {tab === "deployments" && (
           <TabLogsDeploys app={app} onReloadApp={reloadApp} canEdit={canUpdate} />
         )}
         {tab === "terminal" && canTerminal && <TabTerminal app={app} />}
-        {tab === "tasks" && <TabTasks appId={app.id} canEdit={canUpdate} />}
+        {tab === "settings" && (
+          <div class="settings-layout">
+            <nav class="settings-nav" aria-label={t("overview.settingsNav")}>
+              {secoes.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={section === item.id ? "page" : undefined}
+                  onClick={() => irPara("settings", item.id)}
+                >
+                  <Icon name={item.icon} size={14} />
+                  <span>{t(item.labelKey)}</span>
+                </button>
+              ))}
+            </nav>
+            <div class="settings-body">
+              {section === "general" && (
+                <TabGeneral
+                  app={app}
+                  onUpdated={setApp}
+                  canEdit={canUpdate}
+                  canFetchInfra={canFetchInfra}
+                />
+              )}
+              {section === "env" && (
+                <TabEnv
+                  app={app}
+                  onUpdated={setApp}
+                  canEdit={canUpdate}
+                  canManageShared={canManageShared}
+                  canFetchSecrets={canFetchSecrets}
+                />
+              )}
+              {section === "domains" && (
+                <TabDomains appId={app.id} canEdit={canUpdate} canUploadTls={canUploadTls} />
+              )}
+              {section === "storage" && <TabVolumesFiles appId={app.id} canEdit={canUpdate} />}
+              {section === "tasks" && <TabTasks appId={app.id} canEdit={canUpdate} />}
+            </div>
+          </div>
+        )}
       </div>
 
       <DeleteAppDialog

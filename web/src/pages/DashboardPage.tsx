@@ -347,7 +347,7 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps): JSX.Ele
                       id: "logs",
                       label: t("apps.tabLogs"),
                       icon: <Icon name="logs" size={14} />,
-                      onSelect: () => onNavigate(`/apps/${app.id}?tab=logs`),
+                      onSelect: () => onNavigate(`/apps/${app.id}?tab=deployments`),
                     },
                   ];
 
