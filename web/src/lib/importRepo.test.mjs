@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  acharRepo,
   chaveEnvValida,
   dirRaizValido,
   chaveRotuloFramework,
@@ -211,5 +212,32 @@ describe("dirRaizValido", () => {
     assert.equal(dirRaizValido("a//b"), false);
     assert.equal(dirRaizValido("a b"), false);
     assert.equal(dirRaizValido("a".repeat(129)), false);
+  });
+});
+
+describe("acharRepo", () => {
+  const lista = [
+    { full_name: "dono/api", name: "api" },
+    { full_name: "Dono/Web", name: "Web" },
+  ];
+
+  it("casa o full_name exato", () => {
+    assert.equal(acharRepo(lista, "dono/api"), lista[0]);
+  });
+
+  it("ignora diferença de maiúscula e minúscula", () => {
+    assert.equal(acharRepo(lista, "dono/web"), lista[1]);
+    assert.equal(acharRepo(lista, "DONO/WEB"), lista[1]);
+  });
+
+  it("não casa por prefixo nem por nome curto", () => {
+    assert.equal(acharRepo(lista, "dono/ap"), null);
+    assert.equal(acharRepo(lista, "api"), null);
+  });
+
+  it("devolve null se não achar, com lista vazia ou pedido vazio", () => {
+    assert.equal(acharRepo(lista, "outro/repo"), null);
+    assert.equal(acharRepo([], "dono/api"), null);
+    assert.equal(acharRepo(lista, "  "), null);
   });
 });

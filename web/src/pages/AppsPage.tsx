@@ -10,13 +10,11 @@ import {
 import { Icon } from "../components/Icon";
 import { DeleteAppDialog } from "../components/DeleteAppDialog";
 import { Modal } from "../components/Modal";
-import { ImportAppModal } from "../components/import/ImportAppModal";
 import { StatusBadge } from "../components/StatusBadge";
 import { pushToast } from "../components/Toast";
-import { Toggle } from "../components/Toggle";
 import { useI18n } from "../i18n";
 import { hasPerm, isReadOnlyRole } from "../lib/rbac";
-import type { AppView, BuildPack, ClusterNode, Environment, Project, UserInfo } from "../types";
+import type { AppView, Environment, Project, UserInfo } from "../types";
 
 export function AppsPage({
   user,
@@ -40,35 +38,11 @@ export function AppsPage({
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
 
-  const [createAppOpen, setCreateAppOpen] = useState(false);
-  // `/apps?novo=1` (botão da Visão Geral) abre direto no import.
-  const [importOpen, setImportOpen] = useState(() => new URLSearchParams(window.location.search).has("novo"));
-  const fecharImport = () => {
-    setImportOpen(false);
-    // Sem isto, recarregar a página reabriria o import.
-    if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
-  };
   const [createProjOpen, setCreateProjOpen] = useState(false);
   const [createEnvOpen, setCreateEnvOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AppView | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Create App form
-  const [name, setName] = useState("");
-  const [sourceType, setSourceType] = useState<"git" | "image" | "compose">("git");
-  const [gitUrl, setGitUrl] = useState("");
-  const [gitRef, setGitRef] = useState("main");
-  const [gitToken, setGitToken] = useState("");
-  const [autoDeploy, setAutoDeploy] = useState(false);
-  const [imageRef, setImageRef] = useState("");
-  const [buildPack, setBuildPack] = useState<BuildPack>("auto");
-  const [composeYaml, setComposeYaml] = useState("");
-  const [port, setPort] = useState("");
-  const [domain, setDomain] = useState("");
-  const [envId, setEnvId] = useState("");
-  const [nodeId, setNodeId] = useState("");
-  const [prPreviews, setPrPreviews] = useState(false);
-  const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   // Create Project / Env form
@@ -93,20 +67,14 @@ export function AppsPage({
     setEnvsByProject(map);
   }, []);
 
-  const canReadNodes = hasPerm(user, "nodes", "read");
-
   const load = useCallback(async () => {
     setLoading(true);
-    const [aRes, pRes, nRes] = await Promise.allSettled([
+    const [aRes, pRes] = await Promise.allSettled([
       apiFetch<unknown>("/api/apps"),
       apiFetch<unknown>("/api/projects"),
-      canReadNodes ? apiFetch<unknown>("/api/nodes") : Promise.resolve([]),
     ]);
     if (aRes.status === "fulfilled") {
       setApps(extractArray<AppView>(aRes.value, ["apps"]));
-    }
-    if (nRes.status === "fulfilled") {
-      setNodes(extractArray<ClusterNode>(nRes.value, ["nodes"]));
     }
     if (pRes.status === "fulfilled") {
       const projList = extractArray<Project>(pRes.value, ["projects"]);
@@ -117,7 +85,7 @@ export function AppsPage({
       await loadEnvsFor(projList);
     }
     setLoading(false);
-  }, [canReadNodes, loadEnvsFor, newEnvProjId]);
+  }, [loadEnvsFor, newEnvProjId]);
 
   useEffect(() => {
     void load();
@@ -147,52 +115,6 @@ export function AppsPage({
     }
     return true;
   });
-
-  const handleCreateApp = async (e: Event) => {
-    e.preventDefault();
-    setSubmitting(true);
-    try {
-      const payload: Record<string, unknown> = {
-        name: name.trim(),
-        build_pack: buildPack,
-      };
-      if (sourceType === "git") {
-        payload.git_url = gitUrl.trim();
-        if (gitRef.trim()) payload.git_ref = gitRef.trim();
-        if (gitToken.trim()) payload.git_token = gitToken.trim();
-        if (autoDeploy) payload.auto_deploy = true;
-      } else if (sourceType === "image") {
-        payload.image = imageRef.trim();
-      } else if (sourceType === "compose") {
-        payload.build_pack = "compose";
-        payload.compose_yaml = composeYaml;
-      }
-      if (buildPack === "compose" && composeYaml.trim()) {
-        payload.compose_yaml = composeYaml;
-      }
-      if (port.trim()) payload.port = Number(port);
-      if (domain.trim()) payload.domain = domain.trim();
-      if (envId) payload.environment_id = Number(envId);
-      if (nodeId) payload.node_id = Number(nodeId);
-      if (sourceType === "git" && prPreviews) payload.pr_previews_enabled = true;
-
-      const created = await apiJson<AppView>("POST", "/api/apps", payload);
-      pushToast("success", t("common.created"));
-      setCreateAppOpen(false);
-      setName("");
-      setGitUrl("");
-      setGitToken("");
-      setImageRef("");
-      setComposeYaml("");
-      setPort("");
-      setDomain("");
-      onNavigate(`/apps/${created.id}`);
-    } catch (err) {
-      pushToast("error", (err as Error).message);
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const handleCreateProject = async (e: Event) => {
     e.preventDefault();
@@ -284,38 +206,6 @@ export function AppsPage({
     ...visibleEnvs.map((env) => ({ value: String(env.id), label: env.name })),
   ];
 
-  const createEnvOptions: SelectOption[] = [
-    { value: "", label: t("common.none") },
-    ...allEnvs.map((env) => ({
-      value: String(env.id),
-      label: `${env.projectName} / ${env.name}`,
-    })),
-  ];
-
-  const sourceTypeOptions: SelectOption[] = [
-    { value: "git", label: t("apps.sourceGit") },
-    { value: "image", label: t("apps.sourceImage") },
-    { value: "compose", label: t("apps.sourceCompose") },
-  ];
-
-  const buildPackOptions: SelectOption[] = [
-    { value: "auto", label: t("apps.packAuto") },
-    { value: "dockerfile", label: t("apps.packDockerfile") },
-    { value: "compose", label: t("apps.packCompose") },
-    { value: "railpack", label: t("apps.packRailpack") },
-    { value: "static", label: t("apps.packStatic") },
-    { value: "image", label: t("apps.packImage") },
-  ];
-
-  const nodeOptions: SelectOption[] = [
-    { value: "", label: t("appGeneral.localNode") },
-    ...nodes.map((n) => ({
-      value: String(n.id),
-      label: n.name,
-      hint: n.role,
-    })),
-  ];
-
   const newEnvProjOptions: SelectOption[] = projects.map((p) => ({
     value: String(p.id),
     label: p.name,
@@ -349,7 +239,7 @@ export function AppsPage({
             </button>
           )}
           {canCreateApp && (
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => setImportOpen(true)}>
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => onNavigate("/new")}>
               <Icon name="plus" size={14} />
               <span>{t("apps.newApp")}</span>
             </button>
@@ -406,7 +296,7 @@ export function AppsPage({
           <h3>{loading ? t("common.loading") : t("apps.emptyTitle")}</h3>
           {!loading && <p>{t("apps.emptyDesc")}</p>}
           {!loading && canCreateApp && (
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => setImportOpen(true)}>
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => onNavigate("/new")}>
               <Icon name="plus" size={14} />
               <span>{t("apps.newApp")}</span>
             </button>
@@ -571,225 +461,6 @@ export function AppsPage({
           </table>
         </div>
       )}
-
-      <ImportAppModal
-        open={importOpen && canCreateApp}
-        onClose={fecharImport}
-        onNavigate={onNavigate}
-        onManual={() => {
-          fecharImport();
-          setCreateAppOpen(true);
-        }}
-      />
-
-      <Modal open={createAppOpen} title={t("apps.createTitle")} onClose={() => setCreateAppOpen(false)}>
-        <form class="stack" onSubmit={handleCreateApp}>
-          <div class="field">
-            <label class="field-label" for={`${baseId}-app-name`}>
-              {t("apps.appName")}
-            </label>
-            <input
-              id={`${baseId}-app-name`}
-              class="input mono"
-              required
-              placeholder="api-web"
-              value={name}
-              onInput={(e) => setName((e.target as HTMLInputElement).value)}
-            />
-            <span class="field-hint">{t("apps.appNameHint")}</span>
-          </div>
-
-          {allEnvs.length > 0 && (
-            <div class="field">
-              <label id={`${baseId}-env-lbl`} class="field-label">
-                {t("apps.selectEnv")}
-              </label>
-              <SelectMenu
-                id={`${baseId}-env`}
-                value={envId}
-                options={createEnvOptions}
-                onChange={setEnvId}
-                ariaLabelledBy={`${baseId}-env-lbl`}
-                searchable={createEnvOptions.length >= 8}
-              />
-            </div>
-          )}
-
-          <div class="grid-2">
-            <div class="field">
-              <label id={`${baseId}-source-lbl`} class="field-label">
-                {t("apps.sourceType")}
-              </label>
-              <SelectMenu
-                id={`${baseId}-source`}
-                value={sourceType}
-                options={sourceTypeOptions}
-                onChange={(val) => {
-                  const next = val as "git" | "image" | "compose";
-                  setSourceType(next);
-                  if (next === "image") setBuildPack("image");
-                  else if (next === "compose") setBuildPack("compose");
-                  else if (buildPack === "image" || buildPack === "compose") setBuildPack("auto");
-                }}
-                ariaLabelledBy={`${baseId}-source-lbl`}
-              />
-            </div>
-            <div class="field">
-              <label id={`${baseId}-pack-lbl`} class="field-label">
-                {t("apps.buildPack")}
-              </label>
-              <SelectMenu
-                id={`${baseId}-pack`}
-                value={buildPack}
-                options={buildPackOptions}
-                onChange={(val) => setBuildPack(val as BuildPack)}
-                ariaLabelledBy={`${baseId}-pack-lbl`}
-              />
-            </div>
-          </div>
-
-          {sourceType === "git" ? (
-            <>
-              <div class="field">
-                <label class="field-label" for={`${baseId}-git-url`}>
-                  {t("apps.gitUrl")}
-                </label>
-                <input
-                  id={`${baseId}-git-url`}
-                  class="input mono"
-                  required
-                  placeholder="https://github.com/org/repo"
-                  value={gitUrl}
-                  onInput={(e) => setGitUrl((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="grid-2">
-                <div class="field">
-                  <label class="field-label" for={`${baseId}-git-ref`}>
-                    {t("apps.gitRef")}
-                  </label>
-                  <input
-                    id={`${baseId}-git-ref`}
-                    class="input mono"
-                    value={gitRef}
-                    onInput={(e) => setGitRef((e.target as HTMLInputElement).value)}
-                  />
-                </div>
-                <div class="field">
-                  <label class="field-label" for={`${baseId}-git-token`}>
-                    {t("apps.gitToken")}
-                  </label>
-                  <input
-                    id={`${baseId}-git-token`}
-                    class="input mono"
-                    type="password"
-                    value={gitToken}
-                    onInput={(e) => setGitToken((e.target as HTMLInputElement).value)}
-                  />
-                </div>
-              </div>
-              <Toggle
-                id={`${baseId}-auto-deploy`}
-                checked={autoDeploy}
-                onChange={setAutoDeploy}
-                label={t("apps.autoDeploy")}
-              />
-            </>
-          ) : sourceType === "image" ? (
-            <div class="field">
-              <label class="field-label" for={`${baseId}-image-ref`}>
-                {t("apps.imageRef")}
-              </label>
-              <input
-                id={`${baseId}-image-ref`}
-                class="input mono"
-                required
-                placeholder="nginx:alpine"
-                value={imageRef}
-                onInput={(e) => setImageRef((e.target as HTMLInputElement).value)}
-              />
-            </div>
-          ) : null}
-
-          {(buildPack === "compose" || sourceType === "compose") && (
-            <div class="field">
-              <label class="field-label" for={`${baseId}-compose-yaml`}>
-                {t("appGeneral.composeYaml")}
-              </label>
-              <textarea
-                id={`${baseId}-compose-yaml`}
-                class="textarea mono"
-                value={composeYaml}
-                onInput={(e) => setComposeYaml((e.target as HTMLTextAreaElement).value)}
-              />
-            </div>
-          )}
-
-          <div class="grid-2">
-            <div class="field">
-              <label class="field-label" for={`${baseId}-port`}>
-                {t("apps.port")}
-              </label>
-              <input
-                id={`${baseId}-port`}
-                class="input mono tabular-nums"
-                type="number"
-                min={1}
-                max={65535}
-                placeholder="3000"
-                value={port}
-                onInput={(e) => setPort((e.target as HTMLInputElement).value)}
-              />
-            </div>
-            <div class="field">
-              <label class="field-label" for={`${baseId}-domain`}>
-                {t("apps.domain")}
-              </label>
-              <input
-                id={`${baseId}-domain`}
-                class="input mono"
-                placeholder={t("appDomains.domainPlaceholder")}
-                value={domain}
-                onInput={(e) => setDomain((e.target as HTMLInputElement).value)}
-              />
-            </div>
-          </div>
-
-          {nodes.length > 0 && (
-            <div class="field">
-              <label id={`${baseId}-node-lbl`} class="field-label">
-                {t("appGeneral.executionNode")}
-              </label>
-              <SelectMenu
-                id={`${baseId}-node`}
-                value={nodeId}
-                options={nodeOptions}
-                onChange={setNodeId}
-                ariaLabelledBy={`${baseId}-node-lbl`}
-                searchable={nodeOptions.length >= 8}
-              />
-            </div>
-          )}
-
-          {sourceType === "git" && (
-            <Toggle
-              id={`${baseId}-pr-previews`}
-              checked={prPreviews}
-              onChange={setPrPreviews}
-              label={t("appGeneral.prPreviews")}
-            />
-          )}
-
-          <div class="row" style={{ justifyContent: "flex-end", marginTop: "8px" }}>
-            <button type="button" class="btn" onClick={() => setCreateAppOpen(false)}>
-              {t("common.cancel")}
-            </button>
-            <button type="submit" class="btn btn-primary" disabled={submitting}>
-              {submitting ? t("common.creating") : t("common.create")}
-            </button>
-          </div>
-        </form>
-      </Modal>
 
       <Modal open={createProjOpen} title={t("apps.createProjectTitle")} onClose={() => setCreateProjOpen(false)}>
         <form class="stack" onSubmit={handleCreateProject}>

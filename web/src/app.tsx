@@ -14,6 +14,9 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { DatabasesPage } from "./pages/DatabasesPage";
 import { IntegrationsPage } from "./pages/IntegrationsPage";
 import { LoginPage } from "./pages/LoginPage";
+import { NewImportPage } from "./pages/NewImportPage";
+import { NewManualPage } from "./pages/NewManualPage";
+import { NewProjectPage } from "./pages/NewProjectPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TemplatesPage } from "./pages/TemplatesPage";
 import type {
@@ -248,6 +251,12 @@ export function App(): JSX.Element {
     page = <AppDetailPage appId={Number(appDetailMatch[1])} user={user} onNavigate={navigate} />;
   } else if (path === "/apps") {
     page = <AppsPage user={user} onNavigate={navigate} />;
+  } else if (/^\/new\/?$/.test(path)) {
+    page = <NewProjectPage user={user} onNavigate={navigate} />;
+  } else if (/^\/new\/import\/?$/.test(path)) {
+    page = <NewImportPage user={user} onNavigate={navigate} />;
+  } else if (/^\/new\/manual\/?$/.test(path)) {
+    page = <NewManualPage user={user} onNavigate={navigate} />;
   } else if (path === "/databases") {
     page = <DatabasesPage user={user} />;
   } else if (path === "/templates") {

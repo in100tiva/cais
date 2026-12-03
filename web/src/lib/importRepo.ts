@@ -153,6 +153,16 @@ export function tempoRelativo(iso: string, agoraMs: number, locale: string): str
   return formato.format(Math.round(diffSeg), "second");
 }
 
+/**
+ * Acha o repositório pedido na lista da busca. Casa o full_name inteiro sem diferenciar
+ * maiúscula; devolve null se não achar, para a página nunca cair em outro repo.
+ */
+export function acharRepo<T extends { full_name: string }>(lista: readonly T[], fullName: string): T | null {
+  const alvo = fullName.trim().toLowerCase();
+  if (alvo === "") return null;
+  return lista.find((repo) => repo.full_name.toLowerCase() === alvo) ?? null;
+}
+
 /** git_url do app a partir do full_name do repositório (sem barra final, como exige o backend). */
 export function urlGitDoRepo(fullName: string): string {
   return `https://github.com/${fullName}`;

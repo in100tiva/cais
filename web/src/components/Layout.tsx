@@ -25,13 +25,15 @@ interface NavEntry {
   labelKey: string;
   icon: IconName;
   matchPrefix?: boolean;
+  // Rota extra que também acende este item (o "novo projeto" vive fora de /apps).
+  alsoActiveAt?: string;
   requiresAdmin?: boolean;
   requiresResource?: string;
 }
 
 const NAV_ITEMS: NavEntry[] = [
   { path: "/", labelKey: "nav.dashboard", icon: "dashboard" },
-  { path: "/apps", labelKey: "nav.apps", icon: "apps", matchPrefix: true },
+  { path: "/apps", labelKey: "nav.apps", icon: "apps", matchPrefix: true, alsoActiveAt: "/new" },
   { path: "/databases", labelKey: "nav.databases", icon: "database" },
   { path: "/templates", labelKey: "nav.templates", icon: "catalog" },
   { path: "/backups", labelKey: "nav.backups", icon: "backup" },
@@ -96,8 +98,11 @@ function SidebarContent({
 
       <nav class="sidebar-nav" aria-label={t("nav.menu")}>
         {visibleNavItems.map((item) => {
+          const extra = item.alsoActiveAt;
           const active = item.matchPrefix
-            ? currentPath === item.path || currentPath.startsWith(`${item.path}/`)
+            ? currentPath === item.path ||
+              currentPath.startsWith(`${item.path}/`) ||
+              (extra !== undefined && (currentPath === extra || currentPath.startsWith(`${extra}/`)))
             : currentPath === item.path;
           return (
             <a
