@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { limparDominio, situacaoDoDominio, wwwDaRaiz } from "./domains.ts";
+import { dominioValido, limparDominio, situacaoDoDominio, wwwDaRaiz } from "./domains.ts";
+
+test("domínio válido segue a regra do backend", () => {
+  for (const ok of ["lp.apps.in100tiva.com", "a.co", "x-1.exemplo.com.br"]) assert.ok(dominioValido(ok), ok);
+  for (const ruim of ["", "lp-curso", "-a.com", "a-.com", "a..com", "*.a.com", "a_b.com", "a.123", limparDominio("https://")]) {
+    assert.ok(!dominioValido(ruim), ruim);
+  }
+});
 
 const check = (dns, tls) => ({ domain: "x.com", dns: { ok: dns, found: [], expected: [] }, tls: { ok: tls } });
 
