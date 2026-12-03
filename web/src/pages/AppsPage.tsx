@@ -345,7 +345,7 @@ export function AppsPage({
                     id: "logs",
                     label: t("apps.tabLogs"),
                     icon: <Icon name="logs" size={14} />,
-                    onSelect: () => onNavigate(`/apps/${app.id}?tab=logs`),
+                    onSelect: () => onNavigate(`/apps/${app.id}?tab=deployments`),
                   },
                 ];
 

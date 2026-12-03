@@ -214,7 +214,7 @@ export function ImportDeployStep({ app, repo, values, onBack, onNavigate }: Prop
                 </span>
               )}
               <div class="row" style={{ gap: "8px" }}>
-                <button type="button" class="btn btn-sm" onClick={() => onNavigate(`/apps/${appId}?tab=logs`)}>
+                <button type="button" class="btn btn-sm" onClick={() => onNavigate(`/apps/${appId}?tab=deployments`)}>
                   {t("import.deploy.fullLog")}
                 </button>
                 <button type="button" class="btn btn-sm" onClick={onBack}>
