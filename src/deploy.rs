@@ -2282,6 +2282,9 @@ pub async fn worker(ctx: Ctx) {
                     && let Some(ref name) = app_name
                 {
                     notify_pr_preview_result(&ctx.db, d.app_id, result.is_ok()).await;
+                    if !cancelled {
+                        notify_production_status(&ctx.db, d.id, d.app_id, result.is_ok()).await;
+                    }
                     match &result {
                         Ok(()) => {
                             crate::scheduler::dispatch_event(
@@ -2327,6 +2330,62 @@ pub async fn worker(ctx: Ctx) {
                 }
             }
         }
+    }
+}
+
+/// Destino do status de produção: commit publicado, repositório e GitHub App do app.
+struct CommitStatusTarget {
+    app_name: String,
+    repo: String,
+    sha: String,
+    url: Option<String>,
+    github_app: crate::db::GithubAppRow,
+    installation_id: i64,
+}
+
+/// None quando não há o que marcar: sem GitHub App instalado, sem commit ou preview de PR (tem status próprio).
+fn commit_status_target(db: &Db, dep_id: i64, app_id: i64) -> rusqlite::Result<Option<CommitStatusTarget>> {
+    if db.pr_preview_by_preview_app(app_id)?.is_some() {
+        return Ok(None);
+    }
+    let Some(app) = db.app(app_id)? else { return Ok(None) };
+    let Some(sha) = db.deployment(dep_id)?.and_then(|d| d.commit_sha) else { return Ok(None) };
+    let Some(repo) = crate::hook::repo_of_git_url(&app.source) else { return Ok(None) };
+    let Some(gh_id) = app.github_app_id else { return Ok(None) };
+    let Some(github_app) = db.github_app(gh_id)? else { return Ok(None) };
+    let Some(installation_id) = github_app.installation_id else { return Ok(None) };
+    let domain = match app.domain {
+        Some(d) => Some(d),
+        None => db.app_domains(app_id)?.into_iter().next().map(|d| d.domain),
+    };
+    let url = domain.map(|d| format!("https://{d}"));
+    Ok(Some(CommitStatusTarget { app_name: app.name, repo, sha, url, github_app, installation_id }))
+}
+
+/// Marca o commit no GitHub com o resultado do deploy de produção. Falha aqui não muda o deploy: vai para o log dele.
+async fn notify_production_status(db: &Db, dep_id: i64, app_id: i64, succeeded: bool) {
+    let sent = async {
+        let Some(t) = commit_status_target(db, dep_id, app_id).map_err(|e| e.to_string())? else { return Ok(()) };
+        let gh = &t.github_app;
+        let (tok, _) =
+            crate::integrations::github_app::create_installation_token(gh.app_id, &gh.pem, t.installation_id, None)
+                .await?;
+        let (state, desc) =
+            if succeeded { ("success", "Publicado no Cais") } else { ("failure", "Deploy no Cais falhou") };
+        crate::integrations::github_app::post_commit_status(
+            tok.expose(),
+            &t.repo,
+            &t.sha,
+            state,
+            t.url.as_deref(),
+            desc,
+            &format!("cais/{}", t.app_name),
+            None,
+        )
+        .await
+    };
+    if let Err::<(), String>(e) = sent.await {
+        db.log(dep_id, &format!("[cais] status do commit no GitHub não enviado: {e}"));
     }
 }
 
@@ -2558,6 +2617,36 @@ mod tests {
             pr_previews_enabled: false,
             node_id: None,
         }
+    }
+
+    #[test]
+    fn status_de_producao_so_com_app_instalado_e_commit_e_nunca_em_preview() {
+        use crate::db::{AppPatch, AppSpec, PatchField, test_spec};
+        let db = Db::open(":memory:").unwrap();
+        let gh =
+            |inst| db.create_github_app(1, "cais", "cais", "pem", "wh", "cid", "cs", "https://g", inst).unwrap().id;
+        let spec = |name| AppSpec {
+            source_kind: "git",
+            source: "https://github.com/dono/repo",
+            domain: Some("app.exemplo.com"),
+            ..test_spec(name)
+        };
+        let app = db.upsert_app(&spec("app")).unwrap();
+        let dep = db.enqueue(app.id, Some("abc123")).unwrap();
+        assert!(commit_status_target(&db, dep, app.id).unwrap().is_none(), "sem GitHub App");
+
+        let liga = |id| {
+            let patch = AppPatch { github_app_id: PatchField::Value(id), ..Default::default() };
+            db.patch_app_checked(app.id, &patch, |_| Ok(())).unwrap();
+        };
+        liga(gh(Some(99)));
+        let t = commit_status_target(&db, dep, app.id).unwrap().expect("deve marcar o commit");
+        assert_eq!((t.repo.as_str(), t.sha.as_str(), t.installation_id), ("dono/repo", "abc123", 99));
+        assert_eq!(t.url.as_deref(), Some("https://app.exemplo.com"));
+
+        let pai = db.upsert_app(&test_spec("pai")).unwrap();
+        db.upsert_pr_preview(pai.id, 7, "b", "abc123", false, None, None, Some(app.id), "running").unwrap();
+        assert!(commit_status_target(&db, dep, app.id).unwrap().is_none(), "preview tem status próprio");
     }
 
     #[test]
