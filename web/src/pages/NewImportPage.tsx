@@ -63,8 +63,8 @@ export function NewImportPage({
   useEffect(() => {
     if (pedido === null || appId === null) return;
     const controller = new AbortController();
-    const busca = pedido.slice(pedido.indexOf("/") + 1);
-    apiFetch<unknown>(`/api/integrations/github/${appId}/repos?q=${encodeURIComponent(busca)}`, {
+    // A API filtra por `full_name` contendo o termo: buscar `dono/nome` já traz o repo certo.
+    apiFetch<unknown>(`/api/integrations/github/${appId}/repos?q=${encodeURIComponent(pedido)}`, {
       signal: controller.signal,
     })
       .then((data) => {

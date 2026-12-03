@@ -2348,7 +2348,7 @@ html[data-theme-transition]::view-transition-new(root) {
 }
 
 .new-grid--repo {
-  grid-template-columns: minmax(0, 1fr) 280px;
+  grid-template-columns: 280px minmax(0, 1fr);
   align-items: start;
 }
 
