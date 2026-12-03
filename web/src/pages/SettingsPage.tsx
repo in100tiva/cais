@@ -64,6 +64,7 @@ export function SettingsPage({
     trusted_proxies: null,
   });
   const [hookDomain, setHookDomain] = useState("");
+  const [appsBaseDomain, setAppsBaseDomain] = useState("");
   const [trustedProxies, setTrustedProxies] = useState("");
   const [cfTeamDomain, setCfTeamDomain] = useState("");
   const [cfAud, setCfAud] = useState("");
@@ -131,6 +132,7 @@ export function SettingsPage({
     if (sRes.status === "fulfilled") {
       setSettings(sRes.value);
       setHookDomain(sRes.value.hook_domain || "");
+      setAppsBaseDomain(sRes.value.apps_base_domain || "");
       setTrustedProxies(sRes.value.trusted_proxies || "");
       setCfTeamDomain(sRes.value.cf_access_team_domain || "");
       setCfAud(sRes.value.cf_access_aud || "");
@@ -189,6 +191,7 @@ export function SettingsPage({
     try {
       const updated = await apiJson<SettingsData>("PUT", "/api/settings", {
         hook_domain: hookDomain.trim() || null,
+        apps_base_domain: appsBaseDomain.trim() || null,
         trusted_proxies: trustedProxies.trim() || null,
         cf_access_team_domain: cfTeamDomain.trim() || null,
         cf_access_aud: cfAud.trim() || null,
@@ -515,6 +518,17 @@ export function SettingsPage({
           </h2>
         </div>
         <form class="stack" onSubmit={handleSaveInstance}>
+          <div class="field">
+            <label class="field-label" for="apps-base-domain">{t("settings.appsBaseDomain")}</label>
+            <input
+              id="apps-base-domain"
+              class="input mono"
+              placeholder="apps.example.com"
+              value={appsBaseDomain}
+              onInput={(e) => setAppsBaseDomain((e.target as HTMLInputElement).value)}
+            />
+            <span class="muted" style={{ fontSize: "12px" }}>{t("settings.appsBaseDomainHint")}</span>
+          </div>
           <div class="grid-2">
             <div class="field">
               <label class="field-label">{t("settings.hookDomain")}</label>

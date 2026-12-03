@@ -42,6 +42,11 @@ export function AppsPage({
   const [createAppOpen, setCreateAppOpen] = useState(false);
   // `/apps?novo=1` (botão da Visão Geral) abre direto no import.
   const [importOpen, setImportOpen] = useState(() => new URLSearchParams(window.location.search).has("novo"));
+  const fecharImport = () => {
+    setImportOpen(false);
+    // Sem isto, recarregar a página reabriria o import.
+    if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
+  };
   const [createProjOpen, setCreateProjOpen] = useState(false);
   const [createEnvOpen, setCreateEnvOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AppView | null>(null);
@@ -567,15 +572,11 @@ export function AppsPage({
       )}
 
       <ImportAppModal
-        open={importOpen}
-        onClose={() => {
-          setImportOpen(false);
-          // Sem isto, recarregar a página reabriria o import.
-          if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
-        }}
+        open={importOpen && canCreateApp}
+        onClose={fecharImport}
         onNavigate={onNavigate}
         onManual={() => {
-          setImportOpen(false);
+          fecharImport();
           setCreateAppOpen(true);
         }}
       />

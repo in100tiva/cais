@@ -79,16 +79,18 @@ export function ImportDeployStep({ app, repo, values, onBack, onNavigate }: Prop
         .then((d) => {
           setDeploy(d);
           setPollErro(null);
-          if (deployTerminal(d.status)) return;
-          if (Date.now() - inicio >= PRAZO_DEPLOY_MS) {
-            setExpirou(true);
-            return;
-          }
-          timer = setTimeout(consultar, INTERVALO_POLL_MS);
+          if (!deployTerminal(d.status)) agendar();
         })
         .catch((e: unknown) => {
-          if (!controller.signal.aborted) setPollErro(mensagem(e));
+          if (controller.signal.aborted) return;
+          // Uma falha de rede não encerra o acompanhamento: o deploy continua no servidor.
+          setPollErro(mensagem(e));
+          agendar();
         });
+    };
+    const agendar = () => {
+      if (Date.now() - inicio >= PRAZO_DEPLOY_MS) setExpirou(true);
+      else timer = setTimeout(consultar, INTERVALO_POLL_MS);
     };
     consultar();
     return () => {
@@ -154,7 +156,7 @@ export function ImportDeployStep({ app, repo, values, onBack, onNavigate }: Prop
 
       {appId === null && erro === null && <p class="muted">{t("import.deploy.creating")}</p>}
 
-      {appId !== null && (
+      {appId !== null && erro === null && (
         <>
           <div class="row-between">
             <strong>{t("import.deploy.live")}</strong>

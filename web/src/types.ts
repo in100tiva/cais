@@ -185,6 +185,8 @@ export interface AppDomain {
   app_id: number;
   domain: string;
   is_primary: boolean;
+  /** Domínio automático `<app>.<domínio base>`. */
+  is_default?: boolean;
   redirect_www?: "to_www" | "to_apex" | string | null;
   has_basic_auth?: boolean;
   basic_auth_hash?: string | null;
@@ -394,6 +396,7 @@ export interface ClusterNode {
 export interface SettingsData {
   hook_domain: string | null;
   hook_url: string | null;
+  apps_base_domain?: string | null;
   language?: LocaleCode | string | null;
   trusted_proxies?: string | null;
   cf_access_team_domain?: string | null;
