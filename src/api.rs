@@ -7,7 +7,8 @@ use crate::compose;
 use crate::cron::validate_cron;
 use crate::databases;
 use crate::db::{
-    App, AppPatch, CloudflareZoneCache, Db, Deployment, GithubAppRow, PatchField, User, is_valid_language,
+    APPS_BASE_DOMAIN_KEY, App, AppPatch, CloudflareZoneCache, Db, Deployment, GithubAppRow, PatchField, User,
+    is_valid_language,
 };
 use crate::deploy::{self, CleanupReport, ContainerAction, Ctx};
 use crate::hook;
@@ -674,6 +675,9 @@ struct SettingsInput {
     cf_access_team_domain: PatchField<String>,
     #[serde(default, deserialize_with = "PatchField::deserialize_with")]
     cf_access_aud: PatchField<String>,
+    /// Base dos domínios automáticos (ex.: apps.exemplo.com.br). null ou "" desliga.
+    #[serde(default, deserialize_with = "PatchField::deserialize_with")]
+    apps_base_domain: PatchField<String>,
 }
 
 fn settings_view(ctx: &Ctx) -> Result<Json<serde_json::Value>, ApiError> {
@@ -683,6 +687,7 @@ fn settings_view(ctx: &Ctx) -> Result<Json<serde_json::Value>, ApiError> {
     let trusted_proxies = ctx.db.setting(TRUSTED_PROXIES_KEY)?.filter(|p| !p.is_empty());
     let cf_access_team_domain = ctx.db.setting("cf_access_team_domain")?.filter(|s| !s.is_empty());
     let cf_access_aud = ctx.db.setting("cf_access_aud")?.filter(|s| !s.is_empty());
+    let apps_base_domain = ctx.db.setting(APPS_BASE_DOMAIN_KEY)?.filter(|s| !s.is_empty());
     Ok(Json(json!({
         "hook_domain": domain,
         "hook_url": url,
@@ -690,6 +695,7 @@ fn settings_view(ctx: &Ctx) -> Result<Json<serde_json::Value>, ApiError> {
         "trusted_proxies": trusted_proxies,
         "cf_access_team_domain": cf_access_team_domain,
         "cf_access_aud": cf_access_aud,
+        "apps_base_domain": apps_base_domain,
     })))
 }
 
@@ -702,6 +708,18 @@ async fn put_settings(
     principal: Option<Extension<Principal>>,
     Json(input): Json<SettingsInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Valida a base antes de qualquer gravação, para não deixar escrita parcial.
+    let apps_base = match input.apps_base_domain {
+        PatchField::Absent => None,
+        PatchField::Null => Some(""),
+        PatchField::Value(ref base) => {
+            let base = base.trim();
+            if !base.is_empty() {
+                deploy::validate_domain(base).map_err(bad)?;
+            }
+            Some(base)
+        }
+    };
     match input.hook_domain {
         PatchField::Absent => {}
         PatchField::Null => {
@@ -768,6 +786,9 @@ async fn put_settings(
         PatchField::Absent => {}
         PatchField::Null => ctx.db.set_setting("cf_access_aud", "")?,
         PatchField::Value(ref aud) => ctx.db.set_setting("cf_access_aud", aud.trim())?,
+    }
+    if let Some(base) = apps_base {
+        ctx.db.set_setting(APPS_BASE_DOMAIN_KEY, base)?;
     }
     if let Some(Extension(p)) = principal {
         let _ = ctx.db.record_audit(&p.actor, "settings.update", "settings", "", None);
@@ -2701,12 +2722,206 @@ struct AppDomainInput {
     gzip: Option<bool>,
 }
 
-async fn list_app_domains(
+#[derive(Serialize)]
+struct AppDomainRow {
+    #[serde(flatten)]
+    domain: crate::db::AppDomain,
+    /// Domínio automático `<app>.<base>`, marcado na listagem em vez de guardado em coluna.
+    is_default: bool,
+}
+
+/// `<nome>.<base>` quando a base dos domínios automáticos está definida; None quando desligada.
+fn auto_app_domain(ctx: &Ctx, app_name: &str) -> Result<Option<String>, ApiError> {
+    let base = ctx.db.setting(APPS_BASE_DOMAIN_KEY)?.filter(|b| !b.is_empty());
+    Ok(base.map(|b| format!("{app_name}.{b}")))
+}
+
+async fn list_app_domains(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<Vec<AppDomainRow>>, ApiError> {
+    let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    let auto = auto_app_domain(&ctx, &app.name)?;
+    let rows = ctx
+        .db
+        .app_domains(id)?
+        .into_iter()
+        .map(|d| {
+            let is_default = auto.as_deref() == Some(d.domain.as_str());
+            AppDomainRow { domain: d, is_default }
+        })
+        .collect();
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct TlsAskQuery {
+    domain: Option<String>,
+}
+
+/// Permissão para o proxy emitir certificado: só domínio cadastrado em app_domains.
+async fn tls_ask(State(ctx): State<Ctx>, Query(q): Query<TlsAskQuery>) -> Result<StatusCode, ApiError> {
+    let domain =
+        q.domain.as_deref().map(str::trim).filter(|d| !d.is_empty()).ok_or_else(|| bad("domain obrigatório".into()))?;
+    if !crate::tls::valid_name(domain) {
+        return Err(bad("domain inválido".into()));
+    }
+    if ctx.db.app_domain_exists(domain)? { Ok(StatusCode::OK) } else { Err(not_found("domínio")) }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct DnsRecord {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: String,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct DnsCheck {
+    ok: bool,
+    found: Vec<String>,
+    expected: Vec<DnsRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TlsCheck {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DomainCheck {
+    domain: String,
+    dns: DnsCheck,
+    tls: TlsCheck,
+}
+
+const DOMAIN_CHECK_DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const DOMAIN_CHECK_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+const DOMAIN_CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Registros que o cliente cria para `domain` apontar ao Cais.
+/// simplificação: sufixo de dois níveis por lista curta (`.com.br`, `.co.uk`); fora dela o nome sai com um rótulo a mais, trocar por Public Suffix List se aparecer.
+fn expected_records(domain: &str, cname_target: Option<&str>, ips: &[Ipv4Addr]) -> Vec<DnsRecord> {
+    const SEGUNDO_NIVEL: &[&str] = &[
+        "com", "net", "org", "gov", "edu", "co", "ac", "adv", "art", "blog", "dev", "app", "eco", "emp", "eng", "ind",
+        "log", "med", "odo", "psi", "srv", "tur", "tv", "vet", "wiki",
+    ];
+    let labels: Vec<&str> = domain.split('.').collect();
+    let zone = match labels.as_slice() {
+        [.., sl, tl] if labels.len() >= 3 && tl.len() == 2 && SEGUNDO_NIVEL.contains(sl) => 3,
+        _ => 2,
+    };
+    if labels.len() <= zone {
+        return ips.iter().map(|ip| DnsRecord { kind: "A", name: "@".into(), value: ip.to_string() }).collect();
+    }
+    let name = labels[..labels.len() - zone].join(".");
+    let mut out = Vec::new();
+    if let Some(target) = cname_target {
+        out.push(DnsRecord { kind: "CNAME", name: name.clone(), value: target.into() });
+    }
+    out.extend(ips.iter().map(|ip| DnsRecord { kind: "A", name: name.clone(), value: ip.to_string() }));
+    out
+}
+
+/// Só IPv4: o registro A da checagem é IPv4.
+async fn resolve_ipv4(host: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let addrs = tokio::net::lookup_host((host, 443)).await.map_err(|e| format!("falha ao resolver {host}: {e}"))?;
+    let mut ips: Vec<Ipv4Addr> = addrs
+        .filter_map(|a| match a.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    ips.sort();
+    ips.dedup();
+    if ips.is_empty() {
+        return Err(format!("{host} não tem registro A (IPv4)"));
+    }
+    Ok(ips)
+}
+
+async fn resolve_ipv4_within(host: &str) -> Result<Vec<Ipv4Addr>, String> {
+    tokio::time::timeout(DOMAIN_CHECK_DNS_TIMEOUT, resolve_ipv4(host))
+        .await
+        .unwrap_or_else(|_| Err(format!("tempo esgotado ao resolver {host}")))
+}
+
+async fn check_dns(domain: &str, hook: Option<&str>, cname_target: Option<&str>) -> DnsCheck {
+    let Some(hook) = hook else {
+        return DnsCheck {
+            ok: false,
+            found: vec![],
+            expected: vec![],
+            error: Some("domínio público do Cais não configurado: defina hook_domain em Configurações".into()),
+        };
+    };
+    let (expected_ips, found) = tokio::join!(resolve_ipv4_within(hook), resolve_ipv4_within(domain));
+    let mut errors = Vec::new();
+    let expected_ips = expected_ips.unwrap_or_else(|e| {
+        errors.push(e);
+        vec![]
+    });
+    let found_ips = found.unwrap_or_else(|e| {
+        errors.push(e);
+        vec![]
+    });
+    let ok = expected_ips.iter().any(|ip| found_ips.contains(ip));
+    if !ok && errors.is_empty() {
+        errors.push("o domínio não aponta para o IP do Cais".into());
+    }
+    DnsCheck {
+        ok,
+        found: found_ips.iter().map(|ip| ip.to_string()).collect(),
+        expected: expected_records(domain, cname_target, &expected_ips),
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
+    }
+}
+
+async fn check_tls(domain: &str) -> TlsCheck {
+    // Qualquer status serve: o que interessa é o handshake TLS passar. Sem seguir redirect.
+    let res: Result<(), String> = async {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(DOMAIN_CHECK_TLS_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        client.get(format!("https://{domain}/")).send().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    match res {
+        Ok(()) => TlsCheck { ok: true, error: None },
+        Err(e) => TlsCheck { ok: false, error: Some(e) },
+    }
+}
+
+async fn check_app_domain(
     State(ctx): State<Ctx>,
-    Path(id): Path<i64>,
-) -> Result<Json<Vec<crate::db::AppDomain>>, ApiError> {
-    ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
-    Ok(Json(ctx.db.app_domains(id)?))
+    Path((id, item_id)): Path<(i64, i64)>,
+) -> Result<Json<DomainCheck>, ApiError> {
+    let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    let item = ctx.db.app_domains(id)?.into_iter().find(|d| d.id == item_id).ok_or_else(|| not_found("domínio"))?;
+    let hook = ctx.db.setting(HOOK_DOMAIN_KEY)?.filter(|h| !h.is_empty());
+    // O CNAME aponta ao domínio automático do app; para o próprio domínio automático, ao hook_domain.
+    let cname_target =
+        auto_app_domain(&ctx, &app.name)?.filter(|t| !t.eq_ignore_ascii_case(&item.domain)).or(hook.clone());
+    // HTTPS só depois do DNS: fora do IP do Cais o resultado não diz nada, e conectar no endereço
+    // que o domínio escolher daria a quem edita domínios uma sonda da rede interna.
+    let work = async {
+        let dns = check_dns(&item.domain, hook.as_deref(), cname_target.as_deref()).await;
+        let tls = if dns.ok { check_tls(&item.domain).await } else { TlsCheck { ok: false, error: None } };
+        (dns, tls)
+    };
+    let (dns, tls) = tokio::time::timeout(DOMAIN_CHECK_TOTAL_TIMEOUT, work).await.unwrap_or_else(|_| {
+        let msg = "tempo esgotado na checagem".to_string();
+        (
+            DnsCheck { ok: false, found: vec![], expected: vec![], error: Some(msg.clone()) },
+            TlsCheck { ok: false, error: Some(msg) },
+        )
+    });
+    Ok(Json(DomainCheck { domain: item.domain, dns, tls }))
 }
 
 async fn upsert_app_domain(
@@ -4903,6 +5118,8 @@ async fn spa_fallback(uri: Uri) -> Response {
         || path.starts_with("api/")
         || path.starts_with("hooks/")
         || path == "healthz"
+        || path == "tls"
+        || path.starts_with("tls/")
         || path == "status"
         || path == "mcp"
         || path.starts_with("mcp/")
@@ -4990,6 +5207,7 @@ fn router_with_oauth_override(
         .route("/apps/{id}/logs", get(app_runtime_logs))
         .route("/apps/{id}/domains", get(list_app_domains).post(upsert_app_domain))
         .route("/apps/{id}/domains/{item_id}", delete(delete_app_domain))
+        .route("/apps/{id}/domains/{item_id}/check", get(check_app_domain))
         .route("/apps/{id}/volumes", get(list_volumes).post(create_volume))
         .route("/apps/{id}/volumes/{item_id}", delete(delete_volume))
         .route("/apps/{id}/files", get(list_files).post(upsert_file))
@@ -5057,6 +5275,8 @@ fn router_with_oauth_override(
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        // Sem auth: o proxy consulta antes de emitir certificado.
+        .route("/tls/ask", get(tls_ask))
         .route("/status", get(status_page))
         // Login, OAuth2 passwordless, GitHub App callback (state nonce) e terminal WebSocket tratam auth própria.
         .route("/api/auth/providers", get(auth_providers))
@@ -5230,7 +5450,8 @@ GlvqZdKBzKerbVBRqaVezOeV
                 "language": "pt-BR",
                 "trusted_proxies": null,
                 "cf_access_team_domain": null,
-                "cf_access_aud": null
+                "cf_access_aud": null,
+                "apps_base_domain": null
             })
         );
 
@@ -5271,7 +5492,8 @@ GlvqZdKBzKerbVBRqaVezOeV
                 "language": "pt-BR",
                 "trusted_proxies": null,
                 "cf_access_team_domain": null,
-                "cf_access_aud": null
+                "cf_access_aud": null,
+                "apps_base_domain": null
             })
         );
 
@@ -5286,6 +5508,197 @@ GlvqZdKBzKerbVBRqaVezOeV
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["hook_domain"], json!(null));
         assert_eq!(v["hook_url"], json!(null));
+    }
+
+    #[test]
+    fn expected_records_apex_usa_a_em_arroba() {
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        assert_eq!(
+            expected_records("exemplo.com", Some("exemplo.cais.dev"), &[ip]),
+            vec![DnsRecord { kind: "A", name: "@".into(), value: "203.0.113.7".into() }]
+        );
+    }
+
+    #[test]
+    fn expected_records_sufixo_de_dois_niveis() {
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let a = |name: &str| DnsRecord { kind: "A", name: name.into(), value: "203.0.113.7".into() };
+        assert_eq!(expected_records("cliente.com.br", None, &[ip]), vec![a("@")]);
+        assert_eq!(expected_records("app.cliente.com.br", None, &[ip]), vec![a("app")]);
+        assert_eq!(expected_records("www.loja.co.uk", None, &[ip]), vec![a("www")]);
+        // ccTLD sem segundo nível conhecido continua com 2 rótulos.
+        assert_eq!(expected_records("app.empresa.io", None, &[ip]), vec![a("app")]);
+    }
+
+    #[test]
+    fn expected_records_subdominio_tem_cname_e_a() {
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        assert_eq!(
+            expected_records("app.exemplo.com", Some("exemplo.cais.dev"), &[ip]),
+            vec![
+                DnsRecord { kind: "CNAME", name: "app".into(), value: "exemplo.cais.dev".into() },
+                DnsRecord { kind: "A", name: "app".into(), value: "203.0.113.7".into() },
+            ]
+        );
+        assert_eq!(
+            expected_records("app.exemplo.com", None, &[ip]),
+            vec![DnsRecord { kind: "A", name: "app".into(), value: "203.0.113.7".into() }]
+        );
+    }
+
+    #[tokio::test]
+    async fn criacao_de_app_gera_dominio_automatico_so_com_base_definida() {
+        let (addr, _, _tx) = spawn_api().await;
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "semauto", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v, json!([]));
+
+        let (s, v) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "apps_base_domain": "exemplo.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["apps_base_domain"], json!("exemplo.com"));
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "site", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let auto = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["domain"] == json!("site.exemplo.com"))
+            .expect("domínio automático ausente");
+        assert_eq!(auto["is_default"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn colisao_do_dominio_automatico_nao_quebra_a_criacao() {
+        let (addr, _, _tx) = spawn_api().await;
+        let (s, v) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "apps_base_domain": "exemplo.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // outro app já ocupa o nome que o automático do "site" geraria
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "outro", "image": "nginx", "port": 80, "domain": "site.exemplo.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "site", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        let (s, v) = req_json(addr, "GET", &format!("/api/apps/{id}/domains"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v.as_array().unwrap().iter().all(|d| d["is_default"] != json!(true)));
+    }
+
+    #[tokio::test]
+    async fn tls_ask_responde_200_so_para_dominio_cadastrado() {
+        let (addr, _, _tx) = spawn_api().await;
+        let (s, v) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "apps_base_domain": "exemplo.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "app", "image": "nginx", "port": 80 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+
+        let (s, body) = req_raw(addr, "GET", "/tls/ask?domain=app.exemplo.com", &[], &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body, "");
+        // Domínio guardado no campo antigo apps.domain também é atendido pelo proxy.
+        let (s, v) = req_json(
+            addr,
+            "POST",
+            "/api/apps",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "name": "legado", "image": "nginx", "port": 80, "domain": "legado.outro.com" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, _) = req_raw(addr, "GET", "/tls/ask?domain=legado.outro.com", &[], &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = req_raw(addr, "GET", "/tls/ask?domain=naoexiste.exemplo.com", &[], &[]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = req_raw(addr, "GET", "/tls/ask", &[], &[]).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = req_raw(addr, "GET", "/tls/ask?domain=ruim", &[], &[]).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn put_settings_recusa_base_invalida_sem_gravar_nada() {
+        let (addr, _, _tx) = spawn_api().await;
+        for ruim in ["sem-ponto", "exemplo.123", "com espaco.com", "*.exemplo.com"] {
+            let (s, _) =
+                req_json(addr, "PUT", "/api/settings", Some(ADMIN_TOKEN), Some(json!({ "apps_base_domain": ruim })))
+                    .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "aceitou {ruim}");
+        }
+        // base inválida junto com outro campo: nem o outro campo pode ser gravado
+        let (s, _) = req_json(
+            addr,
+            "PUT",
+            "/api/settings",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "hook_domain": "hooks.exemplo.com", "apps_base_domain": "sem-ponto" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, v) = req_json(addr, "GET", "/api/settings", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["hook_domain"], json!(null));
+        assert_eq!(v["apps_base_domain"], json!(null));
     }
 
     #[tokio::test]

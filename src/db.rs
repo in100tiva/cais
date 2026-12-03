@@ -17,6 +17,8 @@ pub struct Db {
 
 const SENSITIVE_SETTINGS: &[&str] = &["hook_secret", "cloudflare_token"];
 pub const ALLOWED_LANGUAGES: &[&str] = &["pt-BR", "en", "zh-CN", "hi", "es", "fr"];
+/// Base dos domínios automáticos (`<app>.<base>`). Vazio ou ausente = desligado.
+pub const APPS_BASE_DOMAIN_KEY: &str = "apps_base_domain";
 
 pub fn is_valid_language(lang: &str) -> bool {
     ALLOWED_LANGUAGES.contains(&lang)
@@ -1202,6 +1204,42 @@ fn hook_domain_conflict_err() -> rusqlite::Error {
     )
 }
 
+/// Cria `<app>.<base>` com os defaults do POST de domínio, na mesma transação do INSERT do app.
+/// Colisão ou nome inválido só registram aviso: a criação do app não pode falhar por isso.
+fn insert_auto_app_domain(tx: &rusqlite::Transaction<'_>, app_id: i64, app_name: &str) -> R<()> {
+    let base: Option<String> = tx
+        .query_row("SELECT value FROM settings WHERE key = ?1", [APPS_BASE_DOMAIN_KEY], |r| r.get(0))
+        .optional()?
+        .filter(|s: &String| !s.is_empty());
+    let Some(base) = base else { return Ok(()) };
+    let domain = format!("{app_name}.{base}");
+    if let Err(e) = crate::deploy::validate_domain(&domain) {
+        log!("cais: domínio automático de {app_name} não criado: {e}");
+        return Ok(());
+    }
+    // O dono já escolheu esse mesmo domínio no próprio app: não duplicar.
+    let proprio: Option<String> = tx.query_row("SELECT domain FROM apps WHERE id = ?1", [app_id], |r| r.get(0))?;
+    if proprio.is_some_and(|d| d.eq_ignore_ascii_case(&domain)) {
+        return Ok(());
+    }
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM apps WHERE domain = ?1 AND id != ?2)
+            OR EXISTS(SELECT 1 FROM app_domains WHERE domain = ?1)
+            OR EXISTS(SELECT 1 FROM settings WHERE key = 'hook_domain' AND value = ?1)",
+        params![domain, app_id],
+        |r| r.get(0),
+    )?;
+    if taken {
+        log!("cais: domínio automático {domain} já está em uso; app {app_name} criado sem ele");
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO app_domains (app_id, domain, is_primary, gzip, maintenance_mode) VALUES (?1, ?2, 0, 1, 0)",
+        params![app_id, domain],
+    )?;
+    Ok(())
+}
+
 fn resolve_opt<T>(patch: PatchField<T>, existing: Option<T>) -> Option<T> {
     match patch {
         PatchField::Absent => existing,
@@ -1621,6 +1659,7 @@ impl Db {
                 row
             }
         };
+        let creating = existing.is_none();
 
         if let Some(ref cur) = existing {
             let doomed: bool =
@@ -1968,6 +2007,9 @@ impl Db {
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        if creating {
+            insert_auto_app_domain(&tx, id, &candidate.name)?;
+        }
         tx.commit()?;
 
         candidate.id = id;
@@ -2758,6 +2800,16 @@ impl Db {
         let changed =
             self.conn().execute("DELETE FROM app_domains WHERE id = ?1 AND app_id = ?2", params![domain_id, app_id])?;
         Ok(changed > 0)
+    }
+
+    pub fn app_domain_exists(&self, domain: &str) -> R<bool> {
+        // Os mesmos hosts que `proxy_routes` atende: app_domains e o campo antigo apps.domain.
+        self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_domains WHERE lower(domain) = lower(?1))
+                OR EXISTS(SELECT 1 FROM apps WHERE lower(domain) = lower(?1))",
+            [domain],
+            |r| r.get(0),
+        )
     }
 
     pub fn ssl_certificates(&self) -> R<Vec<SslCertificateInfo>> {
