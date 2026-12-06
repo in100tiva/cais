@@ -2987,10 +2987,12 @@ impl Db {
         st.query_map(params![docker_name, app_id], |r| r.get(0))?.collect()
     }
 
-    /// Nomes no Docker de todos os volumes vinculados a algum app.
+    /// Nomes no Docker dos volumes em uso por algum app. Vínculo que ainda não teve o volume
+    /// criado para ele não conta: um volume com esse nome é sobra de outro app, e precisa
+    /// aparecer em "Volumes sem app" para poder ser apagado.
     pub fn volume_docker_names(&self) -> R<std::collections::HashSet<String>> {
         let conn = self.conn();
-        let mut st = conn.prepare("SELECT DISTINCT docker_name FROM volumes")?;
+        let mut st = conn.prepare("SELECT DISTINCT docker_name FROM volumes WHERE provisioned = 1")?;
         st.query_map([], |r| r.get(0))?.collect()
     }
 
@@ -5396,6 +5398,8 @@ mod tests {
             for nome in nomes {
                 let v = db.create_volume(*app, nome, &format!("/{nome}"), false, false).unwrap().unwrap();
                 assert_eq!(v.docker_name, format!("cais-vol-{app}-{nome}"));
+                // Como depois do primeiro deploy: só vínculo com volume criado conta como "em uso".
+                db.set_volume_provisioned(v.id).unwrap();
             }
         }
         let todos = db.volume_docker_names().unwrap();

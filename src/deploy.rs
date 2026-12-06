@@ -1352,19 +1352,26 @@ impl ExtraMounts {
 /// de um app apagado fica órfão até alguém decidir, e nunca é herdado em silêncio.
 async fn ensure_docker_volume(ctx: &Ctx, app: &App, vol: &crate::db::AppVolume) -> Result<(), String> {
     let docker_name = vol.docker_name.as_str();
-    if docker_output(ctx, &["volume", "inspect", "-f", "{{.Name}}", docker_name]).await.is_ok() {
-        if vol.provisioned {
-            return Ok(());
+    match docker_output(ctx, &["volume", "inspect", "-f", "{{.Name}}", docker_name]).await {
+        Ok(_) if vol.provisioned => return Ok(()),
+        Ok(_) => {
+            return Err(format!(
+                "já existe no Docker um volume '{docker_name}' que não foi criado para este vínculo (sobrou de um app ou vínculo apagado). Apague-o em \"Volumes sem app\" ou use outro nome de volume."
+            ));
         }
-        return Err(format!(
-            "já existe no Docker um volume '{docker_name}' que não foi criado para este vínculo (sobrou de um app ou vínculo apagado). Apague-o em \"Volumes sem app\" ou use outro nome de volume."
-        ));
+        Err(e) if e.to_ascii_lowercase().contains("no such volume") => {}
+        // Sem saber se o volume existe não dá para marcá-lo como deste vínculo.
+        Err(e) => return Err(format!("não consegui consultar o volume '{docker_name}': {e}")),
     }
+    // A marca vem antes da criação, com o volume comprovadamente ausente: se o cais cair entre
+    // as duas, o próximo deploy cria o volume. Na ordem inversa sobraria um volume vazio, criado
+    // pelo cais, recusado para sempre.
+    ctx.db.set_volume_provisioned(vol.id).map_err(|e| e.to_string())?;
     let owner = format!("cais.app={}", app.name);
     docker_output(ctx, &["volume", "create", "--label", VOLUME_LABEL, "--label", &owner, docker_name])
         .await
         .map_err(|e| format!("não consegui criar o volume '{docker_name}': {e}"))?;
-    ctx.db.set_volume_provisioned(vol.id).map_err(|e| e.to_string())
+    Ok(())
 }
 
 async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<String>) -> Result<ExtraMounts, String> {
@@ -3228,6 +3235,12 @@ mod tests {
         let recriado = crate::db::AppVolume { provisioned: false, ..va.clone() };
         let err = ensure_docker_volume(&ctx, &app_a, &recriado).await.unwrap_err();
         assert!(err.contains("Volumes sem app"), "{err}");
+        // Docker sem resposta: sem saber se o volume existe, o vínculo não vira "deste app".
+        let mut sem_docker = ctx.clone();
+        sem_docker.docker = "/bin/false".into();
+        let novo = db.create_volume(app_b.id, "outro", "/outro", false, false).unwrap().unwrap();
+        assert!(ensure_docker_volume(&sem_docker, &app_b, &novo).await.is_err());
+        assert!(!db.volume(novo.id).unwrap().unwrap().provisioned);
         let label =
             docker_output(&ctx, &["volume", "inspect", "-f", "{{index .Labels \"cais.app\"}}", &va.docker_name])
                 .await
