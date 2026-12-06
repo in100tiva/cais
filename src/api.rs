@@ -3172,9 +3172,13 @@ async fn purge_volume(
             format!("os dados deste volume também são usados por: {}. Remova só o vínculo.", sharers.join(", ")),
         ));
     }
-    remove_docker_volume(&ctx, &volume.docker_name).await?;
+    // Vínculo que nunca teve volume criado não tem dados seus: um volume com esse nome sobrou
+    // de outro app e só sai por "Volumes sem app".
+    if volume.provisioned {
+        remove_docker_volume(&ctx, &volume.docker_name).await?;
+    }
     ctx.db.delete_volume(id, item_id)?;
-    Ok(Json(json!({ "deleted": true, "purged": true })))
+    Ok(Json(json!({ "deleted": true, "purged": volume.provisioned })))
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -5554,6 +5558,18 @@ mod tests {
             assert_eq!(s, StatusCode::BAD_REQUEST, "aceitou {ruim:?}: {v}");
         }
         assert_eq!(ctx.db.app_volumes(loja).unwrap().len(), 1);
+
+        // Vínculo novo, volume já existente no Docker: é sobra de outro app. Aparece como órfão
+        // (é ali que o deploy manda apagar) e "apagar dados" pelo vínculo não toca nele.
+        let (_, orfaos) = call("GET", "/api/volumes/orphans".into(), None).await;
+        assert!(orfaos.as_array().unwrap().iter().any(|o| o["name"] == "cais-vol-1-dados"), "{orfaos}");
+        let extra = json!({ "name": "extra", "container_path": "/extra" });
+        let (_, e) = call("POST", format!("/api/apps/{blog}/volumes"), Some(extra)).await;
+        let (s, v) = call("DELETE", format!("/api/apps/{blog}/volumes/{}/data", e["id"]), None).await;
+        assert_eq!((s, v["purged"].clone()), (StatusCode::OK, json!(false)));
+        assert!(!log().contains("volume rm"), "{}", log());
+        // Depois do primeiro deploy o volume é do vínculo.
+        ctx.db.set_volume_provisioned(a["id"].as_i64().unwrap()).unwrap();
 
         // Órfãos: só o que nenhum app referencia. Em uso, banco gerenciado e nome inventado = 404.
         let (s, orfaos) = call("GET", "/api/volumes/orphans".into(), None).await;
