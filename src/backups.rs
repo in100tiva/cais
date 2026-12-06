@@ -161,6 +161,9 @@ async fn execute_backup(
             let vol_id = source_id.ok_or_else(|| "source_id obrigatório para backup de volume".to_string())?;
             let vol =
                 ctx.db.volume(vol_id).map_err(|e| e.to_string())?.ok_or_else(|| "volume não encontrado".to_string())?;
+            if !crate::deploy::volume_is_usable(&ctx.db, &vol) {
+                return Err(format!("o volume '{}' aponta para um volume gerenciado pelo cais", vol.name));
+            }
             (vol.docker_name, "tar.gz")
         }
         other => return Err(format!("tipo de backup não suportado: {other}")),

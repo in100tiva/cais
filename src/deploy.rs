@@ -1371,6 +1371,10 @@ async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<Stri
     let mut mounts = Vec::new();
     let volumes = ctx.db.app_volumes(app.id).map_err(|e| e.to_string())?;
     for vol in &volumes {
+        // App em nó remoto roda em outro Docker: nada de criar volume neste servidor.
+        if app.node_id.is_some() {
+            break;
+        }
         validate_docker_volume_ref(&vol.docker_name)?;
         validate_container_path(&vol.container_path)?;
         if !volume_is_usable(&ctx.db, vol) {
@@ -2121,6 +2125,9 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
     if let Some(ref p) = env_file {
         write_env_file(Path::new(p), &env_file_content(&single_env)).await?;
     }
+
+    // Como no deploy: um volume criado agora (o anterior foi apagado) nasce do root.
+    ensure_volume_ownership(ctx, target_dep_id, &image, &extra.volumes).await;
 
     // Volume exclusivo: a versão atual sai antes de a anterior voltar, como no deploy.
     let mut stopped = Vec::new();
