@@ -2507,8 +2507,13 @@ async fn rollback_app(
     if ctx.db.has_active_deployment(id)? {
         return Err(ApiError(StatusCode::CONFLICT, "há um deploy ativo em andamento".into()));
     }
-    let container =
-        deploy::rollback_to_deployment(&ctx, id, dep_id).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    // Tarefa própria: se o cliente desconectar no meio, o rollback termina (ou desfaz) em vez
+    // de ser abandonado com o container antigo parado.
+    let task_ctx = ctx.clone();
+    let container = tokio::spawn(async move { deploy::rollback_to_deployment(&task_ctx, id, dep_id).await })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
     let _ = ctx.db.record_audit(&p.actor, "app.rollback", &format!("app:{id}"), &format!("dep:{dep_id}"), None);
     let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
     Ok(Json(json!({ "container": container, "app": view_app(&ctx.db, app)? })))
@@ -3113,7 +3118,9 @@ async fn create_volume(
     let volume = ctx
         .db
         .create_volume(id, input.name.trim(), input.container_path.trim(), input.read_only, input.exclusive)?
-        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "este app já tem um volume com esse nome".into()))?;
+        .ok_or_else(|| {
+            ApiError(StatusCode::CONFLICT, "este app já tem um volume com esse nome ou nesse caminho".into())
+        })?;
     Ok(Json(view_volume(&ctx.db, volume)?))
 }
 
@@ -3721,7 +3728,13 @@ async fn restore_backup_run_now(
     Extension(p): Extension<Principal>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let msg = backups::restore_run(&ctx, id).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    // Tarefa própria: a restauração para apps e precisa chegar ao fim para religá-los, mesmo
+    // que o cliente desista de esperar.
+    let task_ctx = ctx.clone();
+    let msg = tokio::spawn(async move { backups::restore_run(&task_ctx, id).await })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
     let _ = ctx.db.record_audit(&p.actor, "backup.restore", &format!("run:{id}"), "", None);
     Ok(Json(json!({ "message": msg })))
 }

@@ -220,15 +220,12 @@ pub fn is_legacy_volume(vol: &crate::db::AppVolume) -> bool {
     vol.docker_name != docker_volume_name(vol.app_id, &vol.name)
 }
 
-/// Um volume legado não pode apontar para o que o cais gerencia para outro dono.
-fn legacy_volume_is_reserved(docker_name: &str) -> bool {
-    ["cais-db-", "cais-vol-"].iter().any(|p| docker_name.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
-}
-
-/// O vínculo pode ser montado, copiado e restaurado? Só não pode o legado que aponta para um
-/// nome que o cais gerencia para outro dono (banco gerenciado, volume de outro app).
-pub fn volume_is_usable(vol: &crate::db::AppVolume) -> bool {
-    !(is_legacy_volume(vol) && legacy_volume_is_reserved(&vol.docker_name))
+/// O vínculo pode ser montado, copiado e restaurado? Só não pode o legado cujo nome é o
+/// volume de um banco gerenciado ou o volume isolado de outro app. A consulta é ao que
+/// existe de fato, não ao prefixo: o template antigo criava `cais-<app>-vol-<n>`, e um app
+/// chamado `db-main` tem um volume legado legítimo que começa por `cais-db-`.
+pub fn volume_is_usable(db: &Db, vol: &crate::db::AppVolume) -> bool {
+    !is_legacy_volume(vol) || !db.volume_name_is_foreign(&vol.docker_name, vol.app_id).unwrap_or(true)
 }
 
 /// `Config.User` da imagem na forma em que pode ir como argumento do `chown`, ou `None` quando
@@ -1349,8 +1346,18 @@ impl ExtraMounts {
 /// Cria o volume só se não existir: assim os rótulos (dono e marca do cais) entram na criação
 /// e um volume que já tem dados nunca é tocado.
 async fn ensure_docker_volume(ctx: &Ctx, app: &App, docker_name: &str) -> Result<(), String> {
-    if docker_output(ctx, &["volume", "inspect", "-f", "{{.Name}}", docker_name]).await.is_ok() {
-        return Ok(());
+    if let Ok(owner) =
+        docker_output(ctx, &["volume", "inspect", "-f", "{{index .Labels \"cais.app\"}}", docker_name]).await
+    {
+        // O SQLite reaproveita o id de um app apagado: sem esta conferência o app novo
+        // herdaria, pelo mesmo `cais-vol-<id>-<nome>`, os dados que o antigo deixou.
+        let owner = owner.trim();
+        if owner.is_empty() || owner == "<no value>" || owner == app.name {
+            return Ok(());
+        }
+        return Err(format!(
+            "o volume '{docker_name}' já existe e guarda dados do app '{owner}', que não é este. Apague-o em \"Volumes sem app\" ou use outro nome de volume."
+        ));
     }
     let owner = format!("cais.app={}", app.name);
     docker_output(ctx, &["volume", "create", "--label", VOLUME_LABEL, "--label", &owner, docker_name])
@@ -1365,7 +1372,7 @@ async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<Stri
     for vol in &volumes {
         validate_docker_volume_ref(&vol.docker_name)?;
         validate_container_path(&vol.container_path)?;
-        if !volume_is_usable(vol) {
+        if !volume_is_usable(&ctx.db, vol) {
             return Err(format!(
                 "o volume '{}' aponta para um volume gerenciado pelo cais ('{}'): remova o vínculo e crie um volume novo",
                 vol.name, vol.docker_name
@@ -1499,10 +1506,23 @@ async fn rollback(
     let _ = docker(ctx, dep, &["rm", "-f", new], scrubber, SHORT, None).await;
     for old in stopped {
         ctx.db.log(dep, &format!("revertendo: religando {old}"));
-        let _ = docker(ctx, dep, &["start", old], scrubber, SHORT, None).await;
     }
+    restart_stopped(ctx, app, stopped).await;
     if app.source_kind == "git" {
         let _ = docker_output(ctx, &["rmi", image]).await;
+    }
+}
+
+/// Religa os containers parados para a troca. Na rede bridge o container pode voltar com outro
+/// IP, então o endereço do que estava no ar é lido de novo e regravado para o proxy.
+async fn restart_stopped(ctx: &Ctx, app: &App, stopped: &[String]) {
+    for old in stopped {
+        let _ = docker_output(ctx, &["start", old]).await;
+        if app.container.as_deref() == Some(old.as_str())
+            && let Ok(upstream) = inspect_live_upstream(ctx, old, app.port, app.upstream.as_deref()).await
+        {
+            let _ = ctx.db.set_app_upstream(app.id, upstream.as_deref());
+        }
     }
 }
 
@@ -1884,8 +1904,20 @@ async fn deploy(
         };
         for old in running {
             ctx.db.log(dep, &format!("{why}: parando {old} antes de subir o novo"));
-            let _ = docker(ctx, dep, &["stop", &old], &scrubber, SHORT, Some(cancel.clone())).await;
+            // Sem cancelamento: um `stop` interrompido no meio deixa o container morrendo
+            // sozinho depois, sem ninguém para religar. E se ele não parou, o novo não sobe:
+            // dois processos no mesmo volume é justamente o que esta etapa evita.
+            let res = docker(ctx, dep, &["stop", &old], &scrubber, SHORT, None).await;
             stopped.push(old);
+            if let Err(e) = res {
+                restart_stopped(ctx, app, &stopped).await;
+                let _ = tokio::fs::remove_file(&env_path).await;
+                let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+                if app.source_kind == "git" {
+                    let _ = docker_output(ctx, &["rmi", &image]).await;
+                }
+                return Err(format!("não consegui parar o container atual: {e}"));
+            }
         }
     }
 
@@ -2092,9 +2124,22 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
     // Volume exclusivo: a versão atual sai antes de a anterior voltar, como no deploy.
     let mut stopped = Vec::new();
     if extra.exclusive_volume().is_some() {
-        for old in app_containers(ctx, &app.name, false).await.unwrap_or_default() {
-            let _ = docker_output(ctx, &["stop", &old]).await;
+        let abort = |e: String| async {
+            let _ = tokio::fs::remove_file(&env_path).await;
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+            e
+        };
+        let running = match app_containers(ctx, &app.name, false).await {
+            Ok(running) => running,
+            Err(e) => return Err(abort(e).await),
+        };
+        for old in running {
+            let res = docker_output(ctx, &["stop", &old]).await;
             stopped.push(old);
+            if let Err(e) = res {
+                restart_stopped(ctx, &app, &stopped).await;
+                return Err(abort(format!("não consegui parar o container atual: {e}")).await);
+            }
         }
     }
 
@@ -2104,7 +2149,11 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
     let mut tries = 0;
     let run_res = loop {
         if rolling_loopback {
-            host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
+            // Sem `?`: com o container antigo já parado, todo erro tem de passar pelo desfazer.
+            match ctx.db.claim_next_port(PORT_FIRST, PORT_LAST) {
+                Ok(port) => host_port = Some(port),
+                Err(e) => break Err(e.to_string()),
+            }
         }
         let args = run_args_with_mounts(
             &app,
@@ -2153,15 +2202,19 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
         Err(e) => {
             let _ = docker_output(ctx, &["rm", "-f", &new]).await;
             let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
-            for old in &stopped {
-                let _ = docker_output(ctx, &["start", old]).await;
-            }
+            restart_stopped(ctx, &app, &stopped).await;
             return Err(e);
         }
     };
 
     let up_str = upstream.map(|a| a.to_string());
-    ctx.db.bump_fence_and_set_live(app.id, &new, up_str.as_deref()).map_err(|e| e.to_string())?;
+    if let Err(e) = ctx.db.bump_fence_and_set_live(app.id, &new, up_str.as_deref()) {
+        // O banco segue apontando para o antigo: ele volta e o novo sai.
+        let _ = docker_output(ctx, &["rm", "-f", &new]).await;
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+        restart_stopped(ctx, &app, &stopped).await;
+        return Err(e.to_string());
+    }
     let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
     tokio::time::sleep(drain).await;
     for old in app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new) {
@@ -2988,14 +3041,28 @@ mod tests {
 
     #[test]
     fn volume_legado_nao_alcanca_o_que_o_cais_gerencia_para_outro_dono() {
-        assert!(volume_is_usable(&vol(1, "dados", &docker_volume_name(1, "dados"))));
-        assert!(!is_legacy_volume(&vol(1, "dados", "cais-vol-1-dados")));
+        let db = Db::open(":memory:").unwrap();
+        let a = db.upsert_app(&crate::db::test_spec("db-main")).unwrap();
+        let b = db.upsert_app(&crate::db::test_spec("blog")).unwrap();
+        let do_blog = db.create_volume(b.id, "dados", "/data", false, false).unwrap().unwrap();
+        let creds = crate::db::DatabaseCredentials {
+            username: "u".into(),
+            password: "p".into(),
+            database: "d".into(),
+            internal_host: "h".into(),
+            internal_port: 5432,
+        };
+        db.create_database(None, "pg", "postgres", "16", false, "cais-db-pg-data", "rede", None, &creds).unwrap();
+
+        assert!(volume_is_usable(&db, &do_blog) && !is_legacy_volume(&do_blog));
         // Legado comum: continua montando o volume de nome global que já tinha os dados.
-        let legado = vol(1, "dados", "dados");
-        assert!(is_legacy_volume(&legado) && volume_is_usable(&legado));
+        let legado = vol(a.id, "dados", "dados");
+        assert!(is_legacy_volume(&legado) && volume_is_usable(&db, &legado));
+        // Volume do template antigo num app chamado `db-main`: parece reservado, mas é dele.
+        assert!(volume_is_usable(&db, &vol(a.id, "cais-db-main-vol-0", "cais-db-main-vol-0")));
         // Legado que aponta para o banco gerenciado ou para o volume isolado de outro app.
-        for alvo in ["cais-db-pg", "CAIS-DB-pg", "cais-vol-2-dados", "Cais-Vol-2-dados"] {
-            assert!(!volume_is_usable(&vol(1, alvo, alvo)), "{alvo}");
+        for alvo in ["cais-db-pg-data", do_blog.docker_name.as_str()] {
+            assert!(!volume_is_usable(&db, &vol(a.id, alvo, alvo)), "{alvo}");
         }
     }
 
@@ -3129,6 +3196,8 @@ mod tests {
         ensure_docker_volume(&ctx, &app_a, &va.docker_name).await.unwrap();
         ensure_docker_volume(&ctx, &app_b, &vb.docker_name).await.unwrap();
         ensure_docker_volume(&ctx, &app_a, &va.docker_name).await.unwrap();
+        // Id de app reaproveitado: outro app não herda um volume que já tem dono.
+        assert!(ensure_docker_volume(&ctx, &app_b, &va.docker_name).await.is_err());
         let label =
             docker_output(&ctx, &["volume", "inspect", "-f", "{{index .Labels \"cais.app\"}}", &va.docker_name])
                 .await

@@ -156,8 +156,13 @@ async fn dispatch_tool(
         "rollback_app" => {
             let app_id = args["app_id"].as_i64().ok_or((-32602, "app_id inteiro obrigatório".into()))?;
             let dep_id = args["deployment_id"].as_i64().ok_or((-32602, "deployment_id inteiro obrigatório".into()))?;
+            // Tarefa própria: cliente que desconecta não abandona o rollback no meio.
+            let task_ctx = ctx.clone();
             let container =
-                Box::pin(deploy::rollback_to_deployment(ctx, app_id, dep_id)).await.map_err(|e| (-32000, e))?;
+                tokio::spawn(async move { deploy::rollback_to_deployment(&task_ctx, app_id, dep_id).await })
+                    .await
+                    .map_err(|e| (-32000, e.to_string()))?
+                    .map_err(|e| (-32000, e))?;
             let _ = ctx.db.record_audit(
                 &principal.actor,
                 "mcp.rollback_app",

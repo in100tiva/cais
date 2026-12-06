@@ -2918,7 +2918,8 @@ impl Db {
                 &format!(
                     "INSERT INTO volumes (app_id, name, container_path, read_only, docker_name, exclusive)
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6
-                     WHERE NOT EXISTS (SELECT 1 FROM volumes WHERE docker_name = ?5 OR (app_id = ?1 AND name = ?2))
+                     WHERE NOT EXISTS (SELECT 1 FROM volumes WHERE docker_name = ?5
+                                       OR (app_id = ?1 AND (name = ?2 OR container_path = ?3)))
                      RETURNING {VOLUME_COLS}"
                 ),
                 params![app_id, name, container_path, i64::from(read_only), docker_name, i64::from(exclusive)],
@@ -2949,6 +2950,17 @@ impl Db {
         let conn = self.conn();
         let mut st = conn.prepare(&format!("SELECT {VOLUME_COLS} FROM volumes WHERE docker_name = ?1 ORDER BY id"))?;
         st.query_map([docker_name], row_volume)?.collect()
+    }
+
+    /// O nome é o volume de um banco gerenciado ou o volume isolado (não legado) de outro app?
+    pub fn volume_name_is_foreign(&self, docker_name: &str, app_id: i64) -> R<bool> {
+        self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM databases WHERE volume_name = ?1)
+                 OR EXISTS (SELECT 1 FROM volumes WHERE docker_name = ?1 AND app_id <> ?2
+                            AND docker_name = 'cais-vol-' || app_id || '-' || name)",
+            params![docker_name, app_id],
+            |r| r.get(0),
+        )
     }
 
     /// Nomes dos OUTROS apps que montam o mesmo volume do Docker.
@@ -5324,7 +5336,9 @@ mod tests {
         for sql in &MIGRATIONS[..7] {
             conn.execute_batch(sql).unwrap();
         }
-        // Dois apps que, antes do isolamento, dividiam o volume `dados` sem saber.
+        // Dois apps que, antes do isolamento, dividiam o volume `dados` sem saber. Os apps
+        // entram depois da migração, pela API do banco; até lá a chave estrangeira fica solta.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
         conn.execute_batch(
             "INSERT INTO volumes (id, app_id, name, container_path, read_only) VALUES
                 (1, 1, 'dados', '/data', 0), (2, 2, 'dados', '/srv', 1);",
@@ -5380,6 +5394,7 @@ mod tests {
 
         // Repetir o nome no mesmo app não cria nada; o vínculo de um app não sai por outro.
         assert!(db.create_volume(apps[0], "dados", "/x", false, false).unwrap().is_none());
+        assert!(db.create_volume(apps[0], "outro", "/dados", false, false).unwrap().is_none(), "caminho repetido");
         let alheio = db.app_volumes(apps[1]).unwrap()[0].id;
         assert!(!db.delete_volume(apps[0], alheio).unwrap(), "app apagou o vínculo de outro app");
         assert!(db.volume(alheio).unwrap().is_some());

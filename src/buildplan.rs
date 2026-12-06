@@ -998,6 +998,8 @@ mod tests {
                 files.iter().find(|(name, _)| *name == path).map(|(_, content)| content.to_string())
             };
             let _ = detect(&read, "app");
+            // O aviso de dado em disco lê do mesmo conjunto (é ele quem pede o .gitignore).
+            let _ = local_data_hint(&read);
         }
         let asked = asked.into_inner();
         for name in &asked {

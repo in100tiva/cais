@@ -87,28 +87,40 @@ fn is_container_id(s: &str) -> bool {
 }
 
 /// Ids dos containers em execução que montam o volume.
-async fn containers_using_volume(ctx: &Ctx, docker_name: &str) -> Vec<String> {
+async fn containers_using_volume(ctx: &Ctx, docker_name: &str) -> Result<Vec<String>, String> {
     let filter = format!("volume={docker_name}");
-    crate::deploy::docker_output(ctx, &["ps", "-q", "--no-trunc", "--filter", &filter, "--filter", "status=running"])
-        .await
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|id| is_container_id(id))
-        .map(String::from)
-        .collect()
+    let out = crate::deploy::docker_output(
+        ctx,
+        &["ps", "-q", "--no-trunc", "--filter", &filter, "--filter", "status=running"],
+    )
+    .await
+    .map_err(|e| format!("não consegui listar os containers que usam o volume: {e}"))?;
+    Ok(out.lines().map(str::trim).filter(|id| is_container_id(id)).map(String::from).collect())
 }
 
 /// O volume guarda banco em arquivo? Só nesse caso vale congelar o app: um volume só de
-/// uploads é copiado no ar, sem pausa, por maior que seja.
+/// uploads é copiado no ar, sem pausa, por maior que seja. Na dúvida (a busca falhou) a
+/// resposta é sim: pausar à toa custa segundos, copiar um banco em movimento custa o backup.
 async fn volume_has_sqlite(ctx: &Ctx, docker_name: &str) -> bool {
-    const FIND: &str = "find /vol -maxdepth 4 -type f \\( -name '*-wal' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) | head -n 1";
-    crate::deploy::docker_output(
+    const FIND: &str = "find /vol -maxdepth 6 -type f \\( -name '*-wal' -o -name '*-journal' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) | head -n 1";
+    let found = crate::deploy::docker_output(
         ctx,
         &["run", "--rm", "--network", "none", "-v", &format!("{docker_name}:/vol:ro"), HELPER_IMAGE, "sh", "-c", FIND],
     )
-    .await
-    .is_ok_and(|out| !out.trim().is_empty())
+    .await;
+    !matches!(found, Ok(out) if out.trim().is_empty())
+}
+
+/// Descongela um container. `true` quando ele não está mais pausado, inclusive porque nunca
+/// esteve ou já não existe; `false` só quando o Docker não respondeu e vale tentar de novo.
+async fn unpause(ctx: &Ctx, id: &str) -> bool {
+    match crate::deploy::docker_output(ctx, &["unpause", id]).await {
+        Ok(_) => true,
+        Err(e) => {
+            let e = e.to_ascii_lowercase();
+            e.contains("not paused") || e.contains("no such container")
+        }
+    }
 }
 
 /// Containers congelados (`docker pause`) durante a cópia. Com os processos parados, o banco,
@@ -129,26 +141,40 @@ impl Frozen {
         for id in ids {
             // O marcador vem antes da pausa: se o cais cair entre os dois, sobra um marcador
             // de container que nunca pausou, e descongelar o que não está pausado é inofensivo.
+            // O id entra na lista antes também: se esta tarefa for cancelada durante o
+            // `pause`, o Drop ainda o descongela.
             let _ = tokio::fs::write(frozen.dir.join(&id), b"").await;
-            if crate::deploy::docker_output(ctx, &["pause", &id]).await.is_ok() {
-                frozen.ids.push(id);
-            } else {
+            frozen.ids.push(id.clone());
+            if crate::deploy::docker_output(ctx, &["pause", &id]).await.is_err() {
+                frozen.ids.pop();
                 let _ = tokio::fs::remove_file(frozen.dir.join(&id)).await;
             }
         }
         frozen
     }
 
+    /// Descongela. O marcador só some quando o container saiu mesmo da pausa: se o Docker
+    /// não respondeu, ele fica para a próxima tentativa (próximo backup ou próximo início).
     async fn thaw(mut self, ctx: &Ctx) {
         for id in std::mem::take(&mut self.ids) {
-            let _ = crate::deploy::docker_output(ctx, &["unpause", &id]).await;
-            let _ = tokio::fs::remove_file(self.dir.join(&id)).await;
+            for attempt in 0..3 {
+                if unpause(ctx, &id).await {
+                    let _ = tokio::fs::remove_file(self.dir.join(&id)).await;
+                    break;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    log!("cais: não consegui descongelar o container {id}; tento de novo no próximo backup");
+                }
+            }
         }
     }
 }
 
 impl Drop for Frozen {
-    /// Só roda com ids se a tarefa foi cancelada antes do `thaw`: descongela sem esperar.
+    /// Só roda com ids se a tarefa foi cancelada antes do `thaw`: descongela sem esperar. O
+    /// marcador fica: sem saber se deu certo, a próxima passada de `resume_paused` confere.
     fn drop(&mut self) {
         for id in &self.ids {
             let _ = std::process::Command::new(&self.docker)
@@ -157,21 +183,20 @@ impl Drop for Frozen {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-            let _ = std::fs::remove_file(self.dir.join(id));
         }
     }
 }
 
-/// Ao iniciar: descongela o que um backup interrompido deixou pausado.
+/// Descongela o que um backup interrompido deixou pausado. Roda ao iniciar e antes de cada
+/// cópia de volume; o marcador de um container que o Docker não descongelou continua lá.
 pub async fn resume_paused(ctx: &Ctx) {
     let dir = ctx.data_dir.join("paused");
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { return };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_container_id(&name) {
-            let _ = crate::deploy::docker_output(ctx, &["unpause", &name]).await;
+        if !is_container_id(&name) || unpause(ctx, &name).await {
+            let _ = tokio::fs::remove_file(entry.path()).await;
         }
-        let _ = tokio::fs::remove_file(entry.path()).await;
     }
 }
 
@@ -280,7 +305,7 @@ async fn execute_backup(
             let vol_id = source_id.ok_or_else(|| "source_id obrigatório para backup de volume".to_string())?;
             let vol =
                 ctx.db.volume(vol_id).map_err(|e| e.to_string())?.ok_or_else(|| "volume não encontrado".to_string())?;
-            if !crate::deploy::volume_is_usable(&vol) {
+            if !crate::deploy::volume_is_usable(&ctx.db, &vol) {
                 return Err(format!("o volume '{}' aponta para um volume gerenciado pelo cais", vol.name));
             }
             // O nome no Docker identifica um volume só; o nome dado pelo usuário se repete
@@ -465,8 +490,12 @@ fn dump_volume_args(volume_name: &str) -> Vec<String> {
 pub(crate) async fn dump_volume(ctx: &Ctx, volume_name: &str, dest_tgz: &Path) -> Result<(), String> {
     crate::deploy::validate_docker_volume_ref(volume_name)?;
     let _serial = VOLUME_FREEZE.lock().await;
+    // Sobra de um descongelamento que o Docker não atendeu: nova tentativa antes de seguir.
+    resume_paused(ctx).await;
     let frozen = if volume_has_sqlite(ctx, volume_name).await {
-        Some(Frozen::freeze(ctx, containers_using_volume(ctx, volume_name).await).await)
+        // Sem saber quem usa o volume não há como garantir a cópia: o backup falha, em vez
+        // de sair "com sucesso" de um banco em movimento.
+        Some(Frozen::freeze(ctx, containers_using_volume(ctx, volume_name).await?).await)
     } else {
         None
     };
@@ -502,14 +531,18 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
     // Só restaura em volume que ainda pertence a um app: o nome gravado no backup nunca vira,
     // sozinho, o alvo de uma escrita no Docker.
     let mut links = ctx.db.volumes_by_docker_name(docker_name).map_err(|e| e.to_string())?;
-    links.retain(crate::deploy::volume_is_usable);
+    links.retain(|v| crate::deploy::volume_is_usable(&ctx.db, v));
     if links.is_empty() {
         return Err(format!(
             "o volume '{docker_name}' não está mais vinculado a nenhum app; vincule-o antes de restaurar"
         ));
     }
+    // O conteúdo atual é apagado antes de o backup entrar: arquivo truncado ou corrompido é
+    // recusado aqui, com o volume ainda intacto.
+    verify_gzip(archive).await?;
 
-    let mut stopped = Vec::new();
+    // Primeiro confere todos os apps, só depois para algum: sair no meio deixaria app parado.
+    let mut apps = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for link in &links {
         if !seen.insert(link.app_id) {
@@ -519,22 +552,36 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
         if ctx.db.has_active_deployment(app.id).map_err(|e| e.to_string())? {
             return Err(format!("há um deploy em andamento para '{}'; restaure depois que ele terminar", app.name));
         }
+        apps.push(app);
+    }
+
+    // Não cruza com a cópia de outro volume (que pode estar com este app congelado).
+    let _serial = VOLUME_FREEZE.lock().await;
+    let mut stopped = Vec::new();
+    let mut res = Ok(());
+    for app in apps {
         let running = match app.container.as_deref() {
             Some(c) => crate::deploy::docker_output(ctx, &["inspect", "-f", "{{.State.Running}}", c])
                 .await
                 .is_ok_and(|s| s.trim() == "true"),
             None => false,
         };
-        if running {
-            crate::deploy::control_container(ctx, &app, crate::deploy::ContainerAction::Stop).await?;
-            let _ = ctx.db.set_app_upstream(app.id, None);
-            stopped.push(app);
+        if !running {
+            continue;
+        }
+        let stop = crate::deploy::control_container(ctx, &app, crate::deploy::ContainerAction::Stop).await;
+        // Entra na lista mesmo se o `stop` falhou: ele pode ter parado pela metade.
+        stopped.push(app);
+        if let Err(e) = stop {
+            res = Err(format!("não consegui parar o app antes de restaurar: {e}"));
+            break;
         }
     }
+    if res.is_ok() {
+        res = untar_volume(ctx, docker_name, archive).await;
+    }
 
-    let res = untar_volume(ctx, docker_name, archive).await;
-
-    // Religa mesmo se a restauração falhou: app parado é pior que app com o dado antigo.
+    // Religa mesmo se a restauração falhou: app parado é sempre pior.
     for app in stopped {
         match crate::deploy::control_container(ctx, &app, crate::deploy::ContainerAction::Start).await {
             Ok(upstream) => {
@@ -544,6 +591,21 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
         }
     }
     res.map(|()| format!("volume '{docker_name}' restaurado a partir do backup #{}", run.id))
+}
+
+/// Lê o `.tar.gz` até o fim: o gzip confere tamanho e CRC, então arquivo cortado ou
+/// corrompido falha aqui. Em blocos, sem carregar o arquivo na memória.
+async fn verify_gzip(archive: &Path) -> Result<(), String> {
+    let path = archive.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|e| format!("falha abrindo o backup baixado: {e}"))?;
+        let mut gz = GzDecoder::new(std::io::BufReader::new(file));
+        std::io::copy(&mut gz, &mut std::io::sink())
+            .map(drop)
+            .map_err(|e| format!("o arquivo de backup está corrompido ou incompleto: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(crate) async fn untar_volume(ctx: &Ctx, docker_name: &str, archive: &Path) -> Result<(), String> {
@@ -851,7 +913,9 @@ mod tests {
         let (mut ctx, _tx) = test_ctx(db.clone(), dir.clone());
         ctx.docker = fake_docker(&dir);
         let arquivo = dir.join("b.tar.gz");
-        std::fs::write(&arquivo, b"x").unwrap();
+        let mut gz = GzEncoder::new(std::fs::File::create(&arquivo).unwrap(), Compression::default());
+        gz.write_all(b"conteudo").unwrap();
+        gz.finish().unwrap();
         let run = |source: &str| BackupRun {
             id: 1,
             schedule_id: None,
@@ -878,6 +942,15 @@ mod tests {
         let vol = db.create_volume(app.id, "dados", "/data", false, true).unwrap().unwrap();
         restore_volume(&ctx, &run(&vol.docker_name), &arquivo).await.unwrap();
         assert!(log().contains(&format!("{}:/vol", vol.docker_name)));
+
+        // Arquivo cortado: recusado antes de qualquer coisa ser apagada do volume.
+        let antes = log();
+        let cortado = dir.join("cortado.tar.gz");
+        let inteiro = std::fs::read(&arquivo).unwrap();
+        std::fs::write(&cortado, &inteiro[..inteiro.len() - 4]).unwrap();
+        let err = restore_volume(&ctx, &run(&vol.docker_name), &cortado).await.unwrap_err();
+        assert!(err.contains("corrompido"), "{err}");
+        assert_eq!(log(), antes, "volume tocado com backup inválido");
 
         // Deploy em andamento: a restauração espera, em vez de trocar o banco sob o deploy.
         db.enqueue(app.id, None).unwrap();
