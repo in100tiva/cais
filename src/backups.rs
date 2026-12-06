@@ -152,7 +152,8 @@ async fn containers_using_volume(ctx: &Ctx, docker_name: &str) -> Result<Vec<Str
 /// uploads é copiado no ar, sem pausa, por maior que seja. Na dúvida (a busca falhou) a
 /// resposta é sim: pausar à toa custa segundos, copiar um banco em movimento custa o backup.
 async fn volume_has_sqlite(ctx: &Ctx, docker_name: &str) -> bool {
-    const FIND: &str = "find /vol -type f \\( -name '*-wal' -o -name '*-journal' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) | head -n 1";
+    // `pipefail`: sem ele o `head` esconderia um `find` que falhou e a resposta seria "não".
+    const FIND: &str = "set -o pipefail; find /vol -type f \\( -name '*-wal' -o -name '*-journal' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) | head -n 1";
     let found = crate::deploy::docker_output(
         ctx,
         &["run", "--rm", "--network", "none", "-v", &format!("{docker_name}:/vol:ro"), HELPER_IMAGE, "sh", "-c", FIND],
@@ -638,6 +639,18 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
             break;
         }
     }
+    // Container fora do cadastro (subido à mão, sobra de deploy) ainda com o volume montado
+    // continuaria gravando durante a troca: a restauração não acontece.
+    if res.is_ok() {
+        res = match containers_using_volume(ctx, docker_name).await {
+            Ok(ids) if ids.is_empty() => Ok(()),
+            Ok(ids) => Err(format!(
+                "ainda há container rodando com o volume montado ({}); pare-o antes de restaurar",
+                ids.iter().map(|id| &id[..12]).collect::<Vec<_>>().join(", ")
+            )),
+            Err(e) => Err(e),
+        };
+    }
     if res.is_ok() {
         res = untar_volume(ctx, docker_name, archive).await;
     }
@@ -1101,6 +1114,25 @@ mod tests {
         let err = restore_volume(&ctx, &run(&vol.docker_name), &cortado).await.unwrap_err();
         assert!(err.contains("corrompido"), "{err}");
         assert_eq!(log(), antes, "volume tocado com backup inválido");
+
+        // Container que o cais não conhece ainda monta o volume: nada é trocado sob ele.
+        use std::os::unix::fs::PermissionsExt;
+        let intruso = dir.join("docker-intruso");
+        std::fs::write(
+            &intruso,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {d}/docker.log\nif [ \"$1\" = ps ]; then echo 0123456789abcdef; fi\nexit 0\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&intruso, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx_intruso = ctx.clone();
+        ctx_intruso.docker = intruso.to_string_lossy().into_owned();
+        let antes = log().matches(":/vol").count();
+        let err = restore_volume(&ctx_intruso, &run(&vol.docker_name), &arquivo).await.unwrap_err();
+        assert!(err.contains("0123456789ab"), "{err}");
+        assert_eq!(log().matches(":/vol").count(), antes, "restaurou com outro container no volume");
 
         // Deploy em andamento: a restauração espera, em vez de trocar o banco sob o deploy.
         db.enqueue(app.id, None).unwrap();
