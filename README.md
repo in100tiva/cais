@@ -244,11 +244,15 @@ O que o cais garante:
   juntas por alguns segundos. Com banco em arquivo isso é arriscado: marque o volume como
   exclusivo e o cais para o container antigo antes de subir o novo. Custa alguns segundos fora
   do ar por deploy; se o novo não ficar saudável, o antigo volta.
+- **Backup consistente.** O backup de um volume com banco em arquivo congela o app
+  (`docker pause`) durante a cópia, então banco e `-wal` saem do mesmo instante. A restauração
+  para o app, troca os arquivos e religa.
 - **Dados não somem sozinhos.** Tirar o vínculo ou apagar o app não apaga o volume. Apagar os
   dados é uma ação separada, só de dono e admin; volumes sem app aparecem em **Volumes sem
   app**.
 
-Limite: volumes ficam no disco do servidor do painel (não acompanham um app em outro nó).
+Limites: volumes ficam no disco do servidor do painel (não acompanham um app em outro nó) e o
+app congela pelo tempo da cópia: segundos para um banco pequeno, mais para volumes grandes.
 
 ## Segurança
 
@@ -267,8 +271,8 @@ Para relatar uma vulnerabilidade, veja [SECURITY.md](SECURITY.md).
 
 - Painel, Compose, bancos, backups, integrações e prévias de pull request têm testes
   automatizados, mas ainda não foram validados em produção.
-- Volumes: isolamento e escrita sem root são testados contra um Docker de verdade no CI, mas
-  ainda não rodaram com um app real em produção.
+- Volumes: isolamento, escrita sem root, backup e restauração são testados contra um Docker de
+  verdade no CI, mas ainda não rodaram com um app real em produção.
 - Webhook e repositórios privados: apenas GitHub.
 - Emissão real pelo Let's Encrypt e entrega real de webhook pelo GitHub foram testadas contra
   simuladores ([Pebble](https://github.com/letsencrypt/pebble) e entregas assinadas

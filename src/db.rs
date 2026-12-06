@@ -2946,6 +2946,12 @@ impl Db {
         Ok(())
     }
 
+    pub fn volumes_by_docker_name(&self, docker_name: &str) -> R<Vec<AppVolume>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!("SELECT {VOLUME_COLS} FROM volumes WHERE docker_name = ?1 ORDER BY id"))?;
+        st.query_map([docker_name], row_volume)?.collect()
+    }
+
     /// O nome é o volume de um banco gerenciado ou o volume isolado (não legado) de outro app?
     pub fn volume_name_is_foreign(&self, docker_name: &str, app_id: i64) -> R<bool> {
         self.conn().query_row(
@@ -5351,6 +5357,7 @@ mod tests {
         assert!(db.volume(2).unwrap().unwrap().read_only);
         // E o compartilhamento antigo passa a ser visível.
         assert_eq!(db.volume_sharers("dados", a.id).unwrap(), vec!["blog".to_string()]);
+        assert_eq!(db.volumes_by_docker_name("dados").unwrap().len(), 2);
 
         // Volume novo nasce isolado, mesmo num banco migrado.
         let novo = db.create_volume(a.id, "uploads", "/uploads", false, true).unwrap().unwrap();
@@ -5380,6 +5387,7 @@ mod tests {
             for v in vols {
                 assert_eq!(v.app_id, *app);
                 assert!(db.volume_sharers(&v.docker_name, *app).unwrap().is_empty(), "{}", v.docker_name);
+                assert_eq!(db.volumes_by_docker_name(&v.docker_name).unwrap().len(), 1);
             }
         }
         assert!(inicio.elapsed() < std::time::Duration::from_secs(60), "lento: {:?}", inicio.elapsed());
