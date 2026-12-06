@@ -1345,25 +1345,26 @@ impl ExtraMounts {
 
 /// Cria o volume só se não existir: assim os rótulos (dono e marca do cais) entram na criação
 /// e um volume que já tem dados nunca é tocado.
-async fn ensure_docker_volume(ctx: &Ctx, app: &App, docker_name: &str) -> Result<(), String> {
-    if let Ok(owner) =
-        docker_output(ctx, &["volume", "inspect", "-f", "{{index .Labels \"cais.app\"}}", docker_name]).await
-    {
-        // O SQLite reaproveita o id de um app apagado: sem esta conferência o app novo
-        // herdaria, pelo mesmo `cais-vol-<id>-<nome>`, os dados que o antigo deixou.
-        let owner = owner.trim();
-        if owner.is_empty() || owner == "<no value>" || owner == app.name {
+///
+/// Um volume que já existe só é montado se foi criado para este vínculo (`provisioned`). O
+/// SQLite reaproveita o id de um app apagado e o nome do app também pode se repetir, então nem
+/// `cais-vol-<id>-<nome>` nem o rótulo `cais.app` provam de quem são os dados: o que sobrou
+/// de um app apagado fica órfão até alguém decidir, e nunca é herdado em silêncio.
+async fn ensure_docker_volume(ctx: &Ctx, app: &App, vol: &crate::db::AppVolume) -> Result<(), String> {
+    let docker_name = vol.docker_name.as_str();
+    if docker_output(ctx, &["volume", "inspect", "-f", "{{.Name}}", docker_name]).await.is_ok() {
+        if vol.provisioned {
             return Ok(());
         }
         return Err(format!(
-            "o volume '{docker_name}' já existe e guarda dados do app '{owner}', que não é este. Apague-o em \"Volumes sem app\" ou use outro nome de volume."
+            "já existe no Docker um volume '{docker_name}' que não foi criado para este vínculo (sobrou de um app ou vínculo apagado). Apague-o em \"Volumes sem app\" ou use outro nome de volume."
         ));
     }
     let owner = format!("cais.app={}", app.name);
     docker_output(ctx, &["volume", "create", "--label", VOLUME_LABEL, "--label", &owner, docker_name])
         .await
-        .map(drop)
-        .map_err(|e| format!("não consegui criar o volume '{docker_name}': {e}"))
+        .map_err(|e| format!("não consegui criar o volume '{docker_name}': {e}"))?;
+    ctx.db.set_volume_provisioned(vol.id).map_err(|e| e.to_string())
 }
 
 async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<String>) -> Result<ExtraMounts, String> {
@@ -1378,7 +1379,7 @@ async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<Stri
                 vol.name, vol.docker_name
             ));
         }
-        ensure_docker_volume(ctx, app, &vol.docker_name).await?;
+        ensure_docker_volume(ctx, app, vol).await?;
         mounts.push((vol.docker_name.clone(), vol.container_path.clone(), vol.read_only));
     }
 
@@ -2982,6 +2983,7 @@ mod tests {
             created_at: String::new(),
             docker_name: docker_name.into(),
             exclusive: false,
+            provisioned: false,
         }
     }
 
@@ -3193,11 +3195,17 @@ mod tests {
         build.stdin.take().unwrap().write_all(b"FROM alpine:3.20\nRUN adduser -D -u 1234 app\nUSER app\n").unwrap();
         assert!(build.wait().unwrap().success(), "docker build falhou");
 
-        ensure_docker_volume(&ctx, &app_a, &va.docker_name).await.unwrap();
-        ensure_docker_volume(&ctx, &app_b, &vb.docker_name).await.unwrap();
-        ensure_docker_volume(&ctx, &app_a, &va.docker_name).await.unwrap();
-        // Id de app reaproveitado: outro app não herda um volume que já tem dono.
-        assert!(ensure_docker_volume(&ctx, &app_b, &va.docker_name).await.is_err());
+        ensure_docker_volume(&ctx, &app_a, &va).await.unwrap();
+        ensure_docker_volume(&ctx, &app_b, &vb).await.unwrap();
+        // Segundo deploy do mesmo vínculo: o volume já é dele.
+        let va = db.volume(va.id).unwrap().unwrap();
+        assert!(va.provisioned);
+        ensure_docker_volume(&ctx, &app_a, &va).await.unwrap();
+        // App apagado e recriado (mesmo id, mesmo nome): o vínculo novo não herda o volume
+        // que sobrou; o deploy falha até alguém apagar o órfão.
+        let recriado = crate::db::AppVolume { provisioned: false, ..va.clone() };
+        let err = ensure_docker_volume(&ctx, &app_a, &recriado).await.unwrap_err();
+        assert!(err.contains("Volumes sem app"), "{err}");
         let label =
             docker_output(&ctx, &["volume", "inspect", "-f", "{{index .Labels \"cais.app\"}}", &va.docker_name])
                 .await
