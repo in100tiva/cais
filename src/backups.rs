@@ -164,6 +164,10 @@ async fn execute_backup(
             if !crate::deploy::volume_is_usable(&ctx.db, &vol) {
                 return Err(format!("o volume '{}' aponta para um volume gerenciado pelo cais", vol.name));
             }
+            // Vínculo sem volume criado: um volume com esse nome é sobra de outro app.
+            if !vol.provisioned {
+                return Err(format!("o volume '{}' ainda não foi criado: faça o primeiro deploy do app", vol.name));
+            }
             (vol.docker_name, "tar.gz")
         }
         other => return Err(format!("tipo de backup não suportado: {other}")),
