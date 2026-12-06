@@ -550,6 +550,7 @@ fn dump_volume_args(volume_name: &str) -> Vec<String> {
         "--exclude=./.cais-restore",
         "--exclude=./.cais-old",
         "--exclude=./.cais-trash",
+        "--exclude=./.cais-swap",
         "-C",
         "/vol",
         ".",
@@ -697,27 +698,32 @@ async fn verify_gzip(archive: &Path) -> Result<(), String> {
 ///
 /// Extração que falha (arquivo ruim, disco cheio, tempo esgotado) deixa o volume como estava.
 /// Queda no meio da troca deixa o conteúdo antigo inteiro em `.cais-old`, e a restauração
-/// seguinte o devolve ao lugar antes de começar. Custa o espaço do backup extraído.
+/// seguinte o devolve ao lugar antes de começar. `.cais-swap` marca que o novo já começou a
+/// entrar: sem ele, o que está na raiz ainda é conteúdo antigo e não é apagado na volta.
+/// Custa o espaço do backup extraído.
 const RESTORE_SCRIPT: &str = "set -e
 stage=/vol/.cais-restore
 old=/vol/.cais-old
 trash=/vol/.cais-trash
-top() { find /vol -mindepth 1 -maxdepth 1 ! -name .cais-restore ! -name .cais-old ! -name .cais-trash \"$@\"; }
+top() { find /vol -mindepth 1 -maxdepth 1 ! -name .cais-restore ! -name .cais-old ! -name .cais-trash ! -name .cais-swap \"$@\"; }
 rm -rf \"$trash\"
 if [ -d \"$old\" ]; then
-  top -exec rm -rf {} +
+  if [ -e /vol/.cais-swap ]; then top -exec rm -rf {} +; rm -f /vol/.cais-swap; fi
   find \"$old\" -mindepth 1 -maxdepth 1 -exec mv {} /vol/ \\;
   rmdir \"$old\"
 fi
+rm -f /vol/.cais-swap
 rm -rf \"$stage\"
 mkdir \"$stage\"
 if ! tar xzf - -C \"$stage\"; then rm -rf \"$stage\"; exit 1; fi
 rm -rf \"$stage/.cais-restore\" \"$stage/.cais-old\" \"$stage/.cais-trash\"
 mkdir \"$old\"
 top -exec mv {} \"$old\"/ \\;
+: > /vol/.cais-swap
 find \"$stage\" -mindepth 1 -maxdepth 1 -exec mv {} /vol/ \\;
 rmdir \"$stage\"
 mv \"$old\" \"$trash\"
+rm -f /vol/.cais-swap
 rm -rf \"$trash\"";
 
 pub(crate) async fn untar_volume(ctx: &Ctx, docker_name: &str, archive: &Path) -> Result<(), String> {

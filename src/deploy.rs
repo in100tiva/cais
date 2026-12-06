@@ -3299,8 +3299,7 @@ mod tests {
         // Troca interrompida no meio (cais ou servidor caiu): o conteúdo antigo ficou em
         // `.cais-old` e parte do novo já estava no lugar. A restauração seguinte devolve o antigo
         // antes de começar; como o arquivo desta é ruim, o volume termina como era antes de tudo.
-        let meio =
-            "rm -rf /data/* && mkdir /data/.cais-old && echo antigo > /data/.cais-old/x.db && echo novo > /data/meio";
+        let meio = "rm -rf /data/* && mkdir /data/.cais-old && echo antigo > /data/.cais-old/x.db && echo novo > /data/meio && : > /data/.cais-swap";
         docker_output(&ctx, &["run", "--rm", "-v", &mount_a, "alpine:3.20", "sh", "-c", meio]).await.unwrap();
         let ruim = dir.join("ruim.tar.gz");
         std::fs::write(&ruim, b"nao e gzip").unwrap();
@@ -3312,6 +3311,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(depois.split_whitespace().collect::<Vec<_>>(), ["x.db", "antigo"], "{depois}");
+        // Queda ainda antes, com o antigo pela metade em `.cais-old` e sem a marca de que o novo
+        // começou a entrar: o que ficou na raiz é dado antigo e não pode ser apagado na volta.
+        let cedo = "mkdir /data/.cais-old && mv /data/x.db /data/.cais-old/ && echo resto > /data/y.db";
+        docker_output(&ctx, &["run", "--rm", "-v", &mount_a, "alpine:3.20", "sh", "-c", cedo]).await.unwrap();
+        assert!(crate::backups::untar_volume(&ctx, &va.docker_name, &ruim).await.is_err());
+        let depois =
+            docker_output(&ctx, &["run", "--rm", "-v", &mount_a, "alpine:3.20", "sh", "-c", "ls -A /data | sort"])
+                .await
+                .unwrap();
+        assert_eq!(depois.split_whitespace().collect::<Vec<_>>(), ["x.db", "y.db"], "{depois}");
 
         // Os dois volumes carregam a marca usada para achar órfãos.
         let filtro = format!("label={VOLUME_LABEL}");
