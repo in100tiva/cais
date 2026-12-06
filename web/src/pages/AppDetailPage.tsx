@@ -341,7 +341,7 @@ export function AppDetailPage({
               {section === "domains" && (
                 <TabDomains appId={app.id} canEdit={canUpdate} canUploadTls={canUploadTls} />
               )}
-              {section === "storage" && <TabVolumesFiles appId={app.id} canEdit={canUpdate} />}
+              {section === "storage" && <TabVolumesFiles appId={app.id} canEdit={canUpdate} canPurge={canDelete} />}
               {section === "tasks" && <TabTasks appId={app.id} canEdit={canUpdate} />}
             </div>
           </div>

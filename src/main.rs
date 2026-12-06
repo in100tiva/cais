@@ -309,6 +309,7 @@ async fn serve(data_dir: PathBuf) -> Result<(), Error> {
     // A recuperação termina antes de os workers pegarem o próximo deploy da fila.
     let worker_ctx = ctx.clone();
     let workers_handle = tokio::spawn(async move {
+        backups::resume_paused(&worker_ctx).await;
         deploy::recover_interrupted(&worker_ctx, &interrupted).await;
         deploy::workers(worker_ctx, worker_count).await;
     });

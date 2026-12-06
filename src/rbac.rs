@@ -629,6 +629,36 @@ mod tests {
     }
 
     #[test]
+    fn apagar_dados_de_volume_e_ver_orfaos_e_so_para_dono_e_admin() {
+        let destrutivas = [
+            (Method::DELETE, "/api/apps/1/volumes/3/data"),
+            (Method::GET, "/api/volumes/orphans"),
+            (Method::DELETE, "/api/volumes/orphans/cais-vol-1-dados"),
+        ];
+        for (m, p) in &destrutivas {
+            for role in ["owner", "admin"] {
+                assert!(can_http(role, "admin", m, p), "{role} {m} {p}");
+            }
+            for (role, scope) in
+                [("developer", "write"), ("developer", "admin"), ("intern", "write"), ("intern", "read")]
+            {
+                assert!(!can_http(role, scope, m, p), "{role}/{scope} {m} {p}");
+            }
+            // Token de deploy e de leitura não destroem dados, seja de quem for.
+            for role in ["owner", "admin", "developer"] {
+                assert!(!can_http(role, "deploy", m, p), "{role}/deploy {m} {p}");
+                if *m != Method::GET {
+                    assert!(!can_http(role, "read", m, p), "{role}/read {m} {p}");
+                }
+            }
+        }
+        // Quem edita o app segue podendo criar o volume e tirar o vínculo, sem tocar nos dados.
+        assert!(can_http("developer", "write", &Method::POST, "/api/apps/1/volumes"));
+        assert!(can_http("developer", "write", &Method::DELETE, "/api/apps/1/volumes/3"));
+        assert!(can_http("intern", "read", &Method::GET, "/api/apps/1/volumes"));
+    }
+
+    #[test]
     fn developer_rbac_allows_ops_and_blocks_destructive_and_admin_routes() {
         // Permitido
         assert!(can_http("developer", "write", &Method::GET, "/api/apps"));
