@@ -1409,6 +1409,19 @@ async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<Stri
     Ok(ExtraMounts { mounts, volumes })
 }
 
+/// Deploy e rollback de app com volume leem; backup e restauração de volume escrevem. Assim a
+/// cópia nunca vê um container novo gravando no volume, e a restauração nunca troca o conteúdo
+/// debaixo de um container que acabou de subir.
+// shortcut: uma trava só para todos os volumes — um backup longo segura o deploy de qualquer
+// app com volume. Trocar por trava por volume quando isso atrasar deploy de verdade.
+pub(crate) static VOLUME_OPS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// A trava de leitura de `VOLUME_OPS`, só para quem monta volume: deploy de app sem volume
+/// nunca espera um backup.
+async fn volume_ops_guard(volumes: &[crate::db::AppVolume]) -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+    if volumes.is_empty() { None } else { Some(VOLUME_OPS.read().await) }
+}
+
 /// Entrega a raiz de cada volume gravável ao usuário da imagem. Sem isso o volume nasce do
 /// root e o app que roda sem root (o padrão dos Dockerfiles gerados) leva EACCES ao criar o
 /// banco. Falhar aqui não derruba o deploy: imagens sem `chown` (distroless) seguem como antes.
@@ -1885,6 +1898,7 @@ async fn deploy(
         return Err(e);
     }
 
+    let _volume_ops = volume_ops_guard(&extra.volumes).await;
     ensure_volume_ownership(ctx, dep, &image, &extra.volumes).await;
     let exclusive_volume = extra.exclusive_volume().map(|v| v.name.clone());
     let zero_downtime = app.port.is_some() && app.host_port.is_none() && exclusive_volume.is_none();
@@ -2126,6 +2140,7 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
         write_env_file(Path::new(p), &env_file_content(&single_env)).await?;
     }
 
+    let _volume_ops = volume_ops_guard(&extra.volumes).await;
     // Como no deploy: um volume criado agora (o anterior foi apagado) nasce do root.
     ensure_volume_ownership(ctx, target_dep_id, &image, &extra.volumes).await;
 

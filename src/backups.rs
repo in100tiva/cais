@@ -78,9 +78,59 @@ async fn sha256_file_async(path: &Path) -> Result<(u64, String), String> {
 /// Imagem dos containers auxiliares de backup e restauração.
 const HELPER_IMAGE: &str = "alpine:3.20";
 
-/// Um congelamento por vez: dois backups de volumes do mesmo app não descongelam o container
-/// um do outro no meio da cópia.
-static VOLUME_FREEZE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static HELPER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Roda um container auxiliar (`docker run --rm --name ... <args>`) e espera ele terminar.
+/// O nome é o que permite derrubá-lo: matar o cliente `docker` não para o container, e um
+/// `tar` que continuasse mexendo no volume depois do erro estragaria o que vem a seguir.
+async fn run_helper(
+    ctx: &Ctx,
+    args: &[String],
+    stdin: Stdio,
+    stdout: Stdio,
+    limit: Duration,
+    what: &str,
+) -> Result<(), String> {
+    let seq = HELPER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("cais-bkp-{}-{seq}", std::process::id());
+    let mut cmd = Command::new(&ctx.docker);
+    cmd.args(["run", "--rm", "--name", &name]).args(args);
+    cmd.stdin(stdin).stdout(stdout).stderr(Stdio::piped()).kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| format!("falha ao iniciar {what}: {e}"))?;
+    let waited = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| format!("{what} excedeu tempo limite"))
+        .and_then(|r| r.map_err(|e| format!("{what} falhou: {e}")));
+    let out = match waited {
+        Ok(out) => out,
+        Err(e) => {
+            return Err(match remove_helper(ctx, &name).await {
+                Ok(()) => e,
+                Err(rm) => format!("{e}; e o container auxiliar {name} não saiu ({rm}): remova-o à mão"),
+            });
+        }
+    };
+    if !out.status.success() {
+        return Err(format!("{what} falhou: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// Derruba o container auxiliar e só volta quando ele não existe mais.
+async fn remove_helper(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match crate::deploy::docker_output(ctx, &["rm", "-f", name]).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.to_ascii_lowercase().contains("no such container") => return Ok(()),
+            Err(e) => last = e,
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    Err(last)
+}
 
 fn is_container_id(s: &str) -> bool {
     (12..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -102,7 +152,7 @@ async fn containers_using_volume(ctx: &Ctx, docker_name: &str) -> Result<Vec<Str
 /// uploads é copiado no ar, sem pausa, por maior que seja. Na dúvida (a busca falhou) a
 /// resposta é sim: pausar à toa custa segundos, copiar um banco em movimento custa o backup.
 async fn volume_has_sqlite(ctx: &Ctx, docker_name: &str) -> bool {
-    const FIND: &str = "find /vol -maxdepth 6 -type f \\( -name '*-wal' -o -name '*-journal' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) | head -n 1";
+    const FIND: &str = "find /vol -type f \\( -name '*-wal' -o -name '*-journal' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) | head -n 1";
     let found = crate::deploy::docker_output(
         ctx,
         &["run", "--rm", "--network", "none", "-v", &format!("{docker_name}:/vol:ro"), HELPER_IMAGE, "sh", "-c", FIND],
@@ -144,9 +194,14 @@ impl Frozen {
         for id in ids {
             // O marcador vem antes da pausa: se o cais cair entre os dois, sobra um marcador
             // de container que nunca pausou, e descongelar o que não está pausado é inofensivo.
-            // O id entra na lista antes também: se esta tarefa for cancelada durante o
+            // Sem marcador não há pausa: um cais que caísse deixaria o app congelado sem
+            // ninguém saber que precisa descongelar.
+            if let Err(e) = tokio::fs::write(frozen.dir.join(&id), b"").await {
+                frozen.thaw(ctx).await;
+                return Err(format!("não consegui registrar a pausa do container {id}: {e}"));
+            }
+            // O id entra na lista antes da pausa: se esta tarefa for cancelada durante o
             // `pause`, o Drop ainda o descongela.
-            let _ = tokio::fs::write(frozen.dir.join(&id), b"").await;
             frozen.ids.push(id.clone());
             if let Err(e) = crate::deploy::docker_output(ctx, &["pause", &id]).await {
                 let low = e.to_ascii_lowercase();
@@ -475,11 +530,10 @@ async fn dump_database(ctx: &Ctx, db: &crate::db::ManagedDatabase, dest_gz: &Pat
     Ok(())
 }
 
-/// Argumentos do `tar` que exporta o volume. O volume entra só para leitura e sem rede.
+/// Argumentos do container que exporta o volume: só leitura e sem rede. A pasta de espera de
+/// uma restauração interrompida fica de fora: ela não é dado do app.
 fn dump_volume_args(volume_name: &str) -> Vec<String> {
     [
-        "run",
-        "--rm",
         "--network",
         "none",
         "-v",
@@ -488,6 +542,7 @@ fn dump_volume_args(volume_name: &str) -> Vec<String> {
         "tar",
         "czf",
         "-",
+        "--exclude=./.cais-restore",
         "-C",
         "/vol",
         ".",
@@ -500,7 +555,9 @@ fn dump_volume_args(volume_name: &str) -> Vec<String> {
 /// que o montam congelados; a saída do `tar` vai direto para o disco, nunca para a memória.
 pub(crate) async fn dump_volume(ctx: &Ctx, volume_name: &str, dest_tgz: &Path) -> Result<(), String> {
     crate::deploy::validate_docker_volume_ref(volume_name)?;
-    let _serial = VOLUME_FREEZE.lock().await;
+    // Sozinho no volume: nenhum deploy sobe ou troca container enquanto a cópia acontece, e
+    // dois backups não descongelam o container um do outro.
+    let _alone = crate::deploy::VOLUME_OPS.write().await;
     // Sobra de um descongelamento que o Docker não atendeu: nova tentativa antes de seguir.
     resume_paused(ctx).await;
     let frozen = if volume_has_sqlite(ctx, volume_name).await {
@@ -519,19 +576,9 @@ pub(crate) async fn dump_volume(ctx: &Ctx, volume_name: &str, dest_tgz: &Path) -
 
 async fn tar_volume(ctx: &Ctx, volume_name: &str, dest_tgz: &Path) -> Result<(), String> {
     let file = std::fs::File::create(dest_tgz).map_err(|e| format!("falha criando {}: {e}", dest_tgz.display()))?;
-    let mut cmd = Command::new(&ctx.docker);
-    cmd.args(dump_volume_args(volume_name));
-    cmd.stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::piped()).kill_on_drop(true);
-    // `output()` trocaria o stdout por um pipe: aqui ele é o arquivo de destino.
-    let child = cmd.spawn().map_err(|e| format!("falha ao exportar volume: {e}"))?;
-    let out = tokio::time::timeout(DUMP_TIMEOUT, child.wait_with_output())
+    // O stdout do container é o próprio arquivo de destino: nada passa pela memória.
+    run_helper(ctx, &dump_volume_args(volume_name), Stdio::null(), Stdio::from(file), DUMP_TIMEOUT, "backup de volume")
         .await
-        .map_err(|_| "backup de volume excedeu tempo limite".to_string())?
-        .map_err(|e| format!("falha ao exportar volume: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("tar do volume falhou: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(())
 }
 
 /// Restaura o conteúdo de um volume. Os apps que o montam param antes e voltam depois: um
@@ -551,6 +598,10 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
     // Arquivo truncado ou corrompido é recusado aqui, antes de parar qualquer app.
     verify_gzip(archive).await?;
 
+    // Sozinho no volume até o fim: espera os deploys que já estão trocando container e segura
+    // os próximos, que só sobem o container novo depois de o conteúdo restaurado estar no lugar.
+    let _alone = crate::deploy::VOLUME_OPS.write().await;
+
     // Primeiro confere todos os apps, só depois para algum: sair no meio deixaria app parado.
     let mut apps = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -565,8 +616,6 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
         apps.push(app);
     }
 
-    // Não cruza com a cópia de outro volume (que pode estar com este app congelado).
-    let _serial = VOLUME_FREEZE.lock().await;
     let mut stopped = Vec::new();
     let mut res = Ok(());
     for app in apps {
@@ -587,15 +636,6 @@ async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<St
         if let Err(e) = stop {
             res = Err(format!("não consegui parar o app antes de restaurar: {e}"));
             break;
-        }
-    }
-    // Deploy que entrou na fila enquanto os apps paravam: ele sobe um container novo no volume.
-    if res.is_ok() {
-        for link in &links {
-            if ctx.db.has_active_deployment(link.app_id).unwrap_or(true) {
-                res = Err("um deploy começou durante a restauração; tente de novo quando ele terminar".into());
-                break;
-            }
         }
     }
     if res.is_ok() {
@@ -638,36 +678,17 @@ stage=/vol/.cais-restore
 rm -rf \"$stage\"
 mkdir \"$stage\"
 if ! tar xzf - -C \"$stage\"; then rm -rf \"$stage\"; exit 1; fi
+rm -rf \"$stage/.cais-restore\"
 find /vol -mindepth 1 -maxdepth 1 ! -name .cais-restore -exec rm -rf {} +
 find \"$stage\" -mindepth 1 -maxdepth 1 -exec mv {} /vol/ \\;
 rmdir \"$stage\"";
 
 pub(crate) async fn untar_volume(ctx: &Ctx, docker_name: &str, archive: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| format!("falha abrindo o backup baixado: {e}"))?;
-    let mut cmd = Command::new(&ctx.docker);
-    cmd.args([
-        "run",
-        "--rm",
-        "-i",
-        "--network",
-        "none",
-        "-v",
-        &format!("{docker_name}:/vol"),
-        HELPER_IMAGE,
-        "sh",
-        "-c",
-        RESTORE_SCRIPT,
-    ]);
-    cmd.stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| format!("falha ao iniciar restore de volume: {e}"))?;
-    let out = tokio::time::timeout(DUMP_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| "restore de volume excedeu tempo limite".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("restore do volume falhou: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(())
+    let args =
+        ["-i", "--network", "none", "-v", &format!("{docker_name}:/vol"), HELPER_IMAGE, "sh", "-c", RESTORE_SCRIPT]
+            .map(String::from);
+    run_helper(ctx, &args, Stdio::from(file), Stdio::null(), DUMP_TIMEOUT, "restauração de volume").await
 }
 
 /// Restaura um `BackupRun` baixando do S3/R2/local, verificando checksum e aplicando conforme `source_kind`.
@@ -960,6 +981,77 @@ mod tests {
         let fim = log();
         assert!(fim.matches("unpause bbbbbbbbbbbb").count() == 2 && fim.contains("unpause cccccccccccc"), "{fim}");
         assert_eq!(std::fs::read_dir(dir.join("paused")).unwrap().count(), 0, "marcador esquecido");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sem_marcador_nao_pausa_e_auxiliar_que_estoura_o_tempo_e_derrubado() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("helper");
+        let (mut ctx, _tx) = test_ctx(Db::open(":memory:").unwrap(), dir.clone());
+        ctx.docker = fake_docker(&dir);
+        let log = || std::fs::read_to_string(dir.join("docker.log")).unwrap_or_default();
+
+        // `paused` é um arquivo: o marcador não grava. Pausar assim deixaria o app congelado
+        // sem registro se o cais caísse.
+        std::fs::write(dir.join("paused"), b"").unwrap();
+        let err = Frozen::freeze(&ctx, vec!["aaaaaaaaaaaa".into()]).await.err().unwrap();
+        assert!(err.contains("registrar a pausa"), "{err}");
+        assert!(!log().contains("pause"), "pausou sem marcador: {}", log());
+        std::fs::remove_file(dir.join("paused")).unwrap();
+
+        // O container auxiliar não termina: ele é removido pelo nome antes de o erro voltar,
+        // para não continuar mexendo no volume com o app já religado.
+        let lento = dir.join("docker-lento");
+        std::fs::write(
+            &lento,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {d}/docker.log\nif [ \"$1\" = run ]; then sleep 5; fi\nexit 0\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&lento, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = lento.to_string_lossy().into_owned();
+        let args = dump_volume_args("cais-vol-1-dados");
+        assert!(args.iter().any(|a| a == "--exclude=./.cais-restore"));
+        let err = run_helper(&ctx, &args, Stdio::null(), Stdio::null(), Duration::from_millis(300), "backup de volume")
+            .await
+            .unwrap_err();
+        assert!(err.contains("tempo limite"), "{err}");
+        let depois = log();
+        let nome = depois
+            .lines()
+            .find_map(|l| l.strip_prefix("run --rm --name "))
+            .and_then(|l| l.split(' ').next())
+            .expect("o auxiliar precisa de nome")
+            .to_string();
+        assert!(nome.starts_with("cais-bkp-"), "{nome}");
+        assert!(depois.contains(&format!("rm -f {nome}")), "{depois}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copia_de_volume_espera_o_deploy_que_esta_trocando_o_container() {
+        let dir = temp_dir("lock");
+        let (mut ctx, _tx) = test_ctx(Db::open(":memory:").unwrap(), dir.clone());
+        ctx.docker = fake_docker(&dir);
+        let log = || std::fs::read_to_string(dir.join("docker.log")).unwrap_or_default();
+
+        // O deploy segura a leitura enquanto troca o container; a cópia só começa depois.
+        let deploy = crate::deploy::VOLUME_OPS.read().await;
+        let destino = dir.join("v.tgz");
+        let copia = {
+            let (ctx, destino) = (ctx.clone(), destino.clone());
+            tokio::spawn(async move { dump_volume(&ctx, "cais-vol-1-dados", &destino).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(log().is_empty(), "a cópia começou com o deploy no meio: {}", log());
+        drop(deploy);
+        copia.await.unwrap().unwrap();
+        assert!(log().contains("cais-vol-1-dados:/vol:ro"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
