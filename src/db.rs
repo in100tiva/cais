@@ -567,6 +567,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE volumes ADD COLUMN docker_name TEXT NOT NULL DEFAULT '';
      UPDATE volumes SET docker_name = name;
      ALTER TABLE volumes ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE volumes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0;
+     UPDATE volumes SET provisioned = 1;
      CREATE INDEX volumes_docker_name ON volumes(docker_name);",
 ];
 
@@ -693,9 +695,14 @@ pub struct AppVolume {
     pub docker_name: String,
     /// O deploy para o container antigo antes de subir o novo (um só processo no volume).
     pub exclusive: bool,
+    /// O volume no Docker foi criado para este vínculo (ou já era dele antes da migração 8).
+    /// Falso = se já existe um volume com esse nome, ele sobrou de outro app e não é montado.
+    #[serde(skip)]
+    pub provisioned: bool,
 }
 
-const VOLUME_COLS: &str = "id, app_id, name, container_path, read_only, created_at, docker_name, exclusive";
+const VOLUME_COLS: &str =
+    "id, app_id, name, container_path, read_only, created_at, docker_name, exclusive, provisioned";
 
 fn row_volume(r: &rusqlite::Row) -> R<AppVolume> {
     Ok(AppVolume {
@@ -707,6 +714,7 @@ fn row_volume(r: &rusqlite::Row) -> R<AppVolume> {
         created_at: r.get(5)?,
         docker_name: r.get(6)?,
         exclusive: r.get::<_, i64>(7)? != 0,
+        provisioned: r.get::<_, i64>(8)? != 0,
     })
 }
 
@@ -2928,6 +2936,12 @@ impl Db {
             .optional()
     }
 
+    /// Marca que o volume no Docker foi criado para este vínculo.
+    pub fn set_volume_provisioned(&self, vol_id: i64) -> R<()> {
+        self.conn().execute("UPDATE volumes SET provisioned = 1 WHERE id = ?1", [vol_id])?;
+        Ok(())
+    }
+
     pub fn delete_volume(&self, app_id: i64, vol_id: i64) -> R<bool> {
         let changed =
             self.conn().execute("DELETE FROM volumes WHERE id = ?1 AND app_id = ?2", params![vol_id, app_id])?;
@@ -2940,7 +2954,7 @@ impl Db {
     #[cfg(test)]
     pub fn insert_legacy_volume(&self, app_id: i64, name: &str, container_path: &str) -> R<()> {
         self.conn().execute(
-            "INSERT INTO volumes (app_id, name, container_path, docker_name) VALUES (?1, ?2, ?3, ?2)",
+            "INSERT INTO volumes (app_id, name, container_path, docker_name, provisioned) VALUES (?1, ?2, ?3, ?2, 1)",
             params![app_id, name, container_path],
         )?;
         Ok(())
@@ -5348,6 +5362,7 @@ mod tests {
         let legado = db.volume(1).unwrap().unwrap();
         assert_eq!((legado.docker_name.as_str(), legado.exclusive, legado.read_only), ("dados", false, false));
         assert!(crate::deploy::is_legacy_volume(&legado));
+        assert!(legado.provisioned, "o volume que já existia continua sendo do vínculo antigo");
         assert!(db.volume(2).unwrap().unwrap().read_only);
         // E o compartilhamento antigo passa a ser visível.
         assert_eq!(db.volume_sharers("dados", a.id).unwrap(), vec!["blog".to_string()]);
@@ -5356,6 +5371,10 @@ mod tests {
         let novo = db.create_volume(a.id, "uploads", "/uploads", false, true).unwrap().unwrap();
         assert_eq!(novo.docker_name, format!("cais-vol-{}-uploads", a.id));
         assert!(novo.exclusive && !crate::deploy::is_legacy_volume(&novo));
+        // Vínculo novo ainda não tem volume: se já existir um com esse nome, não é dele.
+        assert!(!novo.provisioned);
+        db.set_volume_provisioned(novo.id).unwrap();
+        assert!(db.volume(novo.id).unwrap().unwrap().provisioned);
         assert!(db.volume_sharers(&novo.docker_name, a.id).unwrap().is_empty());
         assert!(db.create_volume(a.id, "dados", "/outro", false, false).unwrap().is_none(), "nome repetido no app");
     }
