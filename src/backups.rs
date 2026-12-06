@@ -375,6 +375,10 @@ async fn execute_backup(
             if !crate::deploy::volume_is_usable(&ctx.db, &vol) {
                 return Err(format!("o volume '{}' aponta para um volume gerenciado pelo cais", vol.name));
             }
+            // Vínculo sem volume criado: um volume com esse nome é sobra de outro app.
+            if !vol.provisioned {
+                return Err(format!("o volume '{}' ainda não foi criado: faça o primeiro deploy do app", vol.name));
+            }
             // O nome no Docker identifica um volume só; o nome dado pelo usuário se repete
             // entre apps, e a restauração iria para o volume errado.
             (vol.docker_name, "tar.gz")
@@ -544,6 +548,8 @@ fn dump_volume_args(volume_name: &str) -> Vec<String> {
         "czf",
         "-",
         "--exclude=./.cais-restore",
+        "--exclude=./.cais-old",
+        "--exclude=./.cais-trash",
         "-C",
         "/vol",
         ".",
@@ -587,21 +593,23 @@ async fn tar_volume(ctx: &Ctx, volume_name: &str, dest_tgz: &Path) -> Result<(),
 async fn restore_volume(ctx: &Ctx, run: &BackupRun, archive: &Path) -> Result<String, String> {
     let docker_name = run.source_name.as_str();
     crate::deploy::validate_docker_volume_ref(docker_name)?;
-    // Só restaura em volume que ainda pertence a um app: o nome gravado no backup nunca vira,
-    // sozinho, o alvo de uma escrita no Docker.
-    let mut links = ctx.db.volumes_by_docker_name(docker_name).map_err(|e| e.to_string())?;
-    links.retain(|v| crate::deploy::volume_is_usable(&ctx.db, v));
-    if links.is_empty() {
-        return Err(format!(
-            "o volume '{docker_name}' não está mais vinculado a nenhum app; vincule-o antes de restaurar"
-        ));
-    }
     // Arquivo truncado ou corrompido é recusado aqui, antes de parar qualquer app.
     verify_gzip(archive).await?;
 
     // Sozinho no volume até o fim: espera os deploys que já estão trocando container e segura
     // os próximos, que só sobem o container novo depois de o conteúdo restaurado estar no lugar.
     let _alone = crate::deploy::VOLUME_OPS.write().await;
+
+    // Só restaura em volume que ainda pertence a um app e foi criado para o vínculo: o nome
+    // gravado no backup nunca vira, sozinho, o alvo de uma escrita no Docker. Lido já com a
+    // trava: o que vale é o cadastro de agora, não o de antes de esperar um deploy.
+    let mut links = ctx.db.volumes_by_docker_name(docker_name).map_err(|e| e.to_string())?;
+    links.retain(|v| v.provisioned && crate::deploy::volume_is_usable(&ctx.db, v));
+    if links.is_empty() {
+        return Err(format!(
+            "o volume '{docker_name}' não está mais vinculado a nenhum app; vincule-o antes de restaurar"
+        ));
+    }
 
     // Primeiro confere todos os apps, só depois para algum: sair no meio deixaria app parado.
     let mut apps = Vec::new();
@@ -682,19 +690,35 @@ async fn verify_gzip(archive: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Troca o conteúdo do volume pelo do backup sem passar por um volume vazio: extrai tudo
-/// numa pasta de espera dentro do próprio volume e só então apaga o conteúdo antigo e move o
-/// novo para o lugar. Se a extração falhar (arquivo ruim, disco cheio, tempo esgotado), o que
-/// estava no volume continua lá. Custa o espaço do backup extraído durante a troca.
+/// Troca o conteúdo do volume pelo do backup sem nunca apagar o antigo antes de o novo estar
+/// no lugar. O backup é extraído em `.cais-restore`; o conteúdo antigo é movido (não apagado)
+/// para `.cais-old`; o novo entra; `.cais-old` vira `.cais-trash` num `mv` só, e é esse `mv`
+/// que confirma a troca. Só então o antigo é apagado.
+///
+/// Extração que falha (arquivo ruim, disco cheio, tempo esgotado) deixa o volume como estava.
+/// Queda no meio da troca deixa o conteúdo antigo inteiro em `.cais-old`, e a restauração
+/// seguinte o devolve ao lugar antes de começar. Custa o espaço do backup extraído.
 const RESTORE_SCRIPT: &str = "set -e
 stage=/vol/.cais-restore
+old=/vol/.cais-old
+trash=/vol/.cais-trash
+top() { find /vol -mindepth 1 -maxdepth 1 ! -name .cais-restore ! -name .cais-old ! -name .cais-trash \"$@\"; }
+rm -rf \"$trash\"
+if [ -d \"$old\" ]; then
+  top -exec rm -rf {} +
+  find \"$old\" -mindepth 1 -maxdepth 1 -exec mv {} /vol/ \\;
+  rmdir \"$old\"
+fi
 rm -rf \"$stage\"
 mkdir \"$stage\"
 if ! tar xzf - -C \"$stage\"; then rm -rf \"$stage\"; exit 1; fi
-rm -rf \"$stage/.cais-restore\"
-find /vol -mindepth 1 -maxdepth 1 ! -name .cais-restore -exec rm -rf {} +
+rm -rf \"$stage/.cais-restore\" \"$stage/.cais-old\" \"$stage/.cais-trash\"
+mkdir \"$old\"
+top -exec mv {} \"$old\"/ \\;
 find \"$stage\" -mindepth 1 -maxdepth 1 -exec mv {} /vol/ \\;
-rmdir \"$stage\"";
+rmdir \"$stage\"
+mv \"$old\" \"$trash\"
+rm -rf \"$trash\"";
 
 pub(crate) async fn untar_volume(ctx: &Ctx, docker_name: &str, archive: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| format!("falha abrindo o backup baixado: {e}"))?;
@@ -1103,6 +1127,10 @@ mod tests {
 
         let app = db.upsert_app(&crate::db::test_spec("loja")).unwrap();
         let vol = db.create_volume(app.id, "dados", "/data", false, true).unwrap().unwrap();
+        // Vínculo sem volume criado: um volume com esse nome é sobra de outro app.
+        assert!(restore_volume(&ctx, &run(&vol.docker_name), &arquivo).await.is_err());
+        assert!(!log().contains("/vol"), "{}", log());
+        db.set_volume_provisioned(vol.id).unwrap();
         restore_volume(&ctx, &run(&vol.docker_name), &arquivo).await.unwrap();
         assert!(log().contains(&format!("{}:/vol", vol.docker_name)));
 

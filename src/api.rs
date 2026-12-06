@@ -3144,7 +3144,8 @@ async fn remove_docker_volume(ctx: &Ctx, docker_name: &str) -> Result<(), ApiErr
         Err(e) if e.to_ascii_lowercase().contains("no such volume") => Ok(()),
         Err(e) if e.to_ascii_lowercase().contains("in use") => Err(ApiError(
             StatusCode::CONFLICT,
-            "o volume está em uso por um container; pare o app ou faça um deploy sem ele antes de apagar os dados"
+            // Parar o app não basta: container parado também segura o volume no Docker.
+            "o volume está montado no container do app. Remova o vínculo, faça um deploy e apague o volume em \"Volumes sem app\""
                 .into(),
         )),
         Err(e) => Err(ApiError(StatusCode::BAD_GATEWAY, format!("o Docker não apagou o volume: {e}"))),

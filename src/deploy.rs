@@ -3296,6 +3296,23 @@ mod tests {
         .expect("depois de restaurar o app sem root continua lendo e gravando");
         assert_eq!(volta.trim(), "segredo-a");
 
+        // Troca interrompida no meio (cais ou servidor caiu): o conteúdo antigo ficou em
+        // `.cais-old` e parte do novo já estava no lugar. A restauração seguinte devolve o antigo
+        // antes de começar; como o arquivo desta é ruim, o volume termina como era antes de tudo.
+        let meio =
+            "rm -rf /data/* && mkdir /data/.cais-old && echo antigo > /data/.cais-old/x.db && echo novo > /data/meio";
+        docker_output(&ctx, &["run", "--rm", "-v", &mount_a, "alpine:3.20", "sh", "-c", meio]).await.unwrap();
+        let ruim = dir.join("ruim.tar.gz");
+        std::fs::write(&ruim, b"nao e gzip").unwrap();
+        assert!(crate::backups::untar_volume(&ctx, &va.docker_name, &ruim).await.is_err());
+        let depois = docker_output(
+            &ctx,
+            &["run", "--rm", "-v", &mount_a, "alpine:3.20", "sh", "-c", "ls -A /data && cat /data/x.db"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(depois.split_whitespace().collect::<Vec<_>>(), ["x.db", "antigo"], "{depois}");
+
         // Os dois volumes carregam a marca usada para achar órfãos.
         let filtro = format!("label={VOLUME_LABEL}");
         let lista = docker_output(&ctx, &["volume", "ls", "--filter", &filtro, "--format", "{{.Name}}"]).await.unwrap();
