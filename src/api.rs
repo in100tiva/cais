@@ -13,7 +13,7 @@ use crate::db::{
 use crate::deploy::{self, CleanupReport, ContainerAction, Ctx};
 use crate::hook;
 use crate::integrations::{cloudflare, github_app, tailscale};
-use crate::mcp::{McpPrincipal, handle_mcp_request_with_integrations};
+use crate::mcp::{ApiBridge, McpPrincipal, handle_mcp_request_with_integrations};
 use crate::notify::{NotifyEvent, send_notification};
 use crate::oauth;
 use crate::proxy::{self, IpConnLimiter, TRUSTED_PROXIES_KEY};
@@ -3513,6 +3513,25 @@ async fn restore_database(
     Ok(Json(json!({ "message": msg })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseQueryInput {
+    sql: String,
+}
+
+/// Roda SQL no banco e devolve a saída. Mesmo nível de permissão do restore (SQL arbitrário).
+async fn query_database(
+    State(ctx): State<Ctx>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Json(input): Json<DatabaseQueryInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let output = databases::run_sql(&ctx, id, &input.sql).await.map_err(bad)?;
+    // O SQL não vai para a auditoria: pode carregar segredo.
+    let _ = ctx.db.record_audit(&p.actor, "database.query", &format!("db:{id}"), "", None);
+    Ok(Json(json!({ "output": output })))
+}
+
 async fn list_templates() -> Json<&'static [templates::TemplateSpec]> {
     Json(templates::catalog())
 }
@@ -5130,11 +5149,24 @@ async fn tailscale_bootstrap_script(
 async fn mcp_endpoint(
     State(ctx): State<Ctx>,
     Extension(p): Extension<Principal>,
+    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
+) -> Response {
+    // Notificação JSON-RPC (sem `id`): o transporte Streamable HTTP do MCP pede 202 sem corpo.
+    if body.get("method").is_some() && body.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
     let mp = McpPrincipal { actor: p.actor, role: p.role, scope: p.scope };
     let integrations = ctx.db.integrations().unwrap_or_default().into_iter().map(mask_integration).collect::<Vec<_>>();
-    Json(handle_mcp_request_with_integrations(&ctx, &mp, serde_json::Value::Array(integrations), body).await)
+    // simplificação: o router da ponte é novo a cada chamada, então estado só em memória do
+    // ApiState (ex.: `state` do manifest do GitHub App) não chega ao servidor de verdade; fluxos de
+    // navegador seguem pelo painel. Trocar por um router compartilhado se um deles virar tool.
+    let bridge = ApiBridge::new(router(ctx.clone()), &headers);
+    Json(
+        handle_mcp_request_with_integrations(&ctx, &mp, serde_json::Value::Array(integrations), Some(&bridge), body)
+            .await,
+    )
+    .into_response()
 }
 
 // ---------- Status Page HTML Pública (6 idiomas) & SPA Embarcado ----------
@@ -5366,6 +5398,7 @@ fn router_with_oauth_override(
         .route("/databases/{id}/stop", post(stop_database))
         .route("/databases/{id}/wire/{app_id}", post(wire_database))
         .route("/databases/{id}/restore", post(restore_database))
+        .route("/databases/{id}/query", post(query_database))
         .route("/templates", get(list_templates))
         .route("/templates/{slug}/deploy", post(deploy_template))
         .route("/backups/targets", get(list_backup_targets).post(create_backup_target))
@@ -5748,6 +5781,58 @@ GlvqZdKBzKerbVBRqaVezOeV
         ctx.db.set_setting(TOKEN_HASH_KEY, "outro-hash").unwrap();
         let (s3, _) = req_json(addr, "GET", "/api/apps", Some(ADMIN_TOKEN), None).await;
         assert_eq!(s3, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn mcp_bridge_tools_run_the_api_with_the_caller_token() {
+        let (addr, _, _tx) = spawn_api().await;
+        let call = |id: i64, name: &str, args: serde_json::Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        let text = |v: &serde_json::Value| v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+        // Notificação JSON-RPC: 202 sem corpo (transporte Streamable HTTP).
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let (s, v) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(note)).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        assert_eq!(v, json!({ "raw": "" }));
+        let init =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } });
+        let (_, v) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(init)).await;
+        assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
+
+        let up_args = json!({ "name": "mcp-app", "image": "nginx:alpine", "port": 80 });
+        let (_, up) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(call(2, "upsert_app", up_args))).await;
+        assert_eq!(up["result"]["isError"], false, "{up}");
+        let app_id = serde_json::from_str::<serde_json::Value>(&text(&up)).unwrap()["id"].as_i64().unwrap();
+        let list = call(3, "cais_api", json!({ "method": "GET", "path": "/api/apps" }));
+        let (_, apps) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(list)).await;
+        assert!(text(&apps).contains("mcp-app"), "{apps}");
+        let env = call(4, "set_app_env", json!({ "app_id": app_id, "set": { "FOO": "bar" } }));
+        let (_, env) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(env)).await;
+        assert_eq!(env["result"]["isError"], false, "{env}");
+
+        // Erro da API volta como resultado com isError e o status, para o agente ler e corrigir.
+        let q = call(5, "query_database", json!({ "database_id": 9999, "sql": "select 1" }));
+        let (_, q) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(q)).await;
+        assert_eq!(q["result"]["isError"], true, "{q}");
+        assert!(text(&q).starts_with("HTTP 400"), "{q}");
+        for bad in ["/mcp", "/api/../mcp"] {
+            let r = call(6, "cais_api", json!({ "method": "GET", "path": bad }));
+            let (_, r) = req_json(addr, "POST", "/mcp", Some(ADMIN_TOKEN), Some(r)).await;
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+
+        // Token só de leitura: a ponte aplica o RBAC da API (403), sem escalar privilégio.
+        let owner =
+            json!({ "email": "ponte@cais.local", "name": "Ponte", "password": "Password#1234", "role": "owner" });
+        let (su, _) = req_json(addr, "POST", "/api/users", Some(ADMIN_TOKEN), Some(owner)).await;
+        assert_eq!(su, StatusCode::OK);
+        let ro = json!({ "name": "ponte-ro", "scope": "read" });
+        let (_, ro_v) = req_json(addr, "POST", "/api/tokens", Some(ADMIN_TOKEN), Some(ro)).await;
+        let ro_tok = ro_v["token"].as_str().unwrap();
+        let denied = call(7, "upsert_app", json!({ "name": "mcp-ro-app", "image": "nginx:alpine" }));
+        let (_, denied) = req_json(addr, "POST", "/mcp", Some(ro_tok), Some(denied)).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(text(&denied).contains("403"), "{denied}");
     }
 
     #[tokio::test]
@@ -7351,7 +7436,7 @@ GlvqZdKBzKerbVBRqaVezOeV
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(mcp_tools["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(mcp_tools["result"]["tools"].as_array().unwrap().len(), 16);
 
         // RBAC por tool em POST /mcp com tokens 'read' e 'deploy' via HTTP
         let (su, _) = req_json(
@@ -7391,7 +7476,7 @@ GlvqZdKBzKerbVBRqaVezOeV
         )
         .await;
         assert_eq!(s_ro_list, StatusCode::OK);
-        assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 16);
         let (s_ro_apps, ro_apps) = req_json(
             addr,
             "POST",

@@ -339,6 +339,7 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
     {
       mcpServers: {
         cais: {
+          type: "http",
           url: mcpEndpoint,
           headers: { Authorization: "Bearer <CAIS_API_TOKEN>" },
         },

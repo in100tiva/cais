@@ -561,7 +561,7 @@
   "integrations.mcpDesc": "Expón Cais vía JSON-RPC 2.0 respetando el RBAC del token API.",
   "integrations.mcpEndpointLabel": "Endpoint MCP",
   "integrations.mcpConfigLabel": "Fragmento de configuración MCP",
-  "integrations.mcpToolsList": "Tools: list_apps, get_app, trigger_deploy, get_deploy_logs, rollback_app, list_databases, trigger_backup, get_host_health, list_integrations",
+  "integrations.mcpToolsList": "Tools: list_apps, get_app, trigger_deploy, get_deploy_logs, rollback_app, list_databases, trigger_backup, get_host_health, list_integrations, upsert_app, set_app_env, get_app_runtime_logs, create_database, connect_database, query_database, cais_api",
   "settings.title": "Configuración",
   "settings.subtitle": "Idioma de interfaz, dominio de webhook, registries, usuarios, tokens y auditoría.",
   "settings.langTitle": "Idioma de la Interfaz",

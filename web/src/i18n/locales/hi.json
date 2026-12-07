@@ -561,7 +561,7 @@
   "integrations.mcpDesc": "API टोकन के RBAC नियम लागू करते हुए JSON-RPC 2.0 द्वारा Cais उपलब्ध कराता है।",
   "integrations.mcpEndpointLabel": "MCP एंडपॉइंट",
   "integrations.mcpConfigLabel": "MCP कॉन्फ़िग स्निपेट",
-  "integrations.mcpToolsList": "टूल्स: list_apps, get_app, trigger_deploy, get_deploy_logs, rollback_app, list_databases, trigger_backup, get_host_health, list_integrations",
+  "integrations.mcpToolsList": "टूल्स: list_apps, get_app, trigger_deploy, get_deploy_logs, rollback_app, list_databases, trigger_backup, get_host_health, list_integrations, upsert_app, set_app_env, get_app_runtime_logs, create_database, connect_database, query_database, cais_api",
   "settings.title": "सेटिंग्स",
   "settings.subtitle": "इंटरफ़ेस भाषा, वेबहुक डोमेन, रजिस्ट्री, उपयोगकर्ता, टोकन और ऑडिट लॉग।",
   "settings.langTitle": "इंटरफ़ेस भाषा",
