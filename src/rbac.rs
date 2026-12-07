@@ -353,6 +353,15 @@ pub fn can_mcp_tool(role: &str, scope: &str, tool: &str) -> bool {
         "trigger_backup" => {
             matches!(canon, "owner" | "admin" | "developer") && matches!(scope.as_str(), "admin" | "write")
         }
+        // Tools-ponte: a chamada interna passa pelo middleware `auth` com o mesmo token,
+        // então quem decide de verdade é `can_http`.
+        "upsert_app"
+        | "set_app_env"
+        | "get_app_runtime_logs"
+        | "create_database"
+        | "connect_database"
+        | "query_database"
+        | "cais_api" => true,
         _ => false,
     }
 }
@@ -538,6 +547,16 @@ fn can_developer_write(method: &Method, segs: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_query_on_database_is_owner_or_admin_only() {
+        let q = "/api/databases/1/query";
+        assert!(can_http("owner", "admin", &Method::POST, q));
+        assert!(can_http("admin", "write", &Method::POST, q));
+        assert!(!can_http("developer", "write", &Method::POST, q));
+        assert!(!can_http("owner", "deploy", &Method::POST, q));
+        assert!(!can_http("owner", "read", &Method::POST, q));
+    }
 
     #[test]
     fn role_normalization_and_effective_scope_work() {

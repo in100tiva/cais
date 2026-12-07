@@ -185,6 +185,49 @@ Campos de um app:
 | `git_token`   | Token de leitura do GitHub para repositório privado. Nunca é devolvido.      |
 | `auto_deploy` | `true` para publicar a cada push no branch acompanhado.                      |
 
+## MCP para agentes de IA
+
+O cais expõe um servidor MCP em `https://<seu-cais>/mcp` (Streamable HTTP, JSON-RPC 2.0). Com ele
+um agente publica apps, cria bancos Postgres ou MySQL e roda SQL neles.
+
+1. No painel, crie um token em **Configurações → Tokens** com escopo `write` ou `admin`. Toda tool
+   respeita o RBAC desse token; `query_database` exige um usuário owner ou admin.
+2. Conecte o agente. Na linha de comando:
+
+   ```bash
+   claude mcp add --transport http cais https://<seu-cais>/mcp --header "Authorization: Bearer <token>"
+   ```
+
+   Em clientes configurados por JSON:
+
+   ```json
+   { "mcpServers": { "cais": { "type": "http", "url": "https://<seu-cais>/mcp",
+     "headers": { "Authorization": "Bearer <token>" } } } }
+   ```
+
+| Tool                   | O que faz                                                                    |
+| ---------------------- | ---------------------------------------------------------------------------- |
+| `list_apps`            | Lista os apps, sem valores secretos.                                         |
+| `get_app`              | Detalhes de um app por `app_id` ou `name`.                                   |
+| `upsert_app`           | Cria ou atualiza um app (mesmos campos de `POST /api/apps`).                 |
+| `set_app_env`          | Define ou remove variáveis de ambiente do app.                               |
+| `trigger_deploy`       | Enfileira um deploy.                                                         |
+| `get_deploy_logs`      | Log do build e do deploy.                                                    |
+| `get_app_runtime_logs` | Últimas linhas do log do app em execução.                                    |
+| `rollback_app`         | Volta a um deploy anterior sem derrubar o app.                               |
+| `create_database`      | Cria um banco: `postgres`, `mysql`, `mariadb`, `redis` ou `mongodb`.         |
+| `connect_database`     | Grava `DATABASE_URL` (ou `REDIS_URL`) no app e liga os dois na rede privada. |
+| `query_database`       | Roda SQL no Postgres, MySQL ou MariaDB e devolve a saída.                    |
+| `list_databases`       | Lista os bancos, sem senhas.                                                 |
+| `trigger_backup`       | Dispara um backup.                                                           |
+| `get_host_health`      | CPU, memória, disco e uptime do servidor.                                    |
+| `list_integrations`    | Integrações conectadas.                                                      |
+| `cais_api`             | Qualquer outra rota `/api/...` (domínios, volumes, stop/delete etc.).        |
+
+Fluxo de um app com banco: `upsert_app` → `create_database` com `kind` `postgres` ou `mysql` →
+`connect_database` → `trigger_deploy` → `query_database` para criar as tabelas. As tools novas
+chamam a própria API com o token de quem conectou: validação, permissões e auditoria são as mesmas.
+
 ## Deploy automático pelo GitHub
 
 1. Escolha um domínio só para o webhook e aponte o DNS para o servidor:

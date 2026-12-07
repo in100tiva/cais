@@ -34,4 +34,6 @@ serde_json = "1.0.154"
 sha2 = "0.11.3"
 socket2 = "0.6"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync", "fs", "signal"] }
+# Só o trait `ServiceExt` (oneshot) para a ponte MCP → API; a crate já vinha pelo axum.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 zeroize = { version = "1.8", features = ["derive"] }

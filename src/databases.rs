@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const ALPHANUM: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -300,13 +301,9 @@ pub async fn wire_to_app(ctx: &Ctx, db_id: i64, app_id: i64) -> Result<(String, 
     Ok((env_key, format!("{}:{}", db.credentials.internal_host, db.credentials.internal_port)))
 }
 
-/// Importa um dump SQL/tar/archive para o banco em execução (sem passar senha no argv).
-pub async fn import_restore(ctx: &Ctx, db_id: i64, dump_path: &Path) -> Result<String, String> {
-    let db = ctx.db.database(db_id).map_err(|e| e.to_string())?.ok_or_else(|| "banco não encontrado".to_string())?;
-    let container = db.container.as_deref().ok_or_else(|| "o banco não está rodando".to_string())?;
-    let bytes = tokio::fs::read(dump_path).await.map_err(|e| format!("falha ao ler dump: {e}"))?;
-    let plain = maybe_gunzip(&bytes, dump_path)?;
-
+/// `docker exec -i <container> psql|mysql|mariadb` com a senha só no ambiente (nunca no argv).
+/// `None` para engines sem cliente SQL (redis, mongodb).
+fn sql_client_command(ctx: &Ctx, db: &ManagedDatabase, container: &str) -> Option<Command> {
     let mut cmd = Command::new(&ctx.docker);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     match db.kind.as_str() {
@@ -342,6 +339,124 @@ pub async fn import_restore(ctx: &Ctx, db_id: i64, dump_path: &Path) -> Result<S
                 &db.credentials.database,
             ]);
         }
+        _ => return None,
+    }
+    Some(cmd)
+}
+
+const MAX_SQL_OUTPUT: usize = 64 * 1024;
+const MAX_SQL_STDERR: usize = 16 * 1024;
+const SQL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Corta `s` em até `max` bytes sem partir um caractere UTF-8.
+pub fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Roda SQL no banco gerenciado e devolve a saída do cliente (psql/mysql/mariadb).
+pub async fn run_sql(ctx: &Ctx, db_id: i64, sql: &str) -> Result<String, String> {
+    let db = ctx.db.database(db_id).map_err(|e| e.to_string())?.ok_or_else(|| "banco não encontrado".to_string())?;
+    if sql.trim().is_empty() {
+        return Err("informe o SQL".into());
+    }
+    let container = db.container.as_deref().ok_or_else(|| "o banco não está rodando".to_string())?;
+    let Some(mut cmd) = sql_client_command(ctx, &db, container) else {
+        return Err(format!("consulta SQL só vale para postgres, mysql e mariadb (este banco é {})", db.kind));
+    };
+    let mut child = cmd.spawn().map_err(|e| format!("falha ao executar docker exec: {e}"))?;
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    // Escrita, leituras e espera andam juntas e sob o mesmo prazo: escrever tudo antes de ler
+    // travaria com SQL grande e saída grande (os dois pipes cheios).
+    let run = async {
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                // BrokenPipe é normal se o cliente sai antes (erro de SQL): o stderr explica.
+                let _ = stdin.write_all(sql.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let read_out = async {
+            let mut kept = Vec::new();
+            if let Some(mut out) = stdout {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = out.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    kept.extend_from_slice(&chunk[..n]);
+                    if kept.len() > MAX_SQL_OUTPUT {
+                        // Passou do teto: encerra o cliente em vez de guardar a saída inteira na memória.
+                        let _ = child.start_kill();
+                        break;
+                    }
+                }
+            }
+            kept
+        };
+        let (_, out, err) = tokio::join!(write, read_out, drain_capped(stderr, MAX_SQL_STDERR));
+        (out, err, child.wait().await)
+    };
+    // kill_on_drop: estourou o prazo, o `docker exec` morre junto com o child.
+    let (out, err, status) =
+        tokio::time::timeout(SQL_TIMEOUT, run).await.map_err(|_| "consulta excedeu 120 s".to_string())?;
+    let truncated = out.len() > MAX_SQL_OUTPUT;
+    if !truncated && !status.map_err(|e| e.to_string())?.success() {
+        return Err(format!("SQL falhou: {}", String::from_utf8_lossy(&err).trim()));
+    }
+    let stdout = String::from_utf8_lossy(&out);
+    if stdout.trim().is_empty() {
+        return Ok("(sem saída)".into());
+    }
+    if truncated {
+        return Ok(format!(
+            "{}\n… (saída cortada em 64 KiB: o cliente foi encerrado e os comandos depois deste ponto podem não ter rodado)",
+            truncate_utf8(&stdout, MAX_SQL_OUTPUT)
+        ));
+    }
+    Ok(stdout.into_owned())
+}
+
+/// Lê o pipe até o fim, mas guarda só os primeiros `cap` bytes: o resto é descartado sem ocupar
+/// memória e o processo nunca trava com o pipe cheio.
+async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let Some(mut reader) = reader else {
+        return kept;
+    };
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..n.min(cap.saturating_sub(kept.len()))]);
+    }
+    kept
+}
+
+/// Importa um dump SQL/tar/archive para o banco em execução (sem passar senha no argv).
+pub async fn import_restore(ctx: &Ctx, db_id: i64, dump_path: &Path) -> Result<String, String> {
+    let db = ctx.db.database(db_id).map_err(|e| e.to_string())?.ok_or_else(|| "banco não encontrado".to_string())?;
+    let container = db.container.as_deref().ok_or_else(|| "o banco não está rodando".to_string())?;
+    let bytes = tokio::fs::read(dump_path).await.map_err(|e| format!("falha ao ler dump: {e}"))?;
+    let plain = maybe_gunzip(&bytes, dump_path)?;
+
+    let mut cmd = match sql_client_command(ctx, &db, container) {
+        Some(cmd) => cmd,
+        None => {
+            let mut cmd = Command::new(&ctx.docker);
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            cmd
+        }
+    };
+    match db.kind.as_str() {
+        "postgres" | "mysql" | "mariadb" => {}
         "mongodb" => {
             let uri = connection_url(&db);
             cmd.env("CAIS_DB_URI", uri);
@@ -364,7 +479,6 @@ pub async fn import_restore(ctx: &Ctx, db_id: i64, dump_path: &Path) -> Result<S
 
     let mut child = cmd.spawn().map_err(|e| format!("falha ao executar docker exec: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
         stdin.write_all(&plain).await.map_err(|e| format!("falha enviando dump ao container: {e}"))?;
         let _ = stdin.shutdown().await;
     }
@@ -404,5 +518,67 @@ mod tests {
         let pw = generate_password(28).unwrap();
         assert_eq!(pw.len(), 28);
         assert!(pw.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn truncate_utf8_never_splits_a_char() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        // "é" ocupa 2 bytes: cortar no byte 2 cairia no meio dele.
+        assert_eq!(truncate_utf8("aéb", 2), "a");
+        assert_eq!(truncate_utf8("aéb", 3), "aé");
+    }
+
+    #[tokio::test]
+    async fn run_sql_pipes_sql_to_the_client_and_rejects_non_sql_engines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cais-run-sql-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_docker = dir.join("docker");
+        // Docker falso: o "cliente SQL" devolve o próprio stdin, e confere que a senha não veio no argv.
+        std::fs::write(
+            &fake_docker,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"segredo123\" ] && exit 9; done\ncat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut ctx, _tx) = crate::deploy::test_ctx(crate::db::Db::open(":memory:").unwrap(), dir.clone());
+        ctx.docker = fake_docker.display().to_string();
+        let creds = |db: &str| DatabaseCredentials {
+            username: "app".into(),
+            password: "segredo123".into(),
+            database: db.into(),
+            internal_host: "h".into(),
+            internal_port: 5432,
+        };
+        let pg = ctx.db.create_database(None, "pg1", "postgres", "17", false, "v1", "n1", None, &creds("pg1")).unwrap();
+        let rd = ctx.db.create_database(None, "rd1", "redis", "7", false, "v2", "n2", None, &creds("")).unwrap();
+
+        assert_eq!(run_sql(&ctx, pg.id, "select 1;").await.unwrap_err(), "o banco não está rodando");
+        ctx.db.set_database_runtime(pg.id, Some("cais-db-pg1"), "running", None).unwrap();
+        ctx.db.set_database_runtime(rd.id, Some("cais-db-rd1"), "running", None).unwrap();
+
+        assert_eq!(run_sql(&ctx, pg.id, "select 1;").await.unwrap(), "select 1;");
+        assert_eq!(run_sql(&ctx, pg.id, "   ").await.unwrap_err(), "informe o SQL");
+        assert!(run_sql(&ctx, rd.id, "select 1;").await.unwrap_err().contains("postgres, mysql e mariadb"));
+        assert_eq!(run_sql(&ctx, 9999, "select 1;").await.unwrap_err(), "banco não encontrado");
+
+        let big = "x".repeat(MAX_SQL_OUTPUT + 10);
+        let out = run_sql(&ctx, pg.id, &big).await.unwrap();
+        assert!(out.contains("(saída cortada em 64 KiB"));
+
+        // Saída sem fim (um `select` enorme): para no teto e encerra o cliente, sem esperar o prazo.
+        let endless = dir.join("docker-yes");
+        std::fs::write(&endless, "#!/bin/sh\nexec yes linha\n").unwrap();
+        std::fs::set_permissions(&endless, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = endless.display().to_string();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), run_sql(&ctx, pg.id, "select 1;"))
+            .await
+            .expect("o teto de saída tem que encerrar o cliente")
+            .unwrap();
+        assert!(out.starts_with("linha\nlinha") && out.contains("(saída cortada em 64 KiB"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
