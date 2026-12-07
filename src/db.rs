@@ -560,6 +560,16 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
      );
      CREATE INDEX user_recovery_codes_user ON user_recovery_codes(user_id);",
+    // 8: volume com nome próprio no Docker. Antes o nome digitado ERA o nome no Docker, e dois
+    // apps com o mesmo nome montavam o mesmo volume. As linhas antigas guardam o nome antigo em
+    // docker_name (os dados continuam onde estão); as novas nascem `cais-vol-<app_id>-<nome>`.
+    // `exclusive`: o deploy para o container antigo antes de subir o novo.
+    "ALTER TABLE volumes ADD COLUMN docker_name TEXT NOT NULL DEFAULT '';
+     UPDATE volumes SET docker_name = name;
+     ALTER TABLE volumes ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE volumes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0;
+     UPDATE volumes SET provisioned = 1;
+     CREATE INDEX volumes_docker_name ON volumes(docker_name);",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -681,6 +691,31 @@ pub struct AppVolume {
     pub container_path: String,
     pub read_only: bool,
     pub created_at: String,
+    /// Nome do volume no Docker. Nunca vem do usuário: ver `deploy::docker_volume_name`.
+    pub docker_name: String,
+    /// O deploy para o container antigo antes de subir o novo (um só processo no volume).
+    pub exclusive: bool,
+    /// O volume no Docker foi criado para este vínculo (ou já era dele antes da migração 8).
+    /// Falso = se já existe um volume com esse nome, ele sobrou de outro app e não é montado.
+    #[serde(skip)]
+    pub provisioned: bool,
+}
+
+const VOLUME_COLS: &str =
+    "id, app_id, name, container_path, read_only, created_at, docker_name, exclusive, provisioned";
+
+fn row_volume(r: &rusqlite::Row) -> R<AppVolume> {
+    Ok(AppVolume {
+        id: r.get(0)?,
+        app_id: r.get(1)?,
+        name: r.get(2)?,
+        container_path: r.get(3)?,
+        read_only: r.get::<_, i64>(4)? != 0,
+        created_at: r.get(5)?,
+        docker_name: r.get(6)?,
+        exclusive: r.get::<_, i64>(7)? != 0,
+        provisioned: r.get::<_, i64>(8)? != 0,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2867,63 +2902,92 @@ impl Db {
 
     pub fn app_volumes(&self, app_id: i64) -> R<Vec<AppVolume>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT id, app_id, name, container_path, read_only, created_at FROM volumes WHERE app_id = ?1 ORDER BY id",
-        )?;
-        st.query_map([app_id], |r| {
-            Ok(AppVolume {
-                id: r.get(0)?,
-                app_id: r.get(1)?,
-                name: r.get(2)?,
-                container_path: r.get(3)?,
-                read_only: r.get::<_, i64>(4)? != 0,
-                created_at: r.get(5)?,
-            })
-        })?
-        .collect()
+        let mut st = conn.prepare(&format!("SELECT {VOLUME_COLS} FROM volumes WHERE app_id = ?1 ORDER BY id"))?;
+        st.query_map([app_id], row_volume)?.collect()
     }
 
     pub fn volume(&self, id: i64) -> R<Option<AppVolume>> {
+        self.conn().query_row(&format!("SELECT {VOLUME_COLS} FROM volumes WHERE id = ?1"), [id], row_volume).optional()
+    }
+
+    /// Cria o vínculo com o nome no Docker já isolado por app. `None` quando o app já tem um
+    /// volume com esse nome: o INSERT e a checagem são uma instrução só, sem janela de corrida.
+    pub fn create_volume(
+        &self,
+        app_id: i64,
+        name: &str,
+        container_path: &str,
+        read_only: bool,
+        exclusive: bool,
+    ) -> R<Option<AppVolume>> {
+        let docker_name = crate::deploy::docker_volume_name(app_id, name);
         self.conn()
             .query_row(
-                "SELECT id, app_id, name, container_path, read_only, created_at FROM volumes WHERE id = ?1",
-                [id],
-                |r| {
-                    Ok(AppVolume {
-                        id: r.get(0)?,
-                        app_id: r.get(1)?,
-                        name: r.get(2)?,
-                        container_path: r.get(3)?,
-                        read_only: r.get::<_, i64>(4)? != 0,
-                        created_at: r.get(5)?,
-                    })
-                },
+                &format!(
+                    "INSERT INTO volumes (app_id, name, container_path, read_only, docker_name, exclusive)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                     WHERE NOT EXISTS (SELECT 1 FROM volumes WHERE docker_name = ?5
+                                       OR (app_id = ?1 AND (name = ?2 OR container_path = ?3)))
+                     RETURNING {VOLUME_COLS}"
+                ),
+                params![app_id, name, container_path, i64::from(read_only), docker_name, i64::from(exclusive)],
+                row_volume,
             )
             .optional()
     }
 
-    pub fn create_volume(&self, app_id: i64, name: &str, container_path: &str, read_only: bool) -> R<AppVolume> {
-        self.conn().query_row(
-            "INSERT INTO volumes (app_id, name, container_path, read_only) VALUES (?1, ?2, ?3, ?4)
-             RETURNING id, app_id, name, container_path, read_only, created_at",
-            params![app_id, name, container_path, i64::from(read_only)],
-            |r| {
-                Ok(AppVolume {
-                    id: r.get(0)?,
-                    app_id: r.get(1)?,
-                    name: r.get(2)?,
-                    container_path: r.get(3)?,
-                    read_only: r.get::<_, i64>(4)? != 0,
-                    created_at: r.get(5)?,
-                })
-            },
-        )
+    /// Marca que o volume no Docker foi criado para este vínculo.
+    pub fn set_volume_provisioned(&self, vol_id: i64) -> R<()> {
+        self.conn().execute("UPDATE volumes SET provisioned = 1 WHERE id = ?1", [vol_id])?;
+        Ok(())
     }
 
     pub fn delete_volume(&self, app_id: i64, vol_id: i64) -> R<bool> {
         let changed =
             self.conn().execute("DELETE FROM volumes WHERE id = ?1 AND app_id = ?2", params![vol_id, app_id])?;
         Ok(changed > 0)
+    }
+
+    /// Todos os vínculos que apontam para o mesmo volume do Docker. Mais de um só acontece com
+    /// volumes anteriores à migração 8, quando o nome digitado era o nome no Docker.
+    /// Vínculo como os de antes da migração 8: o nome no Docker é o nome digitado.
+    #[cfg(test)]
+    pub fn insert_legacy_volume(&self, app_id: i64, name: &str, container_path: &str) -> R<()> {
+        self.conn().execute(
+            "INSERT INTO volumes (app_id, name, container_path, docker_name, provisioned) VALUES (?1, ?2, ?3, ?2, 1)",
+            params![app_id, name, container_path],
+        )?;
+        Ok(())
+    }
+
+    /// O nome é o volume de um banco gerenciado ou o volume isolado (não legado) de outro app?
+    pub fn volume_name_is_foreign(&self, docker_name: &str, app_id: i64) -> R<bool> {
+        self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM databases WHERE volume_name = ?1)
+                 OR EXISTS (SELECT 1 FROM volumes WHERE docker_name = ?1 AND app_id <> ?2
+                            AND docker_name = 'cais-vol-' || app_id || '-' || name)",
+            params![docker_name, app_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// Nomes dos OUTROS apps que montam o mesmo volume do Docker.
+    pub fn volume_sharers(&self, docker_name: &str, app_id: i64) -> R<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT a.name FROM volumes v JOIN apps a ON a.id = v.app_id
+             WHERE v.docker_name = ?1 AND v.app_id <> ?2 ORDER BY a.name",
+        )?;
+        st.query_map(params![docker_name, app_id], |r| r.get(0))?.collect()
+    }
+
+    /// Nomes no Docker dos volumes em uso por algum app. Vínculo que ainda não teve o volume
+    /// criado para ele não conta: um volume com esse nome é sobra de outro app, e precisa
+    /// aparecer em "Volumes sem app" para poder ser apagado.
+    pub fn volume_docker_names(&self) -> R<std::collections::HashSet<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT DISTINCT docker_name FROM volumes WHERE provisioned = 1")?;
+        st.query_map([], |r| r.get(0))?.collect()
     }
 
     pub fn app_inline_files(&self, app_id: i64) -> R<Vec<InlineFile>> {
@@ -5274,6 +5338,84 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let ids = (0..n).map(|i| db.upsert_app(&test_spec(&format!("app{i}"))).unwrap().id).collect();
         (db, ids)
+    }
+
+    #[test]
+    fn migracao_8_preserva_o_volume_legado_e_isola_os_novos() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..7] {
+            conn.execute_batch(sql).unwrap();
+        }
+        // Dois apps que, antes do isolamento, dividiam o volume `dados` sem saber. Os apps
+        // entram depois da migração, pela API do banco; até lá a chave estrangeira fica solta.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, app_id, name, container_path, read_only) VALUES
+                (1, 1, 'dados', '/data', 0), (2, 2, 'dados', '/srv', 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        let db = Db::migrate(conn, NativeVault::ephemeral()).unwrap();
+        let a = db.upsert_app(&test_spec("loja")).unwrap();
+        let b = db.upsert_app(&test_spec("blog")).unwrap();
+        assert_eq!((a.id, b.id), (1, 2));
+
+        // Quem já tinha dados continua montando o mesmo volume do Docker: nada some no upgrade.
+        let legado = db.volume(1).unwrap().unwrap();
+        assert_eq!((legado.docker_name.as_str(), legado.exclusive, legado.read_only), ("dados", false, false));
+        assert!(crate::deploy::is_legacy_volume(&legado));
+        assert!(legado.provisioned, "o volume que já existia continua sendo do vínculo antigo");
+        assert!(db.volume(2).unwrap().unwrap().read_only);
+        // E o compartilhamento antigo passa a ser visível.
+        assert_eq!(db.volume_sharers("dados", a.id).unwrap(), vec!["blog".to_string()]);
+
+        // Volume novo nasce isolado, mesmo num banco migrado.
+        let novo = db.create_volume(a.id, "uploads", "/uploads", false, true).unwrap().unwrap();
+        assert_eq!(novo.docker_name, format!("cais-vol-{}-uploads", a.id));
+        assert!(novo.exclusive && !crate::deploy::is_legacy_volume(&novo));
+        // Vínculo novo ainda não tem volume: se já existir um com esse nome, não é dele.
+        assert!(!novo.provisioned);
+        db.set_volume_provisioned(novo.id).unwrap();
+        assert!(db.volume(novo.id).unwrap().unwrap().provisioned);
+        assert!(db.volume_sharers(&novo.docker_name, a.id).unwrap().is_empty());
+        assert!(db.create_volume(a.id, "dados", "/outro", false, false).unwrap().is_none(), "nome repetido no app");
+    }
+
+    #[test]
+    fn volumes_isolados_por_app_em_escala_sem_colisao_nem_lentidao() {
+        // 300 apps x 4 volumes com os mesmos nomes: 1200 volumes, nenhum nome repetido no Docker.
+        let (db, apps) = db_with_apps(300);
+        let nomes = ["dados", "uploads", "1-dados", "cache"];
+        let inicio = std::time::Instant::now();
+        for app in &apps {
+            for nome in nomes {
+                let v = db.create_volume(*app, nome, &format!("/{nome}"), false, false).unwrap().unwrap();
+                assert_eq!(v.docker_name, format!("cais-vol-{app}-{nome}"));
+                // Como depois do primeiro deploy: só vínculo com volume criado conta como "em uso".
+                db.set_volume_provisioned(v.id).unwrap();
+            }
+        }
+        let todos = db.volume_docker_names().unwrap();
+        assert_eq!(todos.len(), apps.len() * nomes.len());
+        for app in &apps {
+            let vols = db.app_volumes(*app).unwrap();
+            assert_eq!(vols.len(), nomes.len());
+            for v in vols {
+                assert_eq!(v.app_id, *app);
+                assert!(db.volume_sharers(&v.docker_name, *app).unwrap().is_empty(), "{}", v.docker_name);
+            }
+        }
+        assert!(inicio.elapsed() < std::time::Duration::from_secs(60), "lento: {:?}", inicio.elapsed());
+
+        // Repetir o nome no mesmo app não cria nada; o vínculo de um app não sai por outro.
+        assert!(db.create_volume(apps[0], "dados", "/x", false, false).unwrap().is_none());
+        assert!(db.create_volume(apps[0], "outro", "/dados", false, false).unwrap().is_none(), "caminho repetido");
+        let alheio = db.app_volumes(apps[1]).unwrap()[0].id;
+        assert!(!db.delete_volume(apps[0], alheio).unwrap(), "app apagou o vínculo de outro app");
+        assert!(db.volume(alheio).unwrap().is_some());
+        // Desvincular tira o nome da lista de "em uso": é assim que o volume vira órfão.
+        assert!(db.delete_volume(apps[1], alheio).unwrap());
+        assert_eq!(db.volume_docker_names().unwrap().len(), todos.len() - 1);
     }
 
     #[test]

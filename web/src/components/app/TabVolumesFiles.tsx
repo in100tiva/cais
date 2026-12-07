@@ -5,22 +5,27 @@ import { Icon } from "../Icon";
 import { pushToast } from "../Toast";
 import { Toggle } from "../Toggle";
 import { useI18n } from "../../i18n";
-import type { AppVolume, InlineFile } from "../../types";
+import type { AppVolume, InlineFile, OrphanVolume } from "../../types";
 
 export function TabVolumesFiles({
   appId,
   canEdit = true,
+  canPurge = false,
 }: {
   appId: number;
   canEdit?: boolean;
+  /** Dono e admin: apagar os dados de um volume e ver os volumes sem app. */
+  canPurge?: boolean;
 }): JSX.Element {
   const { t } = useI18n();
   const [volumes, setVolumes] = useState<AppVolume[]>([]);
   const [files, setFiles] = useState<InlineFile[]>([]);
+  const [orphans, setOrphans] = useState<OrphanVolume[]>([]);
 
   const [volName, setVolName] = useState("");
   const [containerPath, setContainerPath] = useState("");
   const [readOnly, setReadOnly] = useState(false);
+  const [exclusive, setExclusive] = useState(false);
 
   const [filePath, setFilePath] = useState("");
   const [fileMode, setFileMode] = useState("0644");
@@ -33,7 +38,14 @@ export function TabVolumesFiles({
     ]);
     if (vRes.status === "fulfilled") setVolumes(extractArray<AppVolume>(vRes.value, ["volumes"]));
     if (fRes.status === "fulfilled") setFiles(extractArray<InlineFile>(fRes.value, ["files"]));
-  }, [appId]);
+    if (canPurge) {
+      try {
+        setOrphans(extractArray<OrphanVolume>(await apiFetch<unknown>("/api/volumes/orphans"), ["volumes"]));
+      } catch {
+        setOrphans([]);
+      }
+    }
+  }, [appId, canPurge]);
 
   useEffect(() => {
     void load();
@@ -46,11 +58,24 @@ export function TabVolumesFiles({
         name: volName.trim(),
         container_path: containerPath.trim(),
         read_only: readOnly,
+        exclusive,
       });
       pushToast("success", t("common.created"));
       setVolName("");
       setContainerPath("");
       setReadOnly(false);
+      setExclusive(false);
+      void load();
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    }
+  };
+
+  const handlePurge = async (url: string, name: string) => {
+    if (!window.confirm(t("appStorage.purgeConfirm", { name }))) return;
+    try {
+      await apiJson("DELETE", url);
+      pushToast("success", t("common.deleted"));
       void load();
     } catch (err) {
       pushToast("error", (err as Error).message);
@@ -122,6 +147,14 @@ export function TabVolumesFiles({
               onInput={(e) => setContainerPath((e.target as HTMLInputElement).value)}
             />
           </div>
+          <Toggle
+            checked={exclusive}
+            onChange={setExclusive}
+            label={t("appStorage.exclusive")}
+          />
+          <p class="muted" style={{ margin: 0 }}>
+            {t("appStorage.exclusiveHint")}
+          </p>
           <div class="row-between">
             <Toggle
               checked={readOnly}
@@ -153,14 +186,31 @@ export function TabVolumesFiles({
                     <td>
                       <span class="badge">
                         {v.read_only ? t("appStorage.readOnlyBadge") : t("appStorage.readWriteBadge")}
-                      </span>
+                      </span>{" "}
+                      {v.exclusive && <span class="badge">{t("appStorage.exclusiveBadge")}</span>}{" "}
+                      {v.legacy && <span class="badge">{t("appStorage.legacyBadge")}</span>}{" "}
+                      {v.shared_with && v.shared_with.length > 0 && (
+                        <span class="badge">
+                          {t("appStorage.sharedWith", { apps: v.shared_with.join(", ") })}
+                        </span>
+                      )}
                     </td>
-                    <td style={{ textAlign: "right" }}>
+                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      {canPurge && !v.legacy && !(v.shared_with && v.shared_with.length > 0) && (
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          onClick={() => void handlePurge(`/api/apps/${appId}/volumes/${v.id}/data`, v.name)}
+                        >
+                          {t("appStorage.purge")}
+                        </button>
+                      )}
                       {canEdit && (
                         <button
                           type="button"
                           class="btn btn-ghost btn-icon btn-sm"
-                          aria-label={t("common.delete")}
+                          aria-label={t("appStorage.unlink")}
+                          title={t("appStorage.unlink")}
                           onClick={() => void handleDeleteVolume(v.id)}
                         >
                           <Icon name="trash" size={14} />
@@ -171,6 +221,42 @@ export function TabVolumesFiles({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {orphans.length > 0 && (
+          <div class="stack" style={{ paddingTop: "12px", borderTop: "1px solid var(--border)" }}>
+            <div>
+              <strong>{t("appStorage.orphansTitle")}</strong>
+              <p class="muted" style={{ margin: 0 }}>
+                {t("appStorage.orphansHint")}
+              </p>
+            </div>
+            <div style={{ overflowX: "auto" }}>
+              <table class="table">
+                <tbody>
+                  {orphans.map((o) => (
+                    <tr key={o.name}>
+                      <td class="mono" style={{ fontWeight: 600 }}>
+                        {o.name}
+                      </td>
+                      <td class="muted">{o.app && t("appStorage.orphanApp", { app: o.app })}</td>
+                      <td style={{ textAlign: "right" }}>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          onClick={() =>
+                            void handlePurge(`/api/volumes/orphans/${encodeURIComponent(o.name)}`, o.name)
+                          }
+                        >
+                          {t("appStorage.purge")}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

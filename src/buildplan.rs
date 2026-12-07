@@ -58,7 +58,33 @@ pub const PROBE_FILES: &[&str] = &[
     "next.config.ts",
     "next.config.cjs",
     "next.config.mts",
+    ".gitignore",
 ];
+
+/// Dependências que gravam um banco em arquivo dentro do container.
+const LOCAL_DB_DEPS: [&str; 7] = ["better-sqlite3", "sqlite3", "sqlite", "lowdb", "nedb", "level", "pouchdb"];
+/// Linhas de .gitignore que denunciam dado gravado em disco pelo próprio app. O `node:sqlite`
+/// não aparece no package.json; o banco ignorado no git é o sinal que sobra.
+const LOCAL_DATA_IGNORES: [&str; 6] = [".sqlite", ".sqlite3", ".db", "uploads", "/data", "data/"];
+
+/// Indício de que o app grava dados no próprio disco (banco em arquivo, uploads). Sem volume,
+/// esses dados somem a cada deploy: quem chama decide se avisa. É só um indício, nunca um erro.
+pub fn local_data_hint(read: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(pkg) = read("package.json").and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()) {
+        for section in ["dependencies", "optionalDependencies"] {
+            if let Some(dep) = LOCAL_DB_DEPS.iter().find(|d| pkg[section].get(**d).is_some()) {
+                return Some(format!("a dependência \"{dep}\" grava um banco em arquivo"));
+            }
+        }
+    }
+    let ignore = read(".gitignore")?;
+    ignore
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && l.len() <= 200)
+        .find(|l| LOCAL_DATA_IGNORES.iter().any(|p| l.ends_with(p) || l.trim_start_matches('/') == p.trim_matches('/')))
+        .map(|l| format!("o .gitignore ignora \"{l}\", o que costuma ser banco em arquivo ou upload"))
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct DetectOpts<'a> {
@@ -579,6 +605,36 @@ mod tests {
     }
 
     #[test]
+    fn indicio_de_dado_em_disco_vem_da_dependencia_ou_do_gitignore_e_nunca_de_app_sem_estado() {
+        let hint = |files: &[(&str, &str)]| {
+            let files: Vec<(String, String)> = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            local_data_hint(&|name| files.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        };
+        let sqlite = r#"{"dependencies":{"next":"16","better-sqlite3":"^11"}}"#;
+        assert!(hint(&[("package.json", sqlite)]).unwrap().contains("better-sqlite3"));
+        // `node:sqlite` não aparece no package.json: sobra o banco ignorado no git.
+        for ignore in
+            ["node_modules\n*.db\n", "/data\n", "data/\n", "# banco\nstorage/app.sqlite\n", "public/uploads\n"]
+        {
+            assert!(hint(&[("package.json", NEXT), (".gitignore", ignore)]).is_some(), "{ignore:?}");
+        }
+        // App sem estado, comentário e dependência só de desenvolvimento não disparam o aviso.
+        let dev = r#"{"devDependencies":{"sqlite3":"^5"}}"#;
+        for files in [
+            vec![("package.json", NEXT)],
+            vec![("package.json", NEXT), (".gitignore", "node_modules\n.next\n# *.db\ndist\n")],
+            vec![("package.json", dev)],
+            vec![("package.json", "{ isto não é json")],
+            vec![],
+        ] {
+            assert_eq!(hint(&files), None, "{files:?}");
+        }
+        // Arquivo hostil: linha enorme é ignorada, não processada.
+        let enorme = format!("{}.db\n", "a".repeat(100_000));
+        assert_eq!(hint(&[(".gitignore", &enorme)]), None);
+    }
+
+    #[test]
     fn vite_with_its_own_start_script_runs_the_server_not_nginx() {
         let pkg = r#"{"scripts":{"build":"vite build && tsc -p server","start":"node server/index.js"},"dependencies":{"hono":"^4"},"devDependencies":{"vite":"^7"}}"#;
         let p = plan(&[("package.json", pkg), ("package-lock.json", "{}")]).unwrap();
@@ -942,6 +998,8 @@ mod tests {
                 files.iter().find(|(name, _)| *name == path).map(|(_, content)| content.to_string())
             };
             let _ = detect(&read, "app");
+            // O aviso de dado em disco lê do mesmo conjunto (é ele quem pede o .gitignore).
+            let _ = local_data_hint(&read);
         }
         let asked = asked.into_inner();
         for name in &asked {

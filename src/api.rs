@@ -2507,8 +2507,13 @@ async fn rollback_app(
     if ctx.db.has_active_deployment(id)? {
         return Err(ApiError(StatusCode::CONFLICT, "há um deploy ativo em andamento".into()));
     }
-    let container =
-        deploy::rollback_to_deployment(&ctx, id, dep_id).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    // Tarefa própria: se o cliente desconectar no meio, o rollback termina (ou desfaz) em vez
+    // de ser abandonado com o container antigo parado.
+    let task_ctx = ctx.clone();
+    let container = tokio::spawn(async move { deploy::rollback_to_deployment(&task_ctx, id, dep_id).await })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
     let _ = ctx.db.record_audit(&p.actor, "app.rollback", &format!("app:{id}"), &format!("dep:{dep_id}"), None);
     let app = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
     Ok(Json(json!({ "container": container, "app": view_app(&ctx.db, app)? })))
@@ -3078,27 +3083,48 @@ struct VolumeInput {
     container_path: String,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    exclusive: bool,
 }
 
-async fn list_volumes(
-    State(ctx): State<Ctx>,
-    Path(id): Path<i64>,
-) -> Result<Json<Vec<crate::db::AppVolume>>, ApiError> {
+/// O volume como o painel o vê: o vínculo mais o que o usuário precisa saber antes de confiar
+/// nele (se é anterior ao isolamento por app e com quem divide os dados).
+#[derive(Serialize)]
+struct VolumeView {
+    #[serde(flatten)]
+    volume: crate::db::AppVolume,
+    legacy: bool,
+    shared_with: Vec<String>,
+}
+
+fn view_volume(db: &Db, volume: crate::db::AppVolume) -> Result<VolumeView, ApiError> {
+    let shared_with = db.volume_sharers(&volume.docker_name, volume.app_id)?;
+    Ok(VolumeView { legacy: deploy::is_legacy_volume(&volume), shared_with, volume })
+}
+
+async fn list_volumes(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Result<Json<Vec<VolumeView>>, ApiError> {
     ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
-    Ok(Json(ctx.db.app_volumes(id)?))
+    ctx.db.app_volumes(id)?.into_iter().map(|v| view_volume(&ctx.db, v)).collect::<Result<Vec<_>, _>>().map(Json)
 }
 
 async fn create_volume(
     State(ctx): State<Ctx>,
     Path(id): Path<i64>,
     Json(input): Json<VolumeInput>,
-) -> Result<Json<crate::db::AppVolume>, ApiError> {
+) -> Result<Json<VolumeView>, ApiError> {
     ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
     deploy::validate_volume_name(input.name.trim()).map_err(bad)?;
     deploy::validate_container_path(input.container_path.trim()).map_err(bad)?;
-    Ok(Json(ctx.db.create_volume(id, input.name.trim(), input.container_path.trim(), input.read_only)?))
+    let volume = ctx
+        .db
+        .create_volume(id, input.name.trim(), input.container_path.trim(), input.read_only, input.exclusive)?
+        .ok_or_else(|| {
+            ApiError(StatusCode::CONFLICT, "este app já tem um volume com esse nome ou nesse caminho".into())
+        })?;
+    Ok(Json(view_volume(&ctx.db, volume)?))
 }
 
+/// Remove só o vínculo: os dados continuam no Docker e passam a aparecer nos volumes órfãos.
 async fn delete_volume(
     State(ctx): State<Ctx>,
     Path((id, item_id)): Path<(i64, i64)>,
@@ -3106,6 +3132,102 @@ async fn delete_volume(
     if !ctx.db.delete_volume(id, item_id)? {
         return Err(not_found("volume"));
     }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// `docker volume rm` sem `-f`: o Docker recusa volume em uso, e é essa recusa que protege os
+/// dados de um app no ar. Volume que já não existe conta como apagado.
+async fn remove_docker_volume(ctx: &Ctx, docker_name: &str) -> Result<(), ApiError> {
+    deploy::validate_docker_volume_ref(docker_name).map_err(bad)?;
+    match deploy::docker_output(ctx, &["volume", "rm", docker_name]).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_ascii_lowercase().contains("no such volume") => Ok(()),
+        Err(e) if e.to_ascii_lowercase().contains("in use") => Err(ApiError(
+            StatusCode::CONFLICT,
+            // Parar o app não basta: container parado também segura o volume no Docker.
+            "o volume está montado no container do app. Remova o vínculo, faça um deploy e apague o volume em \"Volumes sem app\""
+                .into(),
+        )),
+        Err(e) => Err(ApiError(StatusCode::BAD_GATEWAY, format!("o Docker não apagou o volume: {e}"))),
+    }
+}
+
+/// Remove o vínculo E apaga os dados. Rota própria (e não `?purge=`) para o RBAC por caminho
+/// deixá-la só com dono e admin: quem pode editar o app não pode destruir o disco dele.
+async fn purge_volume(
+    State(ctx): State<Ctx>,
+    Path((id, item_id)): Path<(i64, i64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let volume = ctx.db.volume(item_id)?.filter(|v| v.app_id == id).ok_or_else(|| not_found("volume"))?;
+    // Nome legado é global no Docker: nada prova que aqueles dados são deste app.
+    if deploy::is_legacy_volume(&volume) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "volume com nome legado: remova só o vínculo e apague os dados direto no Docker".into(),
+        ));
+    }
+    let sharers = ctx.db.volume_sharers(&volume.docker_name, id)?;
+    if !sharers.is_empty() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("os dados deste volume também são usados por: {}. Remova só o vínculo.", sharers.join(", ")),
+        ));
+    }
+    // Vínculo que nunca teve volume criado não tem dados seus: um volume com esse nome sobrou
+    // de outro app e só sai por "Volumes sem app".
+    if volume.provisioned {
+        remove_docker_volume(&ctx, &volume.docker_name).await?;
+    }
+    ctx.db.delete_volume(id, item_id)?;
+    Ok(Json(json!({ "deleted": true, "purged": volume.provisioned })))
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+struct OrphanVolume {
+    name: String,
+    /// App que criou o volume (rótulo `cais.app`); pode já não existir.
+    app: String,
+}
+
+/// Volumes criados pelo cais que nenhum app referencia mais. `listing` é a saída de
+/// `docker volume ls --format '{{.Name}}\t{{.Label "cais.app"}}'`.
+fn orphan_volumes(listing: &str, linked: &std::collections::HashSet<String>) -> Vec<OrphanVolume> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (name, app) = line.split_once('\t').unwrap_or((line, ""));
+            let name = name.trim();
+            (deploy::validate_docker_volume_ref(name).is_ok() && !linked.contains(name))
+                .then(|| OrphanVolume { name: name.to_string(), app: app.trim().to_string() })
+        })
+        .collect()
+}
+
+async fn load_orphan_volumes(ctx: &Ctx) -> Result<Vec<OrphanVolume>, ApiError> {
+    let filter = format!("label={}", deploy::VOLUME_LABEL);
+    let listing = deploy::docker_output(
+        ctx,
+        &["volume", "ls", "--filter", &filter, "--format", "{{.Name}}\t{{.Label \"cais.app\"}}"],
+    )
+    .await
+    .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("não consegui listar os volumes do Docker: {e}")))?;
+    Ok(orphan_volumes(&listing, &ctx.db.volume_docker_names()?))
+}
+
+async fn list_orphan_volumes(State(ctx): State<Ctx>) -> Result<Json<Vec<OrphanVolume>>, ApiError> {
+    load_orphan_volumes(&ctx).await.map(Json)
+}
+
+/// Só apaga o que a listagem acabou de classificar como órfão: o nome da URL nunca chega ao
+/// Docker sem passar por ela, então esta rota não serve para apagar o volume de outro recurso.
+async fn delete_orphan_volume(
+    State(ctx): State<Ctx>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !load_orphan_volumes(&ctx).await?.iter().any(|o| o.name == name) {
+        return Err(not_found("volume órfão"));
+    }
+    remove_docker_volume(&ctx, &name).await?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -3440,8 +3562,7 @@ async fn deploy_template(
     for (idx, vol) in rendered.volumes.iter().enumerate() {
         let cpath = vol.split(':').next_back().unwrap_or(vol.as_str()).trim();
         if deploy::validate_container_path(cpath).is_ok() {
-            let vname = format!("cais-{app_name}-vol-{idx}");
-            let _ = ctx.db.create_volume(app.id, &vname, cpath, false);
+            let _ = ctx.db.create_volume(app.id, &format!("vol-{idx}"), cpath, false, false);
         }
     }
     let deployment_id = ctx.db.enqueue(app.id, None)?;
@@ -3612,7 +3733,13 @@ async fn restore_backup_run_now(
     Extension(p): Extension<Principal>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let msg = backups::restore_run(&ctx, id).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    // Tarefa própria: a restauração para apps e precisa chegar ao fim para religá-los, mesmo
+    // que o cliente desista de esperar.
+    let task_ctx = ctx.clone();
+    let msg = tokio::spawn(async move { backups::restore_run(&task_ctx, id).await })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
     let _ = ctx.db.record_audit(&p.actor, "backup.restore", &format!("run:{id}"), "", None);
     Ok(Json(json!({ "message": msg })))
 }
@@ -5218,6 +5345,9 @@ fn router_with_oauth_override(
         .route("/apps/{id}/domains/{item_id}/check", get(check_app_domain))
         .route("/apps/{id}/volumes", get(list_volumes).post(create_volume))
         .route("/apps/{id}/volumes/{item_id}", delete(delete_volume))
+        .route("/apps/{id}/volumes/{item_id}/data", delete(purge_volume))
+        .route("/volumes/orphans", get(list_orphan_volumes))
+        .route("/volumes/orphans/{name}", delete(delete_orphan_volume))
         .route("/apps/{id}/files", get(list_files).post(upsert_file))
         .route("/apps/{id}/files/{item_id}", delete(delete_file))
         .route("/apps/{id}/tasks", get(list_tasks).post(create_task))
@@ -5340,6 +5470,146 @@ mod tests {
         let dominios = |id: i64| ctx.db.app_domains(id).unwrap().into_iter().map(|d| d.domain).collect::<Vec<_>>();
         assert_eq!(dominios(lp), vec!["lp.apps.exemplo.com".to_string()], "gravar 2 vezes não duplica");
         assert!(dominios(preview).is_empty(), "preview de PR não ganha domínio automático");
+    }
+
+    #[test]
+    fn orfao_e_so_o_volume_do_cais_que_nenhum_app_referencia_mesmo_em_listagem_enorme() {
+        let linked: std::collections::HashSet<String> = (0..20_000).map(|i| format!("cais-vol-{i}-dados")).collect();
+        // 40 mil volumes: metade em uso, metade órfã, mais linhas que não são nome de volume.
+        let mut listing = String::new();
+        for i in 0..40_000 {
+            listing.push_str(&format!("cais-vol-{i}-dados\tapp{i}\n"));
+        }
+        listing.push_str("-rf\tx\n/etc\tx\n\na:b\tx\n../x\tx\n");
+        listing.push_str("cais-vol-7-sem-rotulo\n");
+        let inicio = std::time::Instant::now();
+        let orfaos = orphan_volumes(&listing, &linked);
+        assert!(inicio.elapsed() < Duration::from_secs(10), "lento: {:?}", inicio.elapsed());
+        assert_eq!(orfaos.len(), 20_001);
+        assert!(orfaos.iter().all(|o| !linked.contains(&o.name)), "volume em uso listado como órfão");
+        assert_eq!(orfaos[0], OrphanVolume { name: "cais-vol-20000-dados".into(), app: "app20000".into() });
+        assert_eq!(orfaos.last().unwrap(), &OrphanVolume { name: "cais-vol-7-sem-rotulo".into(), app: String::new() });
+        assert!(orphan_volumes("", &linked).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn volumes_isolados_por_app_e_dados_so_saem_pela_rota_certa() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cais-api-volumes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Docker de mentira: anota as chamadas; `volume ls` devolve um órfão e um volume em uso.
+        let fake_docker = dir.join("docker");
+        std::fs::write(
+            &fake_docker,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {d}/docker.log\nif [ \"$1 $2\" = \"volume ls\" ]; then\n  printf 'cais-vol-9-velho\\tsumiu\\ncais-vol-1-dados\\tloja\\n'\nfi\nexit 0\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = || std::fs::read_to_string(dir.join("docker.log")).unwrap_or_default();
+
+        let db = Db::open(":memory:").unwrap();
+        let hash = token_hash(ADMIN_TOKEN);
+        db.set_setting(TOKEN_HASH_KEY, &hash).unwrap();
+        let (mut ctx, _tx) = deploy::test_ctx(db, dir.clone());
+        ctx.docker = fake_docker.to_string_lossy().into_owned();
+        *ctx.admin_token_hash.write().unwrap() = Some(hash);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app_router = router(ctx.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        let call = |method: &'static str, path: String, body: Option<serde_json::Value>| async move {
+            req_json(addr, method, &path, Some(ADMIN_TOKEN), body).await
+        };
+        let mut ids = Vec::new();
+        for name in ["loja", "blog"] {
+            let (s, v) =
+                call("POST", "/api/apps".into(), Some(json!({ "name": name, "image": "nginx", "port": 80 }))).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            ids.push(v["id"].as_i64().unwrap());
+        }
+        let (loja, blog) = (ids[0], ids[1]);
+        assert_eq!(loja, 1, "o docker de mentira lista cais-vol-1-dados como volume da loja");
+
+        // Mesmo nome nos dois apps: dois volumes diferentes no Docker.
+        let vol = json!({ "name": "dados", "container_path": "/data", "exclusive": true });
+        let (s, a) = call("POST", format!("/api/apps/{loja}/volumes"), Some(vol.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{a}");
+        let (s, b) = call("POST", format!("/api/apps/{blog}/volumes"), Some(vol.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(a["docker_name"], json!(format!("cais-vol-{loja}-dados")));
+        assert_eq!(b["docker_name"], json!(format!("cais-vol-{blog}-dados")));
+        assert_eq!(
+            (a["exclusive"].clone(), a["legacy"].clone(), a["shared_with"].clone()),
+            (json!(true), json!(false), json!([]))
+        );
+        let (s, _) = call("POST", format!("/api/apps/{loja}/volumes"), Some(vol)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "nome repetido no mesmo app");
+
+        // Nenhum nome digitado alcança volume alheio, caminho do host ou opção do Docker.
+        for ruim in ["cais-vol-2-dados", "cais-db-pg", "CAIS-db-pg", "/etc", "../x", "-v", "a:b", "a/b", ""] {
+            let body = json!({ "name": ruim, "container_path": "/x" });
+            let (s, v) = call("POST", format!("/api/apps/{loja}/volumes"), Some(body)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "aceitou {ruim:?}: {v}");
+        }
+        assert_eq!(ctx.db.app_volumes(loja).unwrap().len(), 1);
+
+        // Vínculo novo, volume já existente no Docker: é sobra de outro app. Aparece como órfão
+        // (é ali que o deploy manda apagar) e "apagar dados" pelo vínculo não toca nele.
+        let (_, orfaos) = call("GET", "/api/volumes/orphans".into(), None).await;
+        assert!(orfaos.as_array().unwrap().iter().any(|o| o["name"] == "cais-vol-1-dados"), "{orfaos}");
+        let extra = json!({ "name": "extra", "container_path": "/extra" });
+        let (_, e) = call("POST", format!("/api/apps/{blog}/volumes"), Some(extra)).await;
+        let (s, v) = call("DELETE", format!("/api/apps/{blog}/volumes/{}/data", e["id"]), None).await;
+        assert_eq!((s, v["purged"].clone()), (StatusCode::OK, json!(false)));
+        assert!(!log().contains("volume rm"), "{}", log());
+        // Depois do primeiro deploy o volume é do vínculo.
+        ctx.db.set_volume_provisioned(a["id"].as_i64().unwrap()).unwrap();
+
+        // Órfãos: só o que nenhum app referencia. Em uso, banco gerenciado e nome inventado = 404.
+        let (s, orfaos) = call("GET", "/api/volumes/orphans".into(), None).await;
+        assert_eq!(s, StatusCode::OK, "{orfaos}");
+        assert_eq!(orfaos, json!([{ "name": "cais-vol-9-velho", "app": "sumiu" }]));
+        for alvo in ["cais-vol-1-dados", "cais-db-pg", "qualquer", "-f"] {
+            let (s, _) = call("DELETE", format!("/api/volumes/orphans/{alvo}"), None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{alvo}");
+        }
+        assert!(!log().contains("volume rm"), "apagou volume que não era órfão: {}", log());
+        let (s, v) = call("DELETE", "/api/volumes/orphans/cais-vol-9-velho".into(), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(log().contains("volume rm cais-vol-9-velho"));
+        assert!(!log().contains("rm -f"), "volume em uso nunca é forçado");
+
+        // Apagar dados: só pelo app dono do vínculo.
+        let (va, vb) = (a["id"].as_i64().unwrap(), b["id"].as_i64().unwrap());
+        let (s, _) = call("DELETE", format!("/api/apps/{blog}/volumes/{va}/data"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "app apagou os dados de outro app");
+        assert!(!log().contains("volume rm cais-vol-1-dados"));
+        // Desvincular não toca no Docker.
+        let (s, _) = call("DELETE", format!("/api/apps/{blog}/volumes/{vb}"), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!log().contains(&format!("volume rm cais-vol-{blog}-dados")));
+        let (s, v) = call("DELETE", format!("/api/apps/{loja}/volumes/{va}/data"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(log().contains("volume rm cais-vol-1-dados"));
+        assert!(ctx.db.app_volumes(loja).unwrap().is_empty());
+
+        // Volume legado (nome global) e volume compartilhado: os dados não saem por aqui.
+        ctx.db.insert_legacy_volume(loja, "antigo", "/a").unwrap();
+        ctx.db.insert_legacy_volume(blog, "antigo", "/a").unwrap();
+        let (_, lista) = call("GET", format!("/api/apps/{loja}/volumes"), None).await;
+        assert_eq!((lista[0]["legacy"].clone(), lista[0]["shared_with"].clone()), (json!(true), json!(["blog"])));
+        let legado = lista[0]["id"].as_i64().unwrap();
+        let (s, _) = call("DELETE", format!("/api/apps/{loja}/volumes/{legado}/data"), None).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(!log().contains("volume rm antigo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

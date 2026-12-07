@@ -161,7 +161,14 @@ async fn execute_backup(
             let vol_id = source_id.ok_or_else(|| "source_id obrigatório para backup de volume".to_string())?;
             let vol =
                 ctx.db.volume(vol_id).map_err(|e| e.to_string())?.ok_or_else(|| "volume não encontrado".to_string())?;
-            (vol.name, "tar.gz")
+            if !crate::deploy::volume_is_usable(&ctx.db, &vol) {
+                return Err(format!("o volume '{}' aponta para um volume gerenciado pelo cais", vol.name));
+            }
+            // Vínculo sem volume criado: um volume com esse nome é sobra de outro app.
+            if !vol.provisioned {
+                return Err(format!("o volume '{}' ainda não foi criado: faça o primeiro deploy do app", vol.name));
+            }
+            (vol.docker_name, "tar.gz")
         }
         other => return Err(format!("tipo de backup não suportado: {other}")),
     };
@@ -201,7 +208,7 @@ async fn execute_backup(
                     .volume(vol_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "volume desapareceu".to_string())?;
-                dump_volume(ctx, &vol.name, &artifact_path).await?;
+                dump_volume(ctx, &vol.docker_name, &artifact_path).await?;
             }
             _ => unreachable!(),
         }

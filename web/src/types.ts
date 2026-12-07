@@ -202,7 +202,20 @@ export interface AppVolume {
   name: string;
   container_path: string;
   read_only?: boolean;
+  /** Nome real no Docker (`cais-vol-<app>-<nome>`); igual a `name` nos volumes legados. */
+  docker_name?: string;
+  /** O container antigo para antes de o novo subir (banco em arquivo). */
+  exclusive?: boolean;
+  /** Criado antes do isolamento por app: o nome é global no Docker. */
+  legacy?: boolean;
+  /** Outros apps que montam o mesmo volume. */
+  shared_with?: string[];
   created_at?: string;
+}
+
+export interface OrphanVolume {
+  name: string;
+  app: string;
 }
 
 export interface InlineFile {

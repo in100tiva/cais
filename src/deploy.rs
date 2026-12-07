@@ -180,12 +180,105 @@ pub fn validate_cmd_hook(cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Rótulo dos volumes criados pelo cais: é por ele que os órfãos são encontrados.
+pub const VOLUME_LABEL: &str = "cais.volume=1";
+/// Ponto de montagem do volume nos containers auxiliares (ajuste de dono).
+const HELPER_MOUNT: &str = "/cais-volume";
+
+/// Nome que o usuário dá ao volume DENTRO do app. Não é o nome no Docker (ver
+/// `docker_volume_name`), então `cais-` fica reservado: sem isso `cais-db-x-data` daria a um
+/// app o disco de um banco gerenciado.
 pub fn validate_volume_name(s: &str) -> Result<(), String> {
+    validate_docker_volume_ref(s)?;
+    if s.len() > 64 {
+        return Err("nome de volume inválido (máximo de 64 caracteres)".into());
+    }
+    if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("cais-")) {
+        return Err("nome de volume inválido: o prefixo 'cais-' é reservado".into());
+    }
+    Ok(())
+}
+
+/// Forma de um nome de volume aceito como argumento do Docker: começa por letra ou número,
+/// então nunca é um caminho do host (`/etc`), uma opção (`-v`) nem carrega `:` de modo.
+pub fn validate_docker_volume_ref(s: &str) -> Result<(), String> {
     let ok = !s.is_empty()
-        && s.len() <= 64
+        && s.len() <= 128
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
     ok.then_some(()).ok_or_else(|| "nome de volume inválido".into())
+}
+
+/// Nome do volume no Docker, isolado por app. O id vem antes do nome e termina em `-`, então
+/// dois apps diferentes nunca chegam ao mesmo nome, digite o usuário o que digitar.
+pub fn docker_volume_name(app_id: i64, name: &str) -> String {
+    format!("cais-vol-{app_id}-{name}")
+}
+
+/// Volume anterior à migração 8: o nome no Docker é o que o usuário digitou.
+pub fn is_legacy_volume(vol: &crate::db::AppVolume) -> bool {
+    vol.docker_name != docker_volume_name(vol.app_id, &vol.name)
+}
+
+/// O vínculo pode ser montado, copiado e restaurado? Só não pode o legado cujo nome é o
+/// volume de um banco gerenciado ou o volume isolado de outro app. A consulta é ao que
+/// existe de fato, não ao prefixo: o template antigo criava `cais-<app>-vol-<n>`, e um app
+/// chamado `db-main` tem um volume legado legítimo que começa por `cais-db-`.
+pub fn volume_is_usable(db: &Db, vol: &crate::db::AppVolume) -> bool {
+    !is_legacy_volume(vol) || !db.volume_name_is_foreign(&vol.docker_name, vol.app_id).unwrap_or(true)
+}
+
+/// `Config.User` da imagem na forma em que pode ir como argumento do `chown`, ou `None` quando
+/// não há o que ajustar (root) ou o valor não é um `usuario[:grupo]` simples.
+pub fn chown_target(image_user: &str) -> Option<String> {
+    let user = image_user.trim();
+    let part_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && !s.starts_with('-')
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    };
+    let (name, group) = match user.split_once(':') {
+        Some((n, g)) => (n, Some(g)),
+        None => (user, None),
+    };
+    if !part_ok(name) || group.is_some_and(|g| !part_ok(g)) || matches!(name, "0" | "root") {
+        return None;
+    }
+    Some(user.to_string())
+}
+
+/// Container auxiliar que entrega a raiz do volume ao usuário da imagem. Roda o `chown` da
+/// própria imagem (é ela quem sabe o que "node" quer dizer), como root só com CAP_CHOWN, sem
+/// rede e sem shell. Não é recursivo: custa o mesmo num volume de 1 MB ou de 100 GB.
+pub fn chown_volume_args(image: &str, docker_name: &str, target: &str) -> Vec<String> {
+    [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--user",
+        "0:0",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "CHOWN",
+        "--security-opt=no-new-privileges",
+        "--pids-limit",
+        "64",
+        "--memory",
+        "128m",
+        "--entrypoint",
+        "chown",
+        "-v",
+        &format!("{docker_name}:{HELPER_MOUNT}"),
+        image,
+        "--",
+        target,
+        HELPER_MOUNT,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 pub fn validate_container_path(s: &str) -> Result<(), String> {
@@ -558,6 +651,19 @@ fn prepare_checkout_ctx(ctx: &Ctx, dep: i64, app: &App, dir: &Path) -> Result<Ch
     if app.build_pack == "railpack" {
         should_use_railpack("railpack", None, railpack_available())?;
         return Ok(CheckoutOutcome::Railpack { ctx_dir: build_ctx });
+    }
+
+    // Vale também para repositório com Dockerfile: o risco é do app, não de quem gera a imagem.
+    let probe = |name: &str| PROBE_FILES.contains(&name).then(|| read_repo_file(&build_ctx, name)).flatten();
+    if let Some(reason) = crate::buildplan::local_data_hint(&probe)
+        && !ctx.db.app_volumes(app.id).unwrap_or_default().iter().any(|v| !v.read_only)
+    {
+        ctx.db.log(
+            dep,
+            &format!(
+                "[cais] aviso: {reason}, e este app não tem volume gravável. O que ele gravar no container some a cada deploy: crie um volume em Volumes e Arquivos e aponte o caminho dos dados para ele."
+            ),
+        );
     }
 
     if app.build_pack != "static" {
@@ -1223,17 +1329,69 @@ pub(crate) async fn prepare_runtime_env(
     Ok((single_env, mounts))
 }
 
-async fn prepare_extra_mounts(
-    ctx: &Ctx,
-    app: &App,
-    extra_secrets: &mut Vec<String>,
-) -> Result<Vec<(String, String, bool)>, String> {
+/// O que entra em `-v` no container do app: os volumes (pelo nome no Docker) e os arquivos inline.
+#[derive(Default)]
+struct ExtraMounts {
+    mounts: Vec<(String, String, bool)>,
+    volumes: Vec<crate::db::AppVolume>,
+}
+
+impl ExtraMounts {
+    /// Volume gravável marcado como exclusivo: um processo por vez.
+    fn exclusive_volume(&self) -> Option<&crate::db::AppVolume> {
+        self.volumes.iter().find(|v| v.exclusive && !v.read_only)
+    }
+}
+
+/// Cria o volume só se não existir: assim os rótulos (dono e marca do cais) entram na criação
+/// e um volume que já tem dados nunca é tocado.
+///
+/// Um volume que já existe só é montado se foi criado para este vínculo (`provisioned`). O
+/// SQLite reaproveita o id de um app apagado e o nome do app também pode se repetir, então nem
+/// `cais-vol-<id>-<nome>` nem o rótulo `cais.app` provam de quem são os dados: o que sobrou
+/// de um app apagado fica órfão até alguém decidir, e nunca é herdado em silêncio.
+async fn ensure_docker_volume(ctx: &Ctx, app: &App, vol: &crate::db::AppVolume) -> Result<(), String> {
+    let docker_name = vol.docker_name.as_str();
+    match docker_output(ctx, &["volume", "inspect", "-f", "{{.Name}}", docker_name]).await {
+        Ok(_) if vol.provisioned => return Ok(()),
+        Ok(_) => {
+            return Err(format!(
+                "já existe no Docker um volume '{docker_name}' que não foi criado para este vínculo (sobrou de um app ou vínculo apagado). Apague-o em \"Volumes sem app\" ou use outro nome de volume."
+            ));
+        }
+        Err(e) if e.to_ascii_lowercase().contains("no such volume") => {}
+        // Sem saber se o volume existe não dá para marcá-lo como deste vínculo.
+        Err(e) => return Err(format!("não consegui consultar o volume '{docker_name}': {e}")),
+    }
+    // A marca vem antes da criação, com o volume comprovadamente ausente: se o cais cair entre
+    // as duas, o próximo deploy cria o volume. Na ordem inversa sobraria um volume vazio, criado
+    // pelo cais, recusado para sempre.
+    ctx.db.set_volume_provisioned(vol.id).map_err(|e| e.to_string())?;
+    let owner = format!("cais.app={}", app.name);
+    docker_output(ctx, &["volume", "create", "--label", VOLUME_LABEL, "--label", &owner, docker_name])
+        .await
+        .map_err(|e| format!("não consegui criar o volume '{docker_name}': {e}"))?;
+    Ok(())
+}
+
+async fn prepare_extra_mounts(ctx: &Ctx, app: &App, extra_secrets: &mut Vec<String>) -> Result<ExtraMounts, String> {
     let mut mounts = Vec::new();
-    for vol in ctx.db.app_volumes(app.id).map_err(|e| e.to_string())? {
-        validate_volume_name(&vol.name)?;
+    let volumes = ctx.db.app_volumes(app.id).map_err(|e| e.to_string())?;
+    for vol in &volumes {
+        // App em nó remoto roda em outro Docker: nada de criar volume neste servidor.
+        if app.node_id.is_some() {
+            break;
+        }
+        validate_docker_volume_ref(&vol.docker_name)?;
         validate_container_path(&vol.container_path)?;
-        docker_output(ctx, &["volume", "create", &vol.name]).await?;
-        mounts.push((vol.name, vol.container_path, vol.read_only));
+        if !volume_is_usable(&ctx.db, vol) {
+            return Err(format!(
+                "o volume '{}' aponta para um volume gerenciado pelo cais ('{}'): remova o vínculo e crie um volume novo",
+                vol.name, vol.docker_name
+            ));
+        }
+        ensure_docker_volume(ctx, app, vol).await?;
+        mounts.push((vol.docker_name.clone(), vol.container_path.clone(), vol.read_only));
     }
 
     let files = ctx.db.app_inline_files(app.id).map_err(|e| e.to_string())?;
@@ -1255,7 +1413,62 @@ async fn prepare_extra_mounts(
             mounts.push((abs.to_string_lossy().into_owned(), f.container_path, true));
         }
     }
-    Ok(mounts)
+    Ok(ExtraMounts { mounts, volumes })
+}
+
+/// Entrega a raiz de cada volume gravável ao usuário da imagem. Sem isso o volume nasce do
+/// root e o app que roda sem root (o padrão dos Dockerfiles gerados) leva EACCES ao criar o
+/// banco. Falhar aqui não derruba o deploy: imagens sem `chown` (distroless) seguem como antes.
+async fn ensure_volume_ownership(ctx: &Ctx, dep: i64, image: &str, volumes: &[crate::db::AppVolume]) {
+    let writable: Vec<_> = volumes.iter().filter(|v| !v.read_only).collect();
+    if writable.is_empty() {
+        return;
+    }
+    let Ok(image_user) = docker_output(ctx, &["image", "inspect", "-f", "{{.Config.User}}", image]).await else {
+        return;
+    };
+    let Some(target) = chown_target(&image_user) else { return };
+    for vol in writable {
+        let args = chown_volume_args(image, &vol.docker_name, &target);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match docker_output(ctx, &refs).await {
+            Ok(_) => ctx.db.log(dep, &format!("[cais] volume '{}': {} pertence a {target}", vol.name, vol.container_path)),
+            Err(e) => ctx.db.log(
+                dep,
+                &format!(
+                    "[cais] aviso: não consegui entregar o volume '{}' ao usuário {target} ({e}). Se o app não gravar em {}, crie o diretório com esse dono no Dockerfile.",
+                    vol.name, vol.container_path
+                ),
+            ),
+        }
+    }
+}
+
+/// Avisos que não impedem o deploy mas evitam surpresa com os dados.
+fn log_volume_warnings(ctx: &Ctx, dep: i64, app: &App, volumes: &[crate::db::AppVolume], zero_downtime: bool) {
+    for vol in volumes {
+        if let Ok(others) = ctx.db.volume_sharers(&vol.docker_name, app.id)
+            && !others.is_empty()
+        {
+            ctx.db.log(
+                dep,
+                &format!(
+                    "[cais] aviso: o volume '{}' também está montado em {}. Volumes novos são isolados por app; recrie este para separar os dados.",
+                    vol.name,
+                    others.join(", ")
+                ),
+            );
+        }
+        if zero_downtime && !vol.read_only && !vol.exclusive {
+            ctx.db.log(
+                dep,
+                &format!(
+                    "[cais] aviso: na troca sem queda a versão nova e a antiga gravam juntas no volume '{}'. Se o app migra o banco ao iniciar, marque o volume como exclusivo.",
+                    vol.name
+                ),
+            );
+        }
+    }
 }
 
 async fn connect_project_network(ctx: &Ctx, app: &App, container: &str) {
@@ -1305,10 +1518,23 @@ async fn rollback(
     let _ = docker(ctx, dep, &["rm", "-f", new], scrubber, SHORT, None).await;
     for old in stopped {
         ctx.db.log(dep, &format!("revertendo: religando {old}"));
-        let _ = docker(ctx, dep, &["start", old], scrubber, SHORT, None).await;
     }
+    restart_stopped(ctx, app, stopped).await;
     if app.source_kind == "git" {
         let _ = docker_output(ctx, &["rmi", image]).await;
+    }
+}
+
+/// Religa os containers parados para a troca. Na rede bridge o container pode voltar com outro
+/// IP, então o endereço do que estava no ar é lido de novo e regravado para o proxy.
+async fn restart_stopped(ctx: &Ctx, app: &App, stopped: &[String]) {
+    for old in stopped {
+        let _ = docker_output(ctx, &["start", old]).await;
+        if app.container.as_deref() == Some(old.as_str())
+            && let Ok(upstream) = inspect_live_upstream(ctx, old, app.port, app.upstream.as_deref()).await
+        {
+            let _ = ctx.db.set_app_upstream(app.id, upstream.as_deref());
+        }
     }
 }
 
@@ -1493,8 +1719,12 @@ async fn deploy(
     }
 
     let registry = app.registry_id.and_then(|rid| ctx.db.registry(rid).ok().flatten());
-    let extra_mounts =
-        if is_fork_preview { Vec::new() } else { prepare_extra_mounts(ctx, app, &mut extra_secrets).await? };
+    let extra = if is_fork_preview {
+        ExtraMounts::default()
+    } else {
+        prepare_extra_mounts(ctx, app, &mut extra_secrets).await?
+    };
+    let extra_mounts = &extra.mounts;
     let mut extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
     if let Some(ref reg) = registry {
         extra_refs.push(reg.password.as_str());
@@ -1513,6 +1743,12 @@ async fn deploy(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("nó remoto #{node_id} não encontrado"))?;
         let _ = ctx.db.set_deploy_stage(dep, "starting");
+        if !extra.volumes.is_empty() {
+            ctx.db.log(
+                dep,
+                "[cais] aviso: volumes não são montados em nó remoto. Os dados gravados no container somem a cada deploy.",
+            );
+        }
         ctx.db.log(dep, &format!("[cais] enviando deploy de imagem '{}' para nó '{}'", app.source, node.name));
         let client = crate::agent::AgentClient::new(&node.agent_url, &node.token)?;
         let resp = client
@@ -1656,8 +1892,17 @@ async fn deploy(
         return Err(e);
     }
 
+    ensure_volume_ownership(ctx, dep, &image, &extra.volumes).await;
+    let exclusive_volume = extra.exclusive_volume().map(|v| v.name.clone());
+    let zero_downtime = app.port.is_some() && app.host_port.is_none() && exclusive_volume.is_none();
+    log_volume_warnings(ctx, dep, app, &extra.volumes, zero_downtime);
+
     let mut stopped = Vec::new();
-    if app.host_port.is_some() {
+    if app.host_port.is_some() || exclusive_volume.is_some() {
+        let why = match &exclusive_volume {
+            Some(name) if app.host_port.is_none() => format!("volume exclusivo '{name}'"),
+            _ => "porta fixa no host".to_string(),
+        };
         let running = match app_containers(ctx, &app.name, false).await {
             Ok(running) => running,
             Err(e) => {
@@ -1670,14 +1915,27 @@ async fn deploy(
             }
         };
         for old in running {
-            ctx.db.log(dep, &format!("porta fixa no host: parando {old} antes de subir o novo"));
-            let _ = docker(ctx, dep, &["stop", &old], &scrubber, SHORT, Some(cancel.clone())).await;
+            ctx.db.log(dep, &format!("{why}: parando {old} antes de subir o novo"));
+            // Sem cancelamento: um `stop` interrompido no meio deixa o container morrendo
+            // sozinho depois, sem ninguém para religar. E se ele não parou, o novo não sobe:
+            // dois processos no mesmo volume é justamente o que esta etapa evita.
+            let res = docker(ctx, dep, &["stop", &old], &scrubber, SHORT, None).await;
             stopped.push(old);
+            if let Err(e) = res {
+                restart_stopped(ctx, app, &stopped).await;
+                let _ = tokio::fs::remove_file(&env_path).await;
+                let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
+                if app.source_kind == "git" {
+                    let _ = docker_output(ctx, &["rmi", &image]).await;
+                }
+                return Err(format!("não consegui parar o container atual: {e}"));
+            }
         }
     }
 
-    let zero_downtime = app.port.is_some() && app.host_port.is_none();
-    let rolling_loopback = zero_downtime && net_mode == NetworkMode::Loopback;
+    // A porta local é reservada mesmo sem troca sem queda: o volume exclusivo muda a ordem
+    // (para antes, sobe depois), não a forma como o proxy alcança o container.
+    let rolling_loopback = app.port.is_some() && app.host_port.is_none() && net_mode == NetworkMode::Loopback;
     let bridge_network = (app.port.is_some() && net_mode == NetworkMode::Bridge).then_some(INTERNAL_NETWORK);
     let mut host_port = app.host_port;
 
@@ -1693,7 +1951,7 @@ async fn deploy(
                 &new,
                 env_file.as_deref(),
                 &secret_mounts,
-                &extra_mounts,
+                extra_mounts,
                 host_port,
                 bridge_network,
             );
@@ -1838,8 +2096,8 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
 
     let is_fork_preview = ctx.db.pr_preview_by_preview_app(app.id).ok().flatten().is_some_and(|p| p.from_fork);
     let mut extra_secrets = Vec::new();
-    let (shared_env, merged_env, extra_mounts) = if is_fork_preview {
-        (BTreeMap::new(), BTreeMap::new(), Vec::new())
+    let (shared_env, merged_env, extra) = if is_fork_preview {
+        (BTreeMap::new(), BTreeMap::new(), ExtraMounts::default())
     } else {
         let shared = ctx.db.shared_env_map_for_app(app.environment_id).unwrap_or_default();
         let (ext_env, ext_scrub) = resolve_external_secrets(ctx, &app, None, true).await?;
@@ -1875,13 +2133,42 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
         write_env_file(Path::new(p), &env_file_content(&single_env)).await?;
     }
 
+    // Como no deploy: um volume criado agora (o anterior foi apagado) nasce do root.
+    ensure_volume_ownership(ctx, target_dep_id, &image, &extra.volumes).await;
+
+    // Volume exclusivo: a versão atual sai antes de a anterior voltar, como no deploy.
+    let mut stopped = Vec::new();
+    if extra.exclusive_volume().is_some() {
+        let abort = |e: String| async {
+            let _ = tokio::fs::remove_file(&env_path).await;
+            let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+            e
+        };
+        let running = match app_containers(ctx, &app.name, false).await {
+            Ok(running) => running,
+            Err(e) => return Err(abort(e).await),
+        };
+        for old in running {
+            let res = docker_output(ctx, &["stop", &old]).await;
+            stopped.push(old);
+            if let Err(e) = res {
+                restart_stopped(ctx, &app, &stopped).await;
+                return Err(abort(format!("não consegui parar o container atual: {e}")).await);
+            }
+        }
+    }
+
     let rolling_loopback = app.port.is_some() && app.host_port.is_none() && net_mode == NetworkMode::Loopback;
     let bridge_network = (app.port.is_some() && net_mode == NetworkMode::Bridge).then_some(INTERNAL_NETWORK);
     let mut host_port = app.host_port;
     let mut tries = 0;
     let run_res = loop {
         if rolling_loopback {
-            host_port = Some(ctx.db.claim_next_port(PORT_FIRST, PORT_LAST).map_err(|e| e.to_string())?);
+            // Sem `?`: com o container antigo já parado, todo erro tem de passar pelo desfazer.
+            match ctx.db.claim_next_port(PORT_FIRST, PORT_LAST) {
+                Ok(port) => host_port = Some(port),
+                Err(e) => break Err(e.to_string()),
+            }
         }
         let args = run_args_with_mounts(
             &app,
@@ -1889,7 +2176,7 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
             &new,
             env_file.as_deref(),
             &secret_mounts,
-            &extra_mounts,
+            &extra.mounts,
             host_port,
             bridge_network,
         );
@@ -1903,35 +2190,46 @@ pub async fn rollback_to_deployment(ctx: &Ctx, app_id: i64, target_dep_id: i64) 
         }
     };
     let _ = tokio::fs::remove_file(&env_path).await;
-    if let Err(e) = run_res {
-        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
-        return Err(scrubber.scrub(&e));
-    }
 
-    connect_project_network(ctx, &app, &new).await;
-    let upstream: Option<SocketAddr> = if net_mode == NetworkMode::Bridge {
-        if let Some(p) = app.port {
-            Some(SocketAddr::new(container_network_ip(ctx, &new, INTERNAL_NETWORK).await?, p))
+    // Daqui até o container novo responder, qualquer falha desfaz tudo e religa o que foi parado.
+    let started: Result<Option<SocketAddr>, String> = async {
+        run_res.map_err(|e| scrubber.scrub(&e))?;
+        connect_project_network(ctx, &app, &new).await;
+        let upstream: Option<SocketAddr> = if net_mode == NetworkMode::Bridge {
+            match app.port {
+                Some(p) => Some(SocketAddr::new(container_network_ip(ctx, &new, INTERNAL_NETWORK).await?, p)),
+                None => None,
+            }
         } else {
-            None
+            host_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        };
+        if let Some(addr) = upstream {
+            let host =
+                app.domain.as_deref().or_else(|| app_domains.first().map(|d| d.domain.as_str())).unwrap_or("127.0.0.1");
+            let (_tx, mut dummy_cancel) = watch::channel(false);
+            http_ready_addr(ctx, &new, addr, host, &app, &mut dummy_cancel, true).await?;
         }
-    } else {
-        host_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
-    };
-
-    if let Some(addr) = upstream {
-        let host =
-            app.domain.as_deref().or_else(|| app_domains.first().map(|d| d.domain.as_str())).unwrap_or("127.0.0.1");
-        let (_tx, mut dummy_cancel) = watch::channel(false);
-        if let Err(e) = http_ready_addr(ctx, &new, addr, host, &app, &mut dummy_cancel, true).await {
+        Ok(upstream)
+    }
+    .await;
+    let upstream = match started {
+        Ok(upstream) => upstream,
+        Err(e) => {
             let _ = docker_output(ctx, &["rm", "-f", &new]).await;
             let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+            restart_stopped(ctx, &app, &stopped).await;
             return Err(e);
         }
-    }
+    };
 
     let up_str = upstream.map(|a| a.to_string());
-    ctx.db.bump_fence_and_set_live(app.id, &new, up_str.as_deref()).map_err(|e| e.to_string())?;
+    if let Err(e) = ctx.db.bump_fence_and_set_live(app.id, &new, up_str.as_deref()) {
+        // O banco segue apontando para o antigo: ele volta e o novo sai.
+        let _ = docker_output(ctx, &["rm", "-f", &new]).await;
+        let _ = tokio::fs::remove_dir_all(ctx.data_dir.join("secrets").join(rb_id.to_string())).await;
+        restart_stopped(ctx, &app, &stopped).await;
+        return Err(e.to_string());
+    }
     let drain = Duration::from_secs(if cfg!(test) { 0 } else { app.drain_secs });
     tokio::time::sleep(drain).await;
     for old in app_containers(ctx, &app.name, true).await.unwrap_or_default().into_iter().filter(|c| *c != new) {
@@ -2687,6 +2985,280 @@ mod tests {
         for old in ["27.5.1", "20.10.24", "", "abc"] {
             assert!(!loopback_publish_is_private(old), "{old}");
         }
+    }
+
+    fn vol(app_id: i64, name: &str, docker_name: &str) -> crate::db::AppVolume {
+        crate::db::AppVolume {
+            id: 1,
+            app_id,
+            name: name.into(),
+            container_path: "/data".into(),
+            read_only: false,
+            created_at: String::new(),
+            docker_name: docker_name.into(),
+            exclusive: false,
+            provisioned: false,
+        }
+    }
+
+    #[test]
+    fn nome_de_volume_nunca_vira_caminho_do_host_opcao_nem_nome_reservado() {
+        for ok in ["dados", "uploads_2", "a.b", "Banco-1", &"a".repeat(64)] {
+            validate_volume_name(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        let longo = "a".repeat(65);
+        for bad in [
+            "",
+            "-v",
+            "--privileged",
+            "/etc",
+            "/var/run/docker.sock",
+            "../x",
+            "./x",
+            ".oculto",
+            "a/b",
+            "a:b",
+            "a:/etc:rw",
+            "a b",
+            "a\nb",
+            "$(id)",
+            "a;b",
+            "cais-db-pg",
+            "cais-vol-2-dados",
+            "CAIS-vol-2-dados",
+            "Cais-x",
+            longo.as_str(),
+        ] {
+            assert!(validate_volume_name(bad).is_err(), "aceitou {bad:?}");
+        }
+        // A referência usada no Docker aceita o prefixo do cais, mas nunca a forma perigosa.
+        validate_docker_volume_ref("cais-vol-2-dados").unwrap();
+        for bad in ["", "-v", "/etc", "a:b", "a/b", &"a".repeat(129)] {
+            assert!(validate_docker_volume_ref(bad).is_err(), "aceitou {bad:?}");
+        }
+    }
+
+    #[test]
+    fn nome_no_docker_e_unico_por_app_mesmo_com_nomes_feitos_para_colidir() {
+        // Escala: 2000 apps com os mesmos nomes, incluindo os que imitam o id de outro app.
+        let nomes = ["dados", "1-dados", "2-dados", "12-dados", "1", "1-1"];
+        let mut vistos = std::collections::HashSet::new();
+        for app_id in 1..=2000i64 {
+            for nome in nomes {
+                validate_volume_name(nome).unwrap();
+                let docker = docker_volume_name(app_id, nome);
+                validate_docker_volume_ref(&docker).unwrap();
+                assert!(vistos.insert(docker.clone()), "colisão em {docker}");
+            }
+        }
+        assert_eq!(vistos.len(), 2000 * nomes.len());
+        assert_ne!(docker_volume_name(1, "2-dados"), docker_volume_name(12, "dados"));
+    }
+
+    #[test]
+    fn volume_legado_nao_alcanca_o_que_o_cais_gerencia_para_outro_dono() {
+        let db = Db::open(":memory:").unwrap();
+        let a = db.upsert_app(&crate::db::test_spec("db-main")).unwrap();
+        let b = db.upsert_app(&crate::db::test_spec("blog")).unwrap();
+        let do_blog = db.create_volume(b.id, "dados", "/data", false, false).unwrap().unwrap();
+        let creds = crate::db::DatabaseCredentials {
+            username: "u".into(),
+            password: "p".into(),
+            database: "d".into(),
+            internal_host: "h".into(),
+            internal_port: 5432,
+        };
+        db.create_database(None, "pg", "postgres", "16", false, "cais-db-pg-data", "rede", None, &creds).unwrap();
+
+        assert!(volume_is_usable(&db, &do_blog) && !is_legacy_volume(&do_blog));
+        // Legado comum: continua montando o volume de nome global que já tinha os dados.
+        let legado = vol(a.id, "dados", "dados");
+        assert!(is_legacy_volume(&legado) && volume_is_usable(&db, &legado));
+        // Volume do template antigo num app chamado `db-main`: parece reservado, mas é dele.
+        assert!(volume_is_usable(&db, &vol(a.id, "cais-db-main-vol-0", "cais-db-main-vol-0")));
+        // Legado que aponta para o banco gerenciado ou para o volume isolado de outro app.
+        for alvo in ["cais-db-pg-data", do_blog.docker_name.as_str()] {
+            assert!(!volume_is_usable(&db, &vol(a.id, alvo, alvo)), "{alvo}");
+        }
+    }
+
+    #[test]
+    fn chown_so_recebe_usuario_simples_e_roda_sem_rede_sem_shell_e_sem_recursao() {
+        for ok in ["node", "1000", "1000:1000", "node:node", "app_user", " nextjs\n"] {
+            assert!(chown_target(ok).is_some(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "0",
+            "root",
+            "0:0",
+            "root:root",
+            "-R",
+            "--reference=/etc/passwd",
+            "node:-R",
+            "node;id",
+            "node id",
+            "$(id)",
+            "a:b:c",
+            "node:",
+            ":node",
+            "../x",
+        ] {
+            assert_eq!(chown_target(bad), None, "{bad:?}");
+        }
+
+        let args = chown_volume_args("img:1", "cais-vol-1-dados", "node:node");
+        let has = |a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
+        assert!(has("--network", "none") && has("--cap-drop", "ALL") && has("--cap-add", "CHOWN"));
+        assert!(has("--user", "0:0") && has("--entrypoint", "chown"));
+        assert!(has("-v", "cais-vol-1-dados:/cais-volume"));
+        assert!(args.iter().any(|a| a == "--security-opt=no-new-privileges"));
+        assert!(!args.iter().any(|a| a == "-R" || a == "--recursive" || a == "sh" || a == "--privileged"));
+        // Depois do `--` só vêm o dono e o ponto de montagem: nada ali é lido como opção.
+        let sep = args.iter().rposition(|a| a == "--").unwrap();
+        assert_eq!(args[sep + 1..], ["node:node".to_string(), "/cais-volume".to_string()]);
+        assert_eq!(args[sep - 1], "img:1");
+    }
+
+    #[test]
+    fn so_volume_gravavel_e_exclusivo_troca_o_deploy_para_parar_antes_de_subir() {
+        let mk = |exclusive, read_only| crate::db::AppVolume { exclusive, read_only, ..vol(1, "d", "cais-vol-1-d") };
+        let em = |v: Vec<crate::db::AppVolume>| ExtraMounts { mounts: vec![], volumes: v };
+        assert!(em(vec![mk(false, false)]).exclusive_volume().is_none());
+        assert!(em(vec![mk(true, true)]).exclusive_volume().is_none(), "só leitura não disputa escrita");
+        assert!(em(vec![mk(false, false), mk(true, false)]).exclusive_volume().is_some());
+    }
+
+    /// Roda só com Docker de verdade: `CAIS_DOCKER_TESTS=1` ou no GitHub Actions.
+    fn real_docker() -> bool {
+        let wanted = std::env::var("CAIS_DOCKER_TESTS").is_ok_and(|v| v == "1")
+            || std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+        wanted
+            && std::process::Command::new("docker")
+                .arg("info")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    }
+
+    /// Apaga o que o teste criou no Docker, passe ou falhe.
+    struct DockerCleanup {
+        containers: Vec<String>,
+        volumes: Vec<String>,
+        images: Vec<String>,
+    }
+
+    impl Drop for DockerCleanup {
+        fn drop(&mut self) {
+            let run = |args: &[&str]| {
+                let _ = std::process::Command::new("docker")
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            };
+            for c in &self.containers {
+                run(&["rm", "-f", c]);
+            }
+            for v in &self.volumes {
+                run(&["volume", "rm", v]);
+            }
+            for i in &self.images {
+                run(&["rmi", i]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_real_volume_isolado_gravavel_sem_root_e_backup_consistente_ida_e_volta() {
+        if !real_docker() {
+            eprintln!("pulado: sem Docker (defina CAIS_DOCKER_TESTS=1)");
+            return;
+        }
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let tag = format!("{}{}", std::process::id(), nanos % 1_000_000);
+        let dir = std::env::temp_dir().join(format!("cais-vol-it-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let (ctx, _tx) = test_ctx(db.clone(), dir.clone());
+        let app_a = db.upsert_app(&crate::db::test_spec(&format!("vola{tag}"))).unwrap();
+        let app_b = db.upsert_app(&crate::db::test_spec(&format!("volb{tag}"))).unwrap();
+        // Nome único por execução: o teste nunca toca um volume que já existia na máquina.
+        let nome = format!("it{tag}");
+        let va = db.create_volume(app_a.id, &nome, "/data", false, true).unwrap().unwrap();
+        let vb = db.create_volume(app_b.id, &nome, "/data", false, false).unwrap().unwrap();
+        assert_ne!(va.docker_name, vb.docker_name, "mesmo nome em dois apps = dois volumes");
+
+        let image = format!("cais-it-{tag}");
+        let container = format!("cais-it-run-{tag}");
+        let _cleanup = DockerCleanup {
+            containers: vec![container.clone()],
+            volumes: vec![va.docker_name.clone(), vb.docker_name.clone()],
+            images: vec![image.clone()],
+        };
+
+        // Imagem que roda sem root, como os Dockerfiles gerados pelo cais.
+        let mut build = std::process::Command::new("docker")
+            .args(["build", "-q", "-t", &image, "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        build.stdin.take().unwrap().write_all(b"FROM alpine:3.20\nRUN adduser -D -u 1234 app\nUSER app\n").unwrap();
+        assert!(build.wait().unwrap().success(), "docker build falhou");
+
+        ensure_docker_volume(&ctx, &app_a, &va).await.unwrap();
+        ensure_docker_volume(&ctx, &app_b, &vb).await.unwrap();
+        // Segundo deploy do mesmo vínculo: o volume já é dele.
+        let va = db.volume(va.id).unwrap().unwrap();
+        assert!(va.provisioned);
+        ensure_docker_volume(&ctx, &app_a, &va).await.unwrap();
+        // App apagado e recriado (mesmo id, mesmo nome): o vínculo novo não herda o volume
+        // que sobrou; o deploy falha até alguém apagar o órfão.
+        let recriado = crate::db::AppVolume { provisioned: false, ..va.clone() };
+        let err = ensure_docker_volume(&ctx, &app_a, &recriado).await.unwrap_err();
+        assert!(err.contains("Volumes sem app"), "{err}");
+        // Docker sem resposta: sem saber se o volume existe, o vínculo não vira "deste app".
+        let mut sem_docker = ctx.clone();
+        sem_docker.docker = "/bin/false".into();
+        let novo = db.create_volume(app_b.id, "outro", "/outro", false, false).unwrap().unwrap();
+        assert!(ensure_docker_volume(&sem_docker, &app_b, &novo).await.is_err());
+        assert!(!db.volume(novo.id).unwrap().unwrap().provisioned);
+        let label =
+            docker_output(&ctx, &["volume", "inspect", "-f", "{{index .Labels \"cais.app\"}}", &va.docker_name])
+                .await
+                .unwrap();
+        assert_eq!(label.trim(), app_a.name);
+
+        let mount_a = format!("{}:/data", va.docker_name);
+        let mount_b = format!("{}:/data", vb.docker_name);
+        // O problema que o chown resolve: volume novo é do root e o app sem root não grava.
+        assert!(
+            docker_output(&ctx, &["run", "--rm", "-v", &mount_a, &image, "touch", "/data/x"]).await.is_err(),
+            "volume novo já era gravável sem root"
+        );
+        let dep = db.enqueue(app_a.id, None).unwrap();
+        ensure_volume_ownership(&ctx, dep, &image, std::slice::from_ref(&va)).await;
+        let quem = docker_output(
+            &ctx,
+            &["run", "--rm", "-v", &mount_a, &image, "sh", "-c", "echo segredo-a > /data/x.db && id -u"],
+        )
+        .await
+        .expect("app sem root deve gravar no volume depois do chown");
+        assert_eq!(quem.trim(), "1234");
+
+        // Isolamento: o outro app, com o mesmo nome de volume, não enxerga o arquivo.
+        let outro =
+            docker_output(&ctx, &["run", "--rm", "-v", &mount_b, "alpine:3.20", "ls", "-A", "/data"]).await.unwrap();
+        assert_eq!(outro.trim(), "", "volume do app B veio com dado do app A");
+
+        // Os dois volumes carregam a marca usada para achar órfãos.
+        let filtro = format!("label={VOLUME_LABEL}");
+        let lista = docker_output(&ctx, &["volume", "ls", "--filter", &filtro, "--format", "{{.Name}}"]).await.unwrap();
+        assert!(lista.lines().any(|l| l == va.docker_name) && lista.lines().any(|l| l == vb.docker_name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

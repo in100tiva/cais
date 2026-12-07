@@ -221,6 +221,35 @@ npm, pnpm, yarn e bun são detectados pelo arquivo de lock.
 **Atenção:** variáveis `NEXT_PUBLIC_*` e `VITE_*` são gravadas no JavaScript público durante
 o build. Nunca ponha segredo nelas.
 
+## App com SQLite ou uploads
+
+O disco do container é descartado a cada deploy. Tudo que o app grava e precisa sobreviver
+(banco em arquivo, uploads) tem de ficar num **volume**:
+
+1. No painel, abra o app → **Configurações → Armazenamento** e crie um volume, por exemplo
+   `dados` montado em `/data`. Pela API: `POST /api/apps/{id}/volumes` com
+   `{"name":"dados","container_path":"/data","exclusive":true}`.
+2. Aponte o app para lá por variável de ambiente (ex.: `DATABASE_PATH=/data/app.db`).
+3. Faça o deploy. O log avisa quando o repositório parece gravar em disco e não há volume.
+
+O que o cais garante:
+
+- **Isolamento.** O volume no Docker se chama `cais-vol-<id do app>-<nome>`: dois apps com um
+  volume `dados` têm dados separados, e nenhum nome digitado alcança o volume de outro app ou
+  de um banco gerenciado. Volumes criados antes dessa regra mantêm o nome antigo e aparecem
+  como **legado** (e **compartilhado**, se mais de um app os monta).
+- **Escrita sem root.** A raiz do volume é entregue ao usuário da imagem (`USER` do
+  Dockerfile) antes de o container subir.
+- **Um processo por vez** (`exclusive`). Na troca sem queda a versão antiga e a nova rodam
+  juntas por alguns segundos. Com banco em arquivo isso é arriscado: marque o volume como
+  exclusivo e o cais para o container antigo antes de subir o novo. Custa alguns segundos fora
+  do ar por deploy; se o novo não ficar saudável, o antigo volta.
+- **Dados não somem sozinhos.** Tirar o vínculo ou apagar o app não apaga o volume. Apagar os
+  dados é uma ação separada, só de dono e admin; volumes sem app aparecem em **Volumes sem
+  app**.
+
+Limite: volumes ficam no disco do servidor do painel (não acompanham um app em outro nó).
+
 ## Segurança
 
 - A API de administração escuta só em loopback e exige token; no banco fica apenas o hash.
@@ -238,6 +267,8 @@ Para relatar uma vulnerabilidade, veja [SECURITY.md](SECURITY.md).
 
 - Painel, Compose, bancos, backups, integrações e prévias de pull request têm testes
   automatizados, mas ainda não foram validados em produção.
+- Volumes: isolamento e escrita sem root são testados contra um Docker de verdade no CI, mas
+  ainda não rodaram com um app real em produção.
 - Webhook e repositórios privados: apenas GitHub.
 - Emissão real pelo Let's Encrypt e entrega real de webhook pelo GitHub foram testadas contra
   simuladores ([Pebble](https://github.com/letsencrypt/pebble) e entregas assinadas
