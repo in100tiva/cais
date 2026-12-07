@@ -5,7 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Cais</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <script defer src="https://umami.apps.in100tiva.com/script.js" data-website-id="6678207b-f403-4cf0-bbfb-dccacf6ac0b2" data-domains="cais.in100tiva.com" data-exclude-search="true"></script>
+    <script>
+      // O Umami chama de "laptop" todo computador com tela de até 1920 px; o navegador não informa o tipo.
+      // A pista é a bateria (Chrome/Edge): fora da tomada ou abaixo de 100% = laptop, senão desktop.
+      // simplificação: laptop na tomada com 100% conta como desktop e Safari/Firefox (sem a API) seguem a regra do Umami; trocar se surgir sinal melhor.
+      window.umamiDispositivo = async function (tipo, dados) {
+        var ua = navigator.userAgent;
+        if (tipo === "event" && dados && navigator.getBattery && /Windows|Macintosh|Linux|CrOS/.test(ua) && !/Android|Mobi/.test(ua)) {
+          var b = await navigator.getBattery().catch(function () { return null; });
+          if (b) dados.device = !b.charging || b.level < 1 ? "laptop" : "desktop";
+        }
+        return dados;
+      };
+    </script>
+    <script defer src="https://umami.apps.in100tiva.com/script.js" data-website-id="6678207b-f403-4cf0-bbfb-dccacf6ac0b2" data-domains="cais.in100tiva.com" data-exclude-search="true" data-before-send="umamiDispositivo"></script>
   </head>
   <body>
     <div id="app"></div>
