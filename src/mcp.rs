@@ -334,7 +334,8 @@ async fn call_bridge_tool(
     let (status, text) = bridge.call(method, &path, body.as_ref()).await;
     let ok = status.is_success();
     let text = if ok { text } else { format!("HTTP {}: {text}", status.as_u16()) };
-    let text = crate::databases::truncate_utf8(&text, BRIDGE_MAX_TEXT);
+    let cut = crate::databases::truncate_utf8(&text, BRIDGE_MAX_TEXT);
+    let text = if cut.len() < text.len() { format!("{cut}\n… (resposta cortada em 100 KiB)") } else { text };
     // Erro da API volta como resultado com isError: o agente lê a mensagem (SQL, validação) e corrige.
     Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }))
 }

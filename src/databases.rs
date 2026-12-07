@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const ALPHANUM: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -344,6 +345,7 @@ fn sql_client_command(ctx: &Ctx, db: &ManagedDatabase, container: &str) -> Optio
 }
 
 const MAX_SQL_OUTPUT: usize = 64 * 1024;
+const MAX_SQL_STDERR: usize = 16 * 1024;
 const SQL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Corta `s` em até `max` bytes sem partir um caractere UTF-8.
@@ -369,28 +371,70 @@ pub async fn run_sql(ctx: &Ctx, db_id: i64, sql: &str) -> Result<String, String>
         return Err(format!("consulta SQL só vale para postgres, mysql e mariadb (este banco é {})", db.kind));
     };
     let mut child = cmd.spawn().map_err(|e| format!("falha ao executar docker exec: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        stdin.write_all(sql.as_bytes()).await.map_err(|e| format!("falha enviando SQL ao container: {e}"))?;
-        let _ = stdin.shutdown().await;
-    }
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    // Escrita, leituras e espera andam juntas e sob o mesmo prazo: escrever tudo antes de ler
+    // travaria com SQL grande e saída grande (os dois pipes cheios).
+    let run = async {
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                // BrokenPipe é normal se o cliente sai antes (erro de SQL): o stderr explica.
+                let _ = stdin.write_all(sql.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let read_out = async {
+            let mut kept = Vec::new();
+            if let Some(mut out) = stdout {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = out.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    kept.extend_from_slice(&chunk[..n]);
+                    if kept.len() > MAX_SQL_OUTPUT {
+                        // Passou do teto: encerra o cliente em vez de guardar a saída inteira na memória.
+                        let _ = child.start_kill();
+                        break;
+                    }
+                }
+            }
+            kept
+        };
+        let (_, out, err) = tokio::join!(write, read_out, drain_capped(stderr, MAX_SQL_STDERR));
+        (out, err, child.wait().await)
+    };
     // kill_on_drop: estourou o prazo, o `docker exec` morre junto com o child.
-    let out = tokio::time::timeout(SQL_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| "consulta excedeu 120 s".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("SQL falhou: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let (out, err, status) =
+        tokio::time::timeout(SQL_TIMEOUT, run).await.map_err(|_| "consulta excedeu 120 s".to_string())?;
+    let truncated = out.len() > MAX_SQL_OUTPUT;
+    if !truncated && !status.map_err(|e| e.to_string())?.success() {
+        return Err(format!("SQL falhou: {}", String::from_utf8_lossy(&err).trim()));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out);
     if stdout.trim().is_empty() {
         return Ok("(sem saída)".into());
     }
-    let cut = truncate_utf8(&stdout, MAX_SQL_OUTPUT);
-    if cut.len() < stdout.len() {
-        return Ok(format!("{cut}\n… (saída cortada em 64 KiB)"));
+    if truncated {
+        return Ok(format!("{}\n… (saída cortada em 64 KiB)", truncate_utf8(&stdout, MAX_SQL_OUTPUT)));
     }
     Ok(stdout.into_owned())
+}
+
+/// Lê o pipe até o fim, mas guarda só os primeiros `cap` bytes: o resto é descartado sem ocupar
+/// memória e o processo nunca trava com o pipe cheio.
+async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let Some(mut reader) = reader else {
+        return kept;
+    };
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..n.min(cap.saturating_sub(kept.len()))]);
+    }
+    kept
 }
 
 /// Importa um dump SQL/tar/archive para o banco em execução (sem passar senha no argv).
@@ -432,7 +476,6 @@ pub async fn import_restore(ctx: &Ctx, db_id: i64, dump_path: &Path) -> Result<S
 
     let mut child = cmd.spawn().map_err(|e| format!("falha ao executar docker exec: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
         stdin.write_all(&plain).await.map_err(|e| format!("falha enviando dump ao container: {e}"))?;
         let _ = stdin.shutdown().await;
     }
@@ -522,6 +565,17 @@ mod tests {
         let big = "x".repeat(MAX_SQL_OUTPUT + 10);
         let out = run_sql(&ctx, pg.id, &big).await.unwrap();
         assert!(out.ends_with("(saída cortada em 64 KiB)"));
+
+        // Saída sem fim (um `select` enorme): para no teto e encerra o cliente, sem esperar o prazo.
+        let endless = dir.join("docker-yes");
+        std::fs::write(&endless, "#!/bin/sh\nexec yes linha\n").unwrap();
+        std::fs::set_permissions(&endless, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.docker = endless.display().to_string();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), run_sql(&ctx, pg.id, "select 1;"))
+            .await
+            .expect("o teto de saída tem que encerrar o cliente")
+            .unwrap();
+        assert!(out.starts_with("linha\nlinha") && out.ends_with("(saída cortada em 64 KiB)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
