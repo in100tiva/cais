@@ -415,7 +415,10 @@ pub async fn run_sql(ctx: &Ctx, db_id: i64, sql: &str) -> Result<String, String>
         return Ok("(sem saída)".into());
     }
     if truncated {
-        return Ok(format!("{}\n… (saída cortada em 64 KiB)", truncate_utf8(&stdout, MAX_SQL_OUTPUT)));
+        return Ok(format!(
+            "{}\n… (saída cortada em 64 KiB: o cliente foi encerrado e os comandos depois deste ponto podem não ter rodado)",
+            truncate_utf8(&stdout, MAX_SQL_OUTPUT)
+        ));
     }
     Ok(stdout.into_owned())
 }
@@ -564,7 +567,7 @@ mod tests {
 
         let big = "x".repeat(MAX_SQL_OUTPUT + 10);
         let out = run_sql(&ctx, pg.id, &big).await.unwrap();
-        assert!(out.ends_with("(saída cortada em 64 KiB)"));
+        assert!(out.contains("(saída cortada em 64 KiB"));
 
         // Saída sem fim (um `select` enorme): para no teto e encerra o cliente, sem esperar o prazo.
         let endless = dir.join("docker-yes");
@@ -575,7 +578,7 @@ mod tests {
             .await
             .expect("o teto de saída tem que encerrar o cliente")
             .unwrap();
-        assert!(out.starts_with("linha\nlinha") && out.ends_with("(saída cortada em 64 KiB)"));
+        assert!(out.starts_with("linha\nlinha") && out.contains("(saída cortada em 64 KiB"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
