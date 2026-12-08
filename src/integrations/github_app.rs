@@ -269,21 +269,99 @@ struct InstallationRepos {
     repositories: Vec<RawRepo>,
 }
 
-/// Repositórios visíveis à instalação: até 3 páginas de 100, `pushed_at` mais recente primeiro.
-pub async fn list_installation_repos(token: &str, api_base: Option<&str>) -> Result<Vec<RepoInfo>, String> {
+/// Repositórios de UMA instalação que o usuário enxerga (token de usuário): até 3 páginas de 100.
+pub async fn list_user_installation_repos(
+    token: &str,
+    installation_id: i64,
+    api_base: Option<&str>,
+) -> Result<Vec<RepoInfo>, String> {
     let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let route = format!("/user/installations/{installation_id}/repositories");
     let mut repos: Vec<RepoInfo> = Vec::new();
     for page in 1..=3 {
-        let url = format!("{base}/installation/repositories?per_page=100&page={page}");
-        let res: InstallationRepos = gh_get(token, &url, "/installation/repositories").await?;
+        let url = format!("{base}{route}?per_page=100&page={page}");
+        let res: InstallationRepos = gh_get(token, &url, &route).await?;
         let n = res.repositories.len();
         repos.extend(res.repositories.into_iter().map(RepoInfo::from));
         if n < 100 {
             break;
         }
     }
-    repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
     Ok(repos)
+}
+
+#[derive(Deserialize)]
+struct RepoInstallation {
+    id: i64,
+}
+
+/// Instalação do App na conta dona do repo (JWT do App); `None` = o App não está instalado lá. Cada
+/// repo usa a instalação da conta dona dele, não uma instalação única da instância.
+pub async fn repo_installation_id(
+    app_id: i64,
+    pem: &str,
+    repo: &str,
+    api_base: Option<&str>,
+) -> Result<Option<i64>, String> {
+    if !is_valid_full_name(repo) {
+        return Err(format!("repo inválido: {repo}"));
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let jwt = sign_rs256_jwt(pem, &app_id.to_string(), now, 540)?;
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let resp = shared_client()?
+        .get(format!("{base}/repos/{repo}/installation"))
+        .bearer_auth(&jwt)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "cais")
+        .send()
+        .await
+        .map_err(|e| format!("erro GitHub API em /repos/{repo}/installation: {e}"))?;
+    match resp.status().as_u16() {
+        200 => resp
+            .json::<RepoInstallation>()
+            .await
+            .map(|r| Some(r.id))
+            .map_err(|e| format!("JSON GitHub inválido em /repos/{repo}/installation: {e}")),
+        404 => Ok(None),
+        s => Err(format!("GitHub respondeu HTTP {s} em /repos/{repo}/installation")),
+    }
+}
+
+/// Token de instalação (1 h, só em memória) da conta dona do repo.
+pub async fn repo_installation_token(
+    app_id: i64,
+    pem: &str,
+    repo: &str,
+    api_base: Option<&str>,
+) -> Result<SecretString, String> {
+    let inst = repo_installation_id(app_id, pem, repo, api_base)
+        .await?
+        .ok_or_else(|| format!("o GitHub App não está instalado na conta dona de {repo}"))?;
+    create_installation_token(app_id, pem, inst, api_base).await.map(|(tok, _)| tok)
+}
+
+/// O usuário enxerga o repo pelo App? O token de usuário só lê o que é dele E está no App.
+pub async fn user_can_read_repo(token: &str, repo: &str, api_base: Option<&str>) -> Result<bool, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let resp = shared_client()?
+        .get(format!("{base}/repos/{repo}"))
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "cais")
+        .send()
+        .await
+        .map_err(|e| format!("erro GitHub API em /repos/{repo}: {e}"))?;
+    // Repo privado fora do alcance do token é 404. O 403 é rate limit ou SAML da org: erro, com o motivo.
+    match resp.status().as_u16() {
+        200 => Ok(true),
+        404 => Ok(false),
+        s => {
+            let motivo =
+                resp.json::<serde_json::Value>().await.ok().and_then(|v| v["message"].as_str().map(String::from));
+            Err(format!("GitHub respondeu HTTP {s} em /repos/{repo}: {}", motivo.unwrap_or_default()))
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

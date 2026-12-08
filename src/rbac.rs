@@ -519,6 +519,9 @@ fn can_developer_write(method: &Method, segs: &[&str]) -> bool {
         | (&Method::POST, ["api", "apps", _, "rollback", _])
         | (&Method::POST, ["api", "deployments", _, "cancel"]) => true,
 
+        // Import pelo GitHub: detectar a stack lê só o repo da própria pessoa (token de usuário).
+        (&Method::POST, ["api", "integrations", "github", _, "detect"]) => true,
+
         // Subrecursos de app: domains, volumes, files, tasks (CRUD completo do escopo do app)
         (&Method::POST, ["api", "apps", _, "domains" | "volumes" | "files" | "tasks"])
         | (&Method::DELETE, ["api", "apps", _, "domains" | "volumes" | "files" | "tasks", _]) => true,

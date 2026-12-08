@@ -583,6 +583,8 @@ const MIGRATIONS: &[&str] = &[
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (user_id, github_app_id)
      );",
+    // Próxima: DROP COLUMN github_apps.installation_id, sem uso desde a instalação por repo. Fica para
+    // o deploy seguinte (duas fases) para o binário anterior ainda subir num rollback.
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -1029,7 +1031,6 @@ pub struct GithubAppRow {
     #[serde(skip)]
     pub client_secret: String,
     pub html_url: String,
-    pub installation_id: Option<i64>,
     pub created_at: String,
 }
 
@@ -1305,7 +1306,7 @@ fn insert_auto_app_domain(tx: &rusqlite::Transaction<'_>, app_id: i64, app_name:
     Ok(())
 }
 
-fn resolve_opt<T>(patch: PatchField<T>, existing: Option<T>) -> Option<T> {
+pub(crate) fn resolve_opt<T>(patch: PatchField<T>, existing: Option<T>) -> Option<T> {
     match patch {
         PatchField::Absent => existing,
         PatchField::Null => None,
@@ -4832,15 +4833,14 @@ impl Db {
         client_id: &str,
         client_secret: &str,
         html_url: &str,
-        installation_id: Option<i64>,
     ) -> R<GithubAppRow> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (id, created_at): (i64, String) = tx.query_row(
-            "INSERT INTO github_apps (app_id, slug, name, pem_enc, webhook_secret_enc, client_id, client_secret_enc, html_url, installation_id)
-             VALUES (?1, ?2, ?3, '', '', ?4, '', ?5, ?6)
+            "INSERT INTO github_apps (app_id, slug, name, pem_enc, webhook_secret_enc, client_id, client_secret_enc, html_url)
+             VALUES (?1, ?2, ?3, '', '', ?4, '', ?5)
              RETURNING id, created_at",
-            params![gh_app_id, slug, name, client_id, html_url, installation_id],
+            params![gh_app_id, slug, name, client_id, html_url],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let scope = format!("github_app:{id}");
@@ -4864,22 +4864,14 @@ impl Db {
             client_id: client_id.to_string(),
             client_secret: client_secret.to_string(),
             html_url: html_url.to_string(),
-            installation_id,
             created_at,
         })
-    }
-
-    pub fn update_github_app_installation(&self, id: i64, installation_id: i64) -> R<bool> {
-        let changed = self
-            .conn()
-            .execute("UPDATE github_apps SET installation_id = ?2 WHERE id = ?1", params![id, installation_id])?;
-        Ok(changed > 0)
     }
 
     pub fn github_apps(&self) -> R<Vec<GithubAppRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT g.id, g.app_id, g.slug, g.name, g.pem_enc, g.webhook_secret_enc, g.client_id, g.client_secret_enc, g.html_url, g.installation_id, g.created_at, vd.encrypted_dek
+            "SELECT g.id, g.app_id, g.slug, g.name, g.pem_enc, g.webhook_secret_enc, g.client_id, g.client_secret_enc, g.html_url, g.created_at, vd.encrypted_dek
              FROM github_apps g
              LEFT JOIN vault_deks vd ON vd.scope = 'github_app:' || g.id
              ORDER BY g.id DESC",
@@ -4890,7 +4882,7 @@ impl Db {
     pub fn github_app(&self, id: i64) -> R<Option<GithubAppRow>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT g.id, g.app_id, g.slug, g.name, g.pem_enc, g.webhook_secret_enc, g.client_id, g.client_secret_enc, g.html_url, g.installation_id, g.created_at, vd.encrypted_dek
+            "SELECT g.id, g.app_id, g.slug, g.name, g.pem_enc, g.webhook_secret_enc, g.client_id, g.client_secret_enc, g.html_url, g.created_at, vd.encrypted_dek
              FROM github_apps g
              LEFT JOIN vault_deks vd ON vd.scope = 'github_app:' || g.id
              WHERE g.id = ?1",
@@ -5290,7 +5282,7 @@ fn row_secret_provider(vault: &NativeVault, r: &rusqlite::Row) -> R<SecretProvid
 fn row_github_app(vault: &NativeVault, r: &rusqlite::Row) -> R<GithubAppRow> {
     let id: i64 = r.get(0)?;
     let scope = format!("github_app:{id}");
-    let dek: Option<String> = r.get(11)?;
+    let dek: Option<String> = r.get(10)?;
     let raw_pem: String = r.get(4)?;
     let raw_wh: String = r.get(5)?;
     let raw_cs: String = r.get(7)?;
@@ -5316,8 +5308,7 @@ fn row_github_app(vault: &NativeVault, r: &rusqlite::Row) -> R<GithubAppRow> {
             &raw_cs,
         )?,
         html_url: r.get(8)?,
-        installation_id: r.get(9)?,
-        created_at: r.get(10)?,
+        created_at: r.get(9)?,
     })
 }
 
@@ -5435,17 +5426,7 @@ mod tests {
     fn token_github_do_usuario_fica_cifrado_e_some_com_o_usuario() {
         let db = Db::open(":memory:").unwrap();
         let gh = db
-            .create_github_app(
-                1,
-                "cais-gh",
-                "Cais GH",
-                "pem",
-                "wh",
-                "Iv1.abc",
-                "cs",
-                "https://github.com/apps/cais-gh",
-                None,
-            )
+            .create_github_app(1, "cais-gh", "Cais GH", "pem", "wh", "Iv1.abc", "cs", "https://github.com/apps/cais-gh")
             .unwrap();
         let u = db.create_user_invited("dev@cais.local", "Dev", "developer", "active", None).unwrap();
         db.upsert_github_user_token(u.id, gh.id, "octo", "ghu_segredo", Some(10), "ghr_segredo", Some(20)).unwrap();
@@ -6039,7 +6020,6 @@ mod tests {
                 "Iv1.abc",
                 "client_secret_xyz",
                 "https://github.com/apps/cais-gh",
-                Some(999),
             )
             .unwrap();
         assert_eq!(db.github_apps().unwrap().len(), 1);

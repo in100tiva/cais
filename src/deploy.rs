@@ -975,11 +975,12 @@ pub(crate) async fn fetch_source(
     if app.git_token.is_none()
         && let Some(gh_id) = app.github_app_id
         && let Ok(Some(gh)) = ctx.db.github_app(gh_id)
-        && let Some(inst_id) = gh.installation_id
     {
-        let (tok, _) =
-            crate::integrations::github_app::create_installation_token(gh.app_id, &gh.pem, inst_id, None).await?;
-        ephemeral_tok = Some(tok);
+        // Sem repo do GitHub ou sem o App instalado na conta dona: falha aqui, com o motivo no log.
+        let repo = crate::hook::repo_of_git_url(&app.source)
+            .ok_or_else(|| format!("{} não é um repo do GitHub; o GitHub App não clona daí", app.source))?;
+        ephemeral_tok =
+            Some(crate::integrations::github_app::repo_installation_token(gh.app_id, &gh.pem, &repo, None).await?);
     }
     let (token, is_ephemeral): (Option<&str>, bool) = match (&app.git_token, &ephemeral_tok) {
         (Some(t), _) => (Some(t.as_str()), false),
@@ -2638,7 +2639,6 @@ struct CommitStatusTarget {
     sha: String,
     url: Option<String>,
     github_app: crate::db::GithubAppRow,
-    installation_id: i64,
 }
 
 /// None quando não há o que marcar: sem GitHub App instalado, sem commit ou preview de PR (tem status próprio).
@@ -2651,13 +2651,12 @@ fn commit_status_target(db: &Db, dep_id: i64, app_id: i64) -> rusqlite::Result<O
     let Some(repo) = crate::hook::repo_of_git_url(&app.source) else { return Ok(None) };
     let Some(gh_id) = app.github_app_id else { return Ok(None) };
     let Some(github_app) = db.github_app(gh_id)? else { return Ok(None) };
-    let Some(installation_id) = github_app.installation_id else { return Ok(None) };
     let domain = match app.domain {
         Some(d) => Some(d),
         None => db.app_domains(app_id)?.into_iter().next().map(|d| d.domain),
     };
     let url = domain.map(|d| format!("https://{d}"));
-    Ok(Some(CommitStatusTarget { app_name: app.name, repo, sha, url, github_app, installation_id }))
+    Ok(Some(CommitStatusTarget { app_name: app.name, repo, sha, url, github_app }))
 }
 
 /// Marca o commit no GitHub com o resultado do deploy de produção. Falha aqui não muda o deploy: vai para o log dele.
@@ -2665,9 +2664,7 @@ async fn notify_production_status(db: &Db, dep_id: i64, app_id: i64, succeeded: 
     let sent = async {
         let Some(t) = commit_status_target(db, dep_id, app_id).map_err(|e| e.to_string())? else { return Ok(()) };
         let gh = &t.github_app;
-        let (tok, _) =
-            crate::integrations::github_app::create_installation_token(gh.app_id, &gh.pem, t.installation_id, None)
-                .await?;
+        let tok = crate::integrations::github_app::repo_installation_token(gh.app_id, &gh.pem, &t.repo, None).await?;
         let (state, desc) =
             if succeeded { ("success", "Publicado no Cais") } else { ("failure", "Deploy no Cais falhou") };
         crate::integrations::github_app::post_commit_status(
@@ -2704,10 +2701,8 @@ async fn notify_pr_preview_result(db: &Db, preview_app_id: i64, succeeded: bool)
     let Ok(Some(parent)) = db.app(prev.app_id) else { return };
     let Some(gh_id) = parent.github_app_id else { return };
     let Ok(Some(gh)) = db.github_app(gh_id) else { return };
-    let Some(inst_id) = gh.installation_id else { return };
     let Some(repo) = crate::hook::repo_of_git_url(&parent.source) else { return };
-    let Ok((tok, _)) =
-        crate::integrations::github_app::create_installation_token(gh.app_id, &gh.pem, inst_id, None).await
+    let Ok(tok) = crate::integrations::github_app::repo_installation_token(gh.app_id, &gh.pem, &repo, None).await
     else {
         return;
     };
@@ -2918,11 +2913,10 @@ mod tests {
     }
 
     #[test]
-    fn status_de_producao_so_com_app_instalado_e_commit_e_nunca_em_preview() {
+    fn status_de_producao_so_com_github_app_e_commit_e_nunca_em_preview() {
         use crate::db::{AppPatch, AppSpec, PatchField, test_spec};
         let db = Db::open(":memory:").unwrap();
-        let gh =
-            |inst| db.create_github_app(1, "cais", "cais", "pem", "wh", "cid", "cs", "https://g", inst).unwrap().id;
+        let gh = || db.create_github_app(1, "cais", "cais", "pem", "wh", "cid", "cs", "https://g").unwrap().id;
         let spec = |name| AppSpec {
             source_kind: "git",
             source: "https://github.com/dono/repo",
@@ -2937,9 +2931,9 @@ mod tests {
             let patch = AppPatch { github_app_id: PatchField::Value(id), ..Default::default() };
             db.patch_app_checked(app.id, &patch, |_| Ok(())).unwrap();
         };
-        liga(gh(Some(99)));
+        liga(gh());
         let t = commit_status_target(&db, dep, app.id).unwrap().expect("deve marcar o commit");
-        assert_eq!((t.repo.as_str(), t.sha.as_str(), t.installation_id), ("dono/repo", "abc123", 99));
+        assert_eq!((t.repo.as_str(), t.sha.as_str()), ("dono/repo", "abc123"));
         assert_eq!(t.url.as_deref(), Some("https://app.exemplo.com"));
 
         let pai = db.upsert_app(&test_spec("pai")).unwrap();
