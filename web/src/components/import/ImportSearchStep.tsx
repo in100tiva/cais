@@ -110,8 +110,8 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
         setRepos([]);
-        // 409 `connect`: o GitHub da pessoa caiu (revogado ou vencido) desde que a tela abriu.
-        if (e instanceof ApiHttpError && e.status === 409 && e.payload?.connect === true) {
+        // 409: a pessoa não tem mais GitHub conectado (revogado ou vencido desde que a tela abriu).
+        if (e instanceof ApiHttpError && e.status === 409) {
           setConexao({ connected: false });
           return;
         }
