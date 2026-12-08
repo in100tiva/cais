@@ -845,16 +845,6 @@ export function IntegrationsPage({ user }: { user: UserInfo | null }): JSX.Eleme
                         ({g.slug})
                       </span>
                     </td>
-                    <td>
-                      <StatusBadge
-                        tone={g.installation_id ? "ok" : "warn"}
-                        label={
-                          g.installation_id
-                            ? t("integrations.ghInstallation", { id: g.installation_id })
-                            : t("integrations.ghUninstalled")
-                        }
-                      />
-                    </td>
                     <td style={{ textAlign: "right" }}>
                       {canDeleteIntegrations && (
                         <button

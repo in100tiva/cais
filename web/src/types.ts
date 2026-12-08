@@ -392,7 +392,6 @@ export interface GitHubAppItem {
   slug: string;
   name: string;
   html_url: string;
-  installation_id?: number | null;
   created_at?: string;
 }
 

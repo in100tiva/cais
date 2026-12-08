@@ -55,7 +55,6 @@ type Detecao =
   | { estado: "carregando" }
   | { estado: "ok"; kind: string }
   | { estado: "semPlano" }
-  | { estado: "instalar"; url: string }
   | { estado: "erro"; mensagem: string };
 
 type CampoLinha = Partial<Pick<LinhaEditavel, "chave" | "valor">>;
@@ -150,11 +149,6 @@ export function ImportConfigStep({
           if (controller.signal.aborted) return;
           if (e instanceof ApiHttpError && e.status === 422) {
             setDeteccao({ estado: "semPlano" });
-            return;
-          }
-          const url = e instanceof ApiHttpError ? e.payload?.install_url : undefined;
-          if (e instanceof ApiHttpError && e.status === 409 && typeof url === "string") {
-            setDeteccao({ estado: "instalar", url });
             return;
           }
           setDeteccao({ estado: "erro", mensagem: mensagem(e) });
@@ -278,16 +272,6 @@ export function ImportConfigStep({
           <div class="notice notice-warn stack">
             <span>{t("import.config.noPlan")}</span>
             <span class="muted">{t("import.config.noPlanHint")}</span>
-          </div>
-        )}
-        {detecao.estado === "instalar" && (
-          <div class="notice notice-warn stack">
-            <span>{t("import.search.install")}</span>
-            <div>
-              <a class="btn btn-sm" href={detecao.url} target="_blank" rel="noopener noreferrer">
-                {t("import.search.installCta")}
-              </a>
-            </div>
           </div>
         )}
         {detecao.estado === "erro" && (
