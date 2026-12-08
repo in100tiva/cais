@@ -40,6 +40,10 @@ pub fn manifest_json(app_name: &str, base_url: &str) -> serde_json::Value {
         "redirect_url": format!("{base}/api/integrations/github/callback"),
         "callback_urls": [format!("{base}/api/integrations/github/callback")],
         "public": false,
+        // Depois de instalar, a pessoa volta ao /new; a conexão (com PKCE) é pelo link de autorizar,
+        // porque a URL de instalação do GitHub não aceita code_challenge.
+        "setup_url": format!("{base}/new"),
+        "setup_on_update": true,
         "default_permissions": {
             "contents": "read",
             "metadata": "read",
@@ -381,6 +385,177 @@ pub async fn fetch_probe_files(
     Ok(out)
 }
 
+// ---- Token de usuário do GitHub App: cada pessoa só enxerga as instalações e repos dela ----
+
+const GH_OAUTH_BASE: &str = "https://github.com";
+
+/// Link de autorização do App com PKCE (S256). Sem `redirect_uri`: o GitHub usa o primeiro callback
+/// do App (`/api/integrations/github/callback`).
+pub fn user_authorize_url(client_id: &str, state: &str, code_challenge: &str) -> String {
+    format!(
+        "{GH_OAUTH_BASE}/login/oauth/authorize?client_id={}&state={}&code_challenge={}&code_challenge_method=S256",
+        url_escape(client_id),
+        url_escape(state),
+        url_escape(code_challenge)
+    )
+}
+
+/// Link para instalar o App em outra conta/org (ou ajustar os repos liberados).
+pub fn install_url(html_url: &str, state: Option<&str>) -> String {
+    let base = format!("{}/installations/new", html_url.trim_end_matches('/'));
+    match state {
+        Some(s) => format!("{base}?state={}", url_escape(s)),
+        None => base,
+    }
+}
+
+pub struct UserTokens {
+    pub access: String,
+    pub expires_in: Option<i64>,
+    pub refresh: String,
+    pub refresh_expires_in: Option<i64>,
+}
+
+#[derive(Debug)]
+pub enum RefreshError {
+    /// O refresh token morreu (vencido, revogado ou já usado): a pessoa precisa reconectar.
+    Dead,
+    /// Rede ou GitHub fora: tentar de novo depois, sem apagar nada.
+    Transient(String),
+}
+
+#[derive(Deserialize)]
+struct UserTokenResponse {
+    access_token: Option<String>,
+    expires_in: Option<i64>,
+    refresh_token: Option<String>,
+    refresh_token_expires_in: Option<i64>,
+    error: Option<String>,
+}
+
+/// POST em `/login/oauth/access_token`. O GitHub responde 200 com `{"error": ...}` quando recusa.
+async fn user_token_request(oauth_base: Option<&str>, form: &[(&str, &str)]) -> Result<UserTokens, (bool, String)> {
+    let base = oauth_base.unwrap_or(GH_OAUTH_BASE).trim_end_matches('/');
+    let resp = shared_client()
+        .map_err(|e| (false, e))?
+        .post(format!("{base}/login/oauth/access_token"))
+        .header("Accept", "application/json")
+        .header("User-Agent", "cais")
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| (false, format!("erro ao pedir token de usuário ao GitHub: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err((false, format!("GitHub respondeu HTTP {} no token de usuário", status.as_u16())));
+    }
+    let body: UserTokenResponse =
+        resp.json().await.map_err(|e| (false, format!("JSON inválido no token de usuário: {e}")))?;
+    if let Some(err) = body.error {
+        return Err((err == "bad_refresh_token", format!("GitHub recusou o token de usuário ({err})")));
+    }
+    let access =
+        body.access_token.filter(|t| !t.is_empty()).ok_or((false, "GitHub não devolveu access_token".into()))?;
+    Ok(UserTokens {
+        access,
+        expires_in: body.expires_in,
+        refresh: body.refresh_token.unwrap_or_default(),
+        refresh_expires_in: body.refresh_token_expires_in,
+    })
+}
+
+/// Troca o `code` da autorização do usuário pelo token de usuário do App. O `code_verifier` amarra o
+/// code a quem iniciou o fluxo: um code vazado não serve em outra sessão.
+pub async fn exchange_user_code(
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    code_verifier: &str,
+    oauth_base: Option<&str>,
+) -> Result<UserTokens, String> {
+    let code = code.trim();
+    if code.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err("código de autorização do GitHub inválido".to_string());
+    }
+    let form =
+        [("client_id", client_id), ("client_secret", client_secret), ("code", code), ("code_verifier", code_verifier)];
+    user_token_request(oauth_base, &form).await.map_err(|(_, e)| e)
+}
+
+/// Renova o token vencido. O refresh token é de uso único: o novo substitui o antigo.
+pub async fn refresh_user_token(
+    client_id: &str,
+    client_secret: &str,
+    refresh: &str,
+    oauth_base: Option<&str>,
+) -> Result<UserTokens, RefreshError> {
+    let form = [
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh),
+    ];
+    user_token_request(oauth_base, &form)
+        .await
+        .map_err(|(dead, e)| if dead { RefreshError::Dead } else { RefreshError::Transient(e) })
+}
+
+#[derive(Deserialize)]
+struct GhUser {
+    login: String,
+}
+
+pub async fn fetch_user_login(token: &str, api_base: Option<&str>) -> Result<String, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let u: GhUser = gh_get(token, &format!("{base}/user"), "/user").await?;
+    Ok(u.login)
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserInstallation {
+    pub id: i64,
+    pub account_login: String,
+    pub account_type: String,
+}
+
+#[derive(Deserialize)]
+struct UserInstallationsPage {
+    installations: Vec<RawUserInstallation>,
+}
+
+#[derive(Deserialize)]
+struct RawUserInstallation {
+    id: i64,
+    account: RawAccount,
+}
+
+#[derive(Deserialize)]
+struct RawAccount {
+    login: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// Instalações do App que ESTE usuário acessa (contas e orgs dele), até 300.
+pub async fn list_user_installations(token: &str, api_base: Option<&str>) -> Result<Vec<UserInstallation>, String> {
+    let base = api_base.unwrap_or(GH_API_BASE).trim_end_matches('/');
+    let mut out = Vec::new();
+    for page in 1..=3 {
+        let url = format!("{base}/user/installations?per_page=100&page={page}");
+        let res: UserInstallationsPage = gh_get(token, &url, "/user/installations").await?;
+        let n = res.installations.len();
+        out.extend(res.installations.into_iter().map(|i| UserInstallation {
+            id: i.id,
+            account_login: i.account.login,
+            account_type: i.account.kind,
+        }));
+        if n < 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// GET autenticado. O erro traz só o status e a rota: nem o token nem o corpo da resposta entram nele.
 async fn gh_get<T: for<'de> Deserialize<'de>>(token: &str, url: &str, route: &str) -> Result<T, String> {
     let resp = shared_client()?
@@ -451,6 +626,11 @@ mod tests {
         let html = manifest_auto_submit_html("st&1", &m);
         assert!(html.contains("https://github.com/settings/apps/new?state=st%261"));
         assert!(m.get("webhook_secret").is_none(), "GitHub recusa o manifest com webhook_secret");
+        assert_eq!(
+            (m["setup_url"].as_str(), m["setup_on_update"].as_bool()),
+            (Some("https://cais.exemplo.com/new"), Some(true))
+        );
+        assert!(m.get("request_oauth_on_install").is_none(), "a instalação não carrega PKCE");
     }
 
     #[tokio::test]

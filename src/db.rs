@@ -570,6 +570,19 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE volumes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0;
      UPDATE volumes SET provisioned = 1;
      CREATE INDEX volumes_docker_name ON volumes(docker_name);",
+    // 9: token de usuário do GitHub App, um por usuário e App: cada pessoa vê só os repos dela.
+    // `*_expires_at` em unix segundos; NULL = o App não expira tokens.
+    "CREATE TABLE github_user_tokens (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        github_app_id INTEGER NOT NULL REFERENCES github_apps(id) ON DELETE CASCADE,
+        github_login TEXT NOT NULL,
+        access_enc TEXT NOT NULL,
+        access_expires_at INTEGER,
+        refresh_enc TEXT NOT NULL DEFAULT '',
+        refresh_expires_at INTEGER,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (user_id, github_app_id)
+     );",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -1018,6 +1031,15 @@ pub struct GithubAppRow {
     pub html_url: String,
     pub installation_id: Option<i64>,
     pub created_at: String,
+}
+
+/// Token de usuário do GitHub App, já decifrado. Nunca serializar.
+pub struct GithubUserToken {
+    pub login: String,
+    pub access: String,
+    pub access_expires_at: Option<i64>,
+    pub refresh: String,
+    pub refresh_expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4887,6 +4909,81 @@ impl Db {
         Ok(changed > 0)
     }
 
+    // ---- Token de usuário do GitHub App (DEK do escopo `user:{id}`, que delete_user já apaga) ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_github_user_token(
+        &self,
+        user_id: i64,
+        github_app_id: i64,
+        login: &str,
+        access: &str,
+        access_expires_at: Option<i64>,
+        refresh: &str,
+        refresh_expires_at: Option<i64>,
+    ) -> R<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = format!("user:{user_id}");
+        let aad = format!("cais:v1:user:{user_id}:github_token:{github_app_id}");
+        let access_enc = encrypt_tx(&tx, &self.vault, &scope, &format!("{aad}:access"), access)?;
+        let refresh_enc = if refresh.is_empty() {
+            String::new()
+        } else {
+            encrypt_tx(&tx, &self.vault, &scope, &format!("{aad}:refresh"), refresh)?
+        };
+        tx.execute(
+            "INSERT INTO github_user_tokens
+                (user_id, github_app_id, github_login, access_enc, access_expires_at, refresh_enc, refresh_expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (user_id, github_app_id) DO UPDATE SET
+                github_login = excluded.github_login, access_enc = excluded.access_enc,
+                access_expires_at = excluded.access_expires_at, refresh_enc = excluded.refresh_enc,
+                refresh_expires_at = excluded.refresh_expires_at, updated_at = datetime('now')",
+            params![user_id, github_app_id, login, access_enc, access_expires_at, refresh_enc, refresh_expires_at],
+        )?;
+        tx.commit()
+    }
+
+    pub fn github_user_token(&self, user_id: i64, github_app_id: i64) -> R<Option<GithubUserToken>> {
+        let conn = self.conn();
+        let scope = format!("user:{user_id}");
+        let aad = format!("cais:v1:user:{user_id}:github_token:{github_app_id}");
+        conn.query_row(
+            "SELECT t.github_login, t.access_enc, t.access_expires_at, t.refresh_enc, t.refresh_expires_at, vd.encrypted_dek
+             FROM github_user_tokens t
+             LEFT JOIN vault_deks vd ON vd.scope = ?3
+             WHERE t.user_id = ?1 AND t.github_app_id = ?2",
+            params![user_id, github_app_id, scope],
+            |r| {
+                let dek: Option<String> = r.get(5)?;
+                let raw_access: String = r.get(1)?;
+                let raw_refresh: String = r.get(3)?;
+                let refresh = if raw_refresh.is_empty() {
+                    String::new()
+                } else {
+                    decrypt_scoped(&self.vault, &scope, dek.as_deref(), &format!("{aad}:refresh"), &raw_refresh)?
+                };
+                Ok(GithubUserToken {
+                    login: r.get(0)?,
+                    access: decrypt_scoped(&self.vault, &scope, dek.as_deref(), &format!("{aad}:access"), &raw_access)?,
+                    access_expires_at: r.get(2)?,
+                    refresh,
+                    refresh_expires_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn delete_github_user_token(&self, user_id: i64, github_app_id: i64) -> R<bool> {
+        let changed = self.conn().execute(
+            "DELETE FROM github_user_tokens WHERE user_id = ?1 AND github_app_id = ?2",
+            params![user_id, github_app_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     // ---- Previews de Pull Request ----
 
     #[allow(clippy::too_many_arguments)]
@@ -5333,6 +5430,41 @@ fn row_uptime(r: &rusqlite::Row) -> R<UptimeCheck> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_github_do_usuario_fica_cifrado_e_some_com_o_usuario() {
+        let db = Db::open(":memory:").unwrap();
+        let gh = db
+            .create_github_app(
+                1,
+                "cais-gh",
+                "Cais GH",
+                "pem",
+                "wh",
+                "Iv1.abc",
+                "cs",
+                "https://github.com/apps/cais-gh",
+                None,
+            )
+            .unwrap();
+        let u = db.create_user_invited("dev@cais.local", "Dev", "developer", "active", None).unwrap();
+        db.upsert_github_user_token(u.id, gh.id, "octo", "ghu_segredo", Some(10), "ghr_segredo", Some(20)).unwrap();
+        let (access_enc, refresh_enc): (String, String) = db
+            .conn()
+            .query_row("SELECT access_enc, refresh_enc FROM github_user_tokens", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(!access_enc.contains("ghu_segredo") && !refresh_enc.contains("ghr_segredo"));
+        let t = db.github_user_token(u.id, gh.id).unwrap().unwrap();
+        assert_eq!((t.login.as_str(), t.access.as_str(), t.refresh.as_str()), ("octo", "ghu_segredo", "ghr_segredo"));
+        assert_eq!((t.access_expires_at, t.refresh_expires_at), (Some(10), Some(20)));
+        // App sem expiração: sem refresh, segue legível.
+        db.upsert_github_user_token(u.id, gh.id, "octo", "ghu_2", None, "", None).unwrap();
+        let t = db.github_user_token(u.id, gh.id).unwrap().unwrap();
+        assert_eq!((t.access.as_str(), t.refresh.as_str(), t.access_expires_at), ("ghu_2", "", None));
+        assert!(db.delete_user(u.id).unwrap());
+        let left: i64 = db.conn().query_row("SELECT COUNT(*) FROM github_user_tokens", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
 
     fn db_with_apps(n: usize) -> (Db, Vec<i64>) {
         let db = Db::open(":memory:").unwrap();
