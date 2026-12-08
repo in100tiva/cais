@@ -4875,6 +4875,8 @@ async fn github_user_callback(
         let code = q.code.as_deref().ok_or("GitHub não devolveu o code")?;
         let tok = github_app::exchange_user_code(&gh.client_id, &gh.client_secret, code, base.as_deref()).await?;
         let login = github_app::fetch_user_login(&tok.access, base.as_deref()).await?;
+        // Mesma trava da renovação: um refresh em andamento não pode sobrescrever a conexão nova.
+        let _guard = state.gh_refresh_lock.lock().await;
         let now = now_unix_secs();
         db.upsert_github_user_token(
             user_id,

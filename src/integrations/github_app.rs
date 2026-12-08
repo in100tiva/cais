@@ -40,6 +40,8 @@ pub fn manifest_json(app_name: &str, base_url: &str) -> serde_json::Value {
         "redirect_url": format!("{base}/api/integrations/github/callback"),
         "callback_urls": [format!("{base}/api/integrations/github/callback")],
         "public": false,
+        // Quem instala já autoriza e volta ao callback com o code: a conexão por usuário sai num passo só.
+        "request_oauth_on_install": true,
         "default_permissions": {
             "contents": "read",
             "metadata": "read",
@@ -614,6 +616,7 @@ mod tests {
         let html = manifest_auto_submit_html("st&1", &m);
         assert!(html.contains("https://github.com/settings/apps/new?state=st%261"));
         assert!(m.get("webhook_secret").is_none(), "GitHub recusa o manifest com webhook_secret");
+        assert_eq!(m["request_oauth_on_install"], true);
     }
 
     #[tokio::test]
