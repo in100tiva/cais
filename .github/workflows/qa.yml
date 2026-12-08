@@ -28,9 +28,9 @@ jobs:
     # Runner do GitHub: runner próprio não atende repo público.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    # Pior caso do script: 2 fases × 2 tentativas × 300 s = 20 min. Com folga, o próprio
+    # Pior caso do script: 2 fases × 2 tentativas × 600 s = 40 min. Com folga, o próprio
     # script grava o status "error" antes de o job ser morto (morto, ficaria pendente).
-    timeout-minutes: 25
+    timeout-minutes: 45
     # Push novo no PR cancela a revisão anterior.
     concurrency:
       group: qa-${{ inputs.pr || github.event.pull_request.number }}
