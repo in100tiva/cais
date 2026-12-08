@@ -40,8 +40,10 @@ pub fn manifest_json(app_name: &str, base_url: &str) -> serde_json::Value {
         "redirect_url": format!("{base}/api/integrations/github/callback"),
         "callback_urls": [format!("{base}/api/integrations/github/callback")],
         "public": false,
-        // Quem instala já autoriza e volta ao callback com o code: a conexão por usuário sai num passo só.
-        "request_oauth_on_install": true,
+        // Depois de instalar, a pessoa volta ao /new; a conexão (com PKCE) é pelo link de autorizar,
+        // porque a URL de instalação do GitHub não aceita code_challenge.
+        "setup_url": format!("{base}/new"),
+        "setup_on_update": true,
         "default_permissions": {
             "contents": "read",
             "metadata": "read",
@@ -387,10 +389,15 @@ pub async fn fetch_probe_files(
 
 const GH_OAUTH_BASE: &str = "https://github.com";
 
-/// Link de autorização do App. Sem `redirect_uri`: o GitHub usa o primeiro callback do App
-/// (`/api/integrations/github/callback`).
-pub fn user_authorize_url(client_id: &str, state: &str) -> String {
-    format!("{GH_OAUTH_BASE}/login/oauth/authorize?client_id={}&state={}", url_escape(client_id), url_escape(state))
+/// Link de autorização do App com PKCE (S256). Sem `redirect_uri`: o GitHub usa o primeiro callback
+/// do App (`/api/integrations/github/callback`).
+pub fn user_authorize_url(client_id: &str, state: &str, code_challenge: &str) -> String {
+    format!(
+        "{GH_OAUTH_BASE}/login/oauth/authorize?client_id={}&state={}&code_challenge={}&code_challenge_method=S256",
+        url_escape(client_id),
+        url_escape(state),
+        url_escape(code_challenge)
+    )
 }
 
 /// Link para instalar o App em outra conta/org (ou ajustar os repos liberados).
@@ -457,18 +464,21 @@ async fn user_token_request(oauth_base: Option<&str>, form: &[(&str, &str)]) -> 
     })
 }
 
-/// Troca o `code` da autorização do usuário pelo token de usuário do App.
+/// Troca o `code` da autorização do usuário pelo token de usuário do App. O `code_verifier` amarra o
+/// code a quem iniciou o fluxo: um code vazado não serve em outra sessão.
 pub async fn exchange_user_code(
     client_id: &str,
     client_secret: &str,
     code: &str,
+    code_verifier: &str,
     oauth_base: Option<&str>,
 ) -> Result<UserTokens, String> {
     let code = code.trim();
     if code.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return Err("código de autorização do GitHub inválido".to_string());
     }
-    let form = [("client_id", client_id), ("client_secret", client_secret), ("code", code)];
+    let form =
+        [("client_id", client_id), ("client_secret", client_secret), ("code", code), ("code_verifier", code_verifier)];
     user_token_request(oauth_base, &form).await.map_err(|(_, e)| e)
 }
 
@@ -616,7 +626,11 @@ mod tests {
         let html = manifest_auto_submit_html("st&1", &m);
         assert!(html.contains("https://github.com/settings/apps/new?state=st%261"));
         assert!(m.get("webhook_secret").is_none(), "GitHub recusa o manifest com webhook_secret");
-        assert_eq!(m["request_oauth_on_install"], true);
+        assert_eq!(
+            (m["setup_url"].as_str(), m["setup_on_update"].as_bool()),
+            (Some("https://cais.exemplo.com/new"), Some(true))
+        );
+        assert!(m.get("request_oauth_on_install").is_none(), "a instalação não carrega PKCE");
     }
 
     #[tokio::test]

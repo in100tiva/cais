@@ -113,8 +113,14 @@ fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
     map.insert(key, val);
 }
 
-/// state da conexão GitHub de um usuário: (user_id, github_app db id, expira em unix).
-type PendingGhUserState = (i64, i64, i64);
+/// Conexão GitHub pedida por um usuário, esperando a volta do GitHub (10 min, uso único).
+struct PendingGhUser {
+    user_id: i64,
+    gh_id: i64,
+    expires_at: i64,
+    /// PKCE: o code só vira token com este verifier, que nunca sai do servidor.
+    verifier: String,
+}
 
 #[derive(Clone)]
 struct ApiState {
@@ -122,7 +128,7 @@ struct ApiState {
     hook_slots: Arc<Semaphore>,
     hook_ip_slots: IpConnLimiter,
     pending_gh_states: Arc<Mutex<HashMap<String, i64>>>,
-    pending_gh_user_states: Arc<Mutex<HashMap<String, PendingGhUserState>>>,
+    pending_gh_user_states: Arc<Mutex<HashMap<String, PendingGhUser>>>,
     /// O refresh token do GitHub é de uso único: renovação um por vez.
     gh_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     cf_jwks: Arc<OnceLock<cloudflare::CloudflareClient>>,
@@ -4771,11 +4777,11 @@ async fn github_callback(
     // O mesmo callback do App atende a conexão de um usuário: o state diz qual fluxo é.
     let user_state = {
         let mut guard = state.pending_gh_user_states.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| v.2 > now);
+        guard.retain(|_, v| v.expires_at > now);
         guard.remove(q.state.trim())
     };
-    if let Some((user_id, gh_id, _)) = user_state {
-        return github_user_callback(&state, &headers, user_id, gh_id, &q).await;
+    if let Some(pending) = user_state {
+        return github_user_callback(&state, &headers, &pending, &q).await;
     }
     let expected = {
         let mut guard = state.pending_gh_states.lock().unwrap_or_else(|e| e.into_inner());
@@ -4845,10 +4851,10 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 async fn github_user_callback(
     state: &ApiState,
     headers: &HeaderMap,
-    user_id: i64,
-    gh_id: i64,
+    pending: &PendingGhUser,
     q: &GhCallbackQuery,
 ) -> Response {
+    let (user_id, gh_id) = (pending.user_id, pending.gh_id);
     let go = |result: &str| {
         let clear = format!("{GH_CONNECT_COOKIE}=; Path=/api/integrations/github/callback; Max-Age=0");
         (StatusCode::FOUND, [(header::LOCATION, format!("/new?github={result}")), (header::SET_COOKIE, clear)])
@@ -4873,7 +4879,9 @@ async fn github_user_callback(
         let base = github_api_base_override(q.api_base.as_deref()).map_err(|e| e.1)?;
         let gh = db.github_app(gh_id).map_err(|e| e.to_string())?.ok_or("o GitHub App não existe mais")?;
         let code = q.code.as_deref().ok_or("GitHub não devolveu o code")?;
-        let tok = github_app::exchange_user_code(&gh.client_id, &gh.client_secret, code, base.as_deref()).await?;
+        let tok =
+            github_app::exchange_user_code(&gh.client_id, &gh.client_secret, code, &pending.verifier, base.as_deref())
+                .await?;
         let login = github_app::fetch_user_login(&tok.access, base.as_deref()).await?;
         // Mesma trava da renovação: um refresh em andamento não pode sobrescrever a conexão nova.
         let _guard = state.gh_refresh_lock.lock().await;
@@ -4959,7 +4967,8 @@ async fn github_user_access(
     }
 }
 
-/// Links para a pessoa autorizar o App (ou instalá-lo na conta dela). O state vale 10 min e uma vez.
+/// Link para a pessoa autorizar o App (PKCE + state de 10 min e uso único) e o de instalá-lo na conta
+/// ou org dela. A instalação volta pela Setup URL (`/new`), não pelo callback.
 async fn github_user_connect(
     State(state): State<ApiState>,
     Extension(p): Extension<Principal>,
@@ -4973,17 +4982,20 @@ async fn github_user_connect(
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("entropia: {e}")))?;
     let st = hex(&raw);
+    let (verifier, challenge) =
+        oauth::generate_pkce_pair().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let now = now_unix_secs();
     {
         let mut guard = state.pending_gh_user_states.lock().unwrap_or_else(|e| e.into_inner());
-        insert_bounded(&mut guard, st.clone(), (user_id, gh.id, now + 600), now, |v| v.2);
+        let pending = PendingGhUser { user_id, gh_id: gh.id, expires_at: now + 600, verifier };
+        insert_bounded(&mut guard, st.clone(), pending, now, |v| v.expires_at);
     }
     let cookie = format!(
         "{GH_CONNECT_COOKIE}={st}; Path=/api/integrations/github/callback; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
     );
     let body = Json(json!({
-        "authorize_url": github_app::user_authorize_url(&gh.client_id, &st),
-        "install_url": github_app::install_url(&gh.html_url, Some(&st)),
+        "authorize_url": github_app::user_authorize_url(&gh.client_id, &st, &challenge),
+        "install_url": github_app::install_url(&gh.html_url, None),
     }));
     Ok(([(header::SET_COOKIE, cookie)], body).into_response())
 }
@@ -5001,8 +5013,15 @@ async fn github_user_me(
     let Some((token, login)) = github_user_access(&state, user_id, &gh, api_base.as_deref()).await? else {
         return Ok(Json(json!({ "connected": false })));
     };
-    let installations =
-        github_app::list_user_installations(&token, api_base.as_deref()).await.map_err(github_bad_gateway)?;
+    let installations = match github_app::list_user_installations(&token, api_base.as_deref()).await {
+        Ok(v) => v,
+        // A pessoa revogou o App no GitHub: some a conexão em vez de 502 até ela reconectar.
+        Err(e) if e.contains("HTTP 401") => {
+            state.ctx.db.delete_github_user_token(user_id, gh.id)?;
+            return Ok(Json(json!({ "connected": false })));
+        }
+        Err(e) => return Err(github_bad_gateway(e)),
+    };
     Ok(Json(json!({
         "connected": true,
         "login": login,
@@ -8376,6 +8395,10 @@ GlvqZdKBzKerbVBRqaVezOeV
                         return Json(json!({ "access_token": "ghu_renovado", "expires_in": 28800,
                             "refresh_token": "ghr_novo", "refresh_token_expires_in": 15724800 }));
                     }
+                    // Sem o verifier do PKCE o GitHub recusa a troca.
+                    if !body.contains("code_verifier=") {
+                        return Json(json!({ "error": "bad_verification_code" }));
+                    }
                     Json(json!({ "access_token": "ghu_segredo_1", "expires_in": 28800,
                         "refresh_token": "ghr_vivo", "refresh_token_expires_in": 15724800 }))
                 }),
@@ -8383,9 +8406,13 @@ GlvqZdKBzKerbVBRqaVezOeV
             .route("/gh/user", get(|| async { Json(json!({ "login": "octo" })) }))
             .route(
                 "/gh/user/installations",
-                get(|| async {
+                get(|h: HeaderMap| async move {
+                    if h.get(header::AUTHORIZATION).is_some_and(|v| v == "Bearer ghu_revogado") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
                     Json(json!({ "total_count": 1,
                         "installations": [{ "id": 42, "account": { "login": "octo", "type": "User" } }] }))
+                    .into_response()
                 }),
             );
         let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8432,7 +8459,8 @@ GlvqZdKBzKerbVBRqaVezOeV
         let (c, st) = start().await;
         let auth = c["authorize_url"].as_str().unwrap();
         assert!(auth.starts_with("https://github.com/login/oauth/authorize?client_id=Iv1.cid&state="), "{auth}");
-        assert_eq!(c["install_url"], format!("https://github.com/apps/cais-t/installations/new?state={st}"));
+        assert!(auth.ends_with("&code_challenge_method=S256") && auth.contains("&code_challenge="), "{auth}");
+        assert_eq!(c["install_url"], "https://github.com/apps/cais-t/installations/new");
 
         // Link repassado a outro navegador (sem o cookie): não conecta ninguém.
         let cb = format!("/api/integrations/github/callback?code=c1&state={st}&api_base={base}");
@@ -8467,6 +8495,12 @@ GlvqZdKBzKerbVBRqaVezOeV
             .upsert_github_user_token(u.id, gh.id, "octo", "ghu_velho", Some(now - 10), "ghr_dead", Some(now + 999))
             .unwrap();
         assert_eq!(req_json(addr, "GET", &me_path, Some(&dev), None).await.1["connected"], false);
+        assert!(ctx.db.github_user_token(u.id, gh.id).unwrap().is_none());
+
+        // Revogou o App no GitHub (401): desconecta em vez de 502.
+        ctx.db.upsert_github_user_token(u.id, gh.id, "octo", "ghu_revogado", Some(now + 999), "", None).unwrap();
+        let (s, me) = req_json(addr, "GET", &me_path, Some(&dev), None).await;
+        assert_eq!((s, me["connected"].as_bool()), (StatusCode::OK, Some(false)), "{me}");
         assert!(ctx.db.github_user_token(u.id, gh.id).unwrap().is_none());
 
         // Recusou no GitHub: volta para o /new avisando.
