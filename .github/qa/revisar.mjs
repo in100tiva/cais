@@ -191,6 +191,11 @@ async function postarReview(corpo, veredito, sha) {
   await gh(`/repos/${REPO}/pulls/${PR}/reviews`, { method: 'POST', body: { event, body: corpo, commit_id: sha } });
 }
 
+// O teto vale também para a leitura do corpo: cortar no meio dela é demora, não JSON inválido.
+const TETO_MS = 600_000;
+const estourou = (e) => e?.name === 'TimeoutError';
+const demorou = (modelo) => retentavel(new Error(`${modelo}: passou de ${TETO_MS / 60_000} min sem responder`));
+
 async function chamarOpenRouter(modelo, mensagens) {
   let resp;
   try {
@@ -205,11 +210,15 @@ async function chamarOpenRouter(modelo, mensagens) {
         // cortam a resposta; com 12 mil a revisão sai em ~70 s e ainda acha o grave.
         reasoning: { max_tokens: 12000 },
         response_format: { type: 'json_object' },
-        provider: { data_collection: 'deny', zdr: true },
+        // Medido em 08/12/2026 com o diff do PR #38: Cohere raciocina em loop (> 9 min ou corta em 64 mil
+        // tokens) e Morph devolve JSON inválido; os outros 7 provedores do DeepSeek respondem em 86-243 s.
+        provider: { data_collection: 'deny', zdr: true, ignore: ['cohere', 'morph'] },
       }),
-      signal: AbortSignal.timeout(300_000),
+      // 10 min: num diff de ~500 linhas, o DeepSeek no provedor Cohere levou ~6 min (08/12/2026).
+      signal: AbortSignal.timeout(TETO_MS),
     });
   } catch (e) {
+    if (estourou(e)) throw demorou(modelo);
     throw retentavel(new Error(`erro de rede com ${modelo}: ${e.message}`));
   }
   if (resp.status === 429 || resp.status >= 500) throw retentavel(new Error(`${modelo}: HTTP ${resp.status}`));
@@ -218,7 +227,8 @@ async function chamarOpenRouter(modelo, mensagens) {
   let dados;
   try {
     dados = await resp.json();
-  } catch {
+  } catch (e) {
+    if (estourou(e)) throw demorou(modelo);
     throw retentavel(new Error(`${modelo}: resposta não é JSON`));
   }
   if (dados?.model !== modelo) throw new Error(`modelo trocado: pedi ${modelo}, veio ${dados?.model}`);
@@ -340,7 +350,12 @@ async function main() {
   } catch (e) {
     const curta = String(e.message).split('\n')[0].slice(0, 100);
     console.error(`QA falhou: ${curta}`);
-    if (sha) await status(sha, 'error', `Falha no QA: ${curta}`).catch((e2) => console.error(`status de erro não gravado: ${e2.message}`));
+    if (sha) {
+      await status(sha, 'error', `Falha no QA: ${curta}`).catch((e2) => console.error(`status de erro não gravado: ${e2.message}`));
+      // Sem o comentário, o PR fica só com o status vermelho e ninguém vê que ele não foi revisado.
+      const corpo = `<!-- qa-revisao -->\n## QA — ⚠️ não concluído\n\nO commit \`${sha.slice(0, 7)}\` **não foi revisado**: ${curta}.\n\nRode de novo em ${process.env.RUN_URL} (Re-run jobs).`;
+      await postarComentario(corpo).catch((e2) => console.error(`comentário de erro não publicado: ${e2.message}`));
+    }
     process.exitCode = 1;
   }
 }
