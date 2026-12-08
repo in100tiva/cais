@@ -583,9 +583,8 @@ const MIGRATIONS: &[&str] = &[
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (user_id, github_app_id)
      );",
-    // 10: cada repo usa a instalação da conta dona dele (descoberta pelo JWT do App no deploy e
-    // conferida contra o GitHub de quem importa); a instalação única da instância deixa de existir.
-    "ALTER TABLE github_apps DROP COLUMN installation_id;",
+    // Próxima: DROP COLUMN github_apps.installation_id, sem uso desde a instalação por repo. Fica para
+    // o deploy seguinte (duas fases) para o binário anterior ainda subir num rollback.
 ];
 
 #[derive(Debug, Clone, Serialize)]

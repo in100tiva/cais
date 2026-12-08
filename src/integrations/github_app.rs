@@ -352,10 +352,15 @@ pub async fn user_can_read_repo(token: &str, repo: &str, api_base: Option<&str>)
         .send()
         .await
         .map_err(|e| format!("erro GitHub API em /repos/{repo}: {e}"))?;
+    // Repo privado fora do alcance do token é 404. O 403 é rate limit ou SAML da org: erro, com o motivo.
     match resp.status().as_u16() {
         200 => Ok(true),
-        403 | 404 => Ok(false),
-        s => Err(format!("GitHub respondeu HTTP {s} em /repos/{repo}")),
+        404 => Ok(false),
+        s => {
+            let motivo =
+                resp.json::<serde_json::Value>().await.ok().and_then(|v| v["message"].as_str().map(String::from));
+            Err(format!("GitHub respondeu HTTP {s} em /repos/{repo}: {}", motivo.unwrap_or_default()))
+        }
     }
 }
 
