@@ -18,9 +18,26 @@ export interface RepoInfo {
 
 const ATRASO_BUSCA_MS = 300;
 
-interface Erro {
-  message: string;
-  installUrl: string | null;
+/** GitHub de quem está logado (`GET .../me`). */
+type Conexao =
+  | { connected: false }
+  | {
+      connected: true;
+      login: string;
+      installations: { id: number; account_login: string; account_type: string }[];
+      install_url: string;
+    };
+
+/** Volta do GitHub: `/new?github=connected|denied|error`. Lê uma vez e limpa a URL. */
+function lerRetornoGithub(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const retorno = params.get("github");
+  if (retorno !== null) {
+    params.delete("github");
+    const q = params.toString();
+    window.history.replaceState(window.history.state, "", window.location.pathname + (q ? `?${q}` : ""));
+  }
+  return retorno;
 }
 
 interface Props {
@@ -41,9 +58,37 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
   const [busca, setBusca] = useState("");
   const [repos, setRepos] = useState<RepoInfo[]>([]);
   const [carregando, setCarregando] = useState(false);
-  const [erro, setErro] = useState<Erro | null>(null);
+  const [erro, setErro] = useState<string | null>(null);
   const [ativo, setAtivo] = useState(0);
+  const [conexao, setConexao] = useState<Conexao | null>(null);
+  const [conectando, setConectando] = useState(false);
+  const [retorno] = useState(lerRetornoGithub);
   const appId = app?.id ?? null;
+  const temConta = conexao?.connected === true && conexao.installations.length > 0;
+
+  useEffect(() => {
+    if (appId === null) return;
+    const controller = new AbortController();
+    setConexao(null);
+    apiFetch<Conexao>(`/api/integrations/github/${appId}/me`, { signal: controller.signal })
+      .then(setConexao)
+      .catch((e: unknown) => {
+        if (!controller.signal.aborted) setErro(mensagem(e));
+      });
+    return () => controller.abort();
+  }, [appId]);
+
+  // O state do OAuth fica preso a um cookie desta aba: o GitHub tem de abrir aqui mesmo, não em outra aba.
+  const conectar = () => {
+    if (appId === null) return;
+    setConectando(true);
+    apiFetch<{ authorize_url: string }>(`/api/integrations/github/${appId}/connect`)
+      .then((r) => window.location.assign(r.authorize_url))
+      .catch((e: unknown) => {
+        setConectando(false);
+        setErro(mensagem(e));
+      });
+  };
 
   useEffect(() => {
     const timer = setTimeout(() => setBusca(query.trim()), ATRASO_BUSCA_MS);
@@ -51,7 +96,7 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
   }, [query]);
 
   useEffect(() => {
-    if (appId === null) return;
+    if (appId === null || !temConta) return;
     const controller = new AbortController();
     setCarregando(true);
     setErro(null);
@@ -64,15 +109,19 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
       })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
-        const installUrl = e instanceof ApiHttpError ? e.payload?.install_url : undefined;
         setRepos([]);
-        setErro({ message: mensagem(e), installUrl: typeof installUrl === "string" ? installUrl : null });
+        // 409 `connect`: o GitHub da pessoa caiu (revogado ou vencido) desde que a tela abriu.
+        if (e instanceof ApiHttpError && e.status === 409 && e.payload?.connect === true) {
+          setConexao({ connected: false });
+          return;
+        }
+        setErro(mensagem(e));
       })
       .finally(() => {
         if (!controller.signal.aborted) setCarregando(false);
       });
     return () => controller.abort();
-  }, [appId, busca]);
+  }, [appId, busca, temConta]);
 
   if (appsLoading) return <p class="muted">{t("import.search.loading")}</p>;
   if (appsError) return <div class="notice notice-err">{t("import.search.error", { error: appsError })}</div>;
@@ -84,6 +133,64 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
           <button type="button" class="btn btn-primary btn-sm" onClick={onConnect}>
             {t("import.search.noAppCta")}
           </button>
+        </div>
+      </div>
+    );
+  }
+
+  const avisoRetorno =
+    retorno === "denied" || retorno === "error" ? (
+      <div class="notice notice-warn">{t(retorno === "denied" ? "import.github.denied" : "import.github.error")}</div>
+    ) : null;
+  const avisoErro = erro && <div class="notice notice-err">{t("import.search.error", { error: erro })}</div>;
+
+  if (conexao === null) {
+    return (
+      <div class="stack">
+        {avisoErro ?? <p class="muted">{t("import.search.loading")}</p>}
+      </div>
+    );
+  }
+  if (!conexao.connected) {
+    return (
+      <div class="stack">
+        {avisoRetorno}
+        {avisoErro}
+        <p class="muted">{t("import.github.connectDesc")}</p>
+        <div>
+          <button type="button" class="btn btn-primary btn-sm" onClick={conectar} disabled={conectando}>
+            {t("import.github.connect")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const contas = (
+    <div class="row-between" style={{ flexWrap: "wrap", gap: "8px" }}>
+      <div class="row" style={{ flexWrap: "wrap", gap: "6px" }}>
+        <span>{t("import.github.connectedAs", { login: conexao.login })}</span>
+        {conexao.installations.map((i) => (
+          <StatusBadge key={i.id} tone="neutral" label={i.account_login} />
+        ))}
+      </div>
+      <a class="btn btn-sm" href={conexao.install_url}>
+        {t("import.github.addAccount")}
+      </a>
+    </div>
+  );
+
+  if (!temConta) {
+    return (
+      <div class="stack">
+        {contas}
+        <div class="notice notice-warn stack">
+          <span>{t("import.search.install")}</span>
+          <div>
+            <a class="btn btn-sm btn-primary" href={conexao.install_url}>
+              {t("import.search.installCta")}
+            </a>
+          </div>
         </div>
       </div>
     );
@@ -108,6 +215,7 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
 
   return (
     <div class="stack">
+      {contas}
       <div class="field">
         <label class="field-label" for="import-repo-search">
           {t("import.search.label")}
@@ -124,19 +232,7 @@ export function ImportSearchStep({ app, appsLoading, appsError, onSelect, onConn
         />
       </div>
 
-      {erro &&
-        (erro.installUrl ? (
-          <div class="notice notice-warn stack">
-            <span>{t("import.search.install")}</span>
-            <div>
-              <a class="btn btn-sm" href={erro.installUrl} target="_blank" rel="noopener noreferrer">
-                {t("import.search.installCta")}
-              </a>
-            </div>
-          </div>
-        ) : (
-          <div class="notice notice-err">{t("import.search.error", { error: erro.message })}</div>
-        ))}
+      {avisoErro}
 
       {carregando ? (
         <p class="muted">{t("import.search.loading")}</p>
