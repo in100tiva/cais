@@ -23,7 +23,7 @@ use crate::scheduler;
 use crate::secrets::{ProviderKind, build_provider};
 use crate::templates::{self, TemplateParams};
 use crate::totp;
-use crate::vault::{SecretScrubber, SecretString};
+use crate::vault::SecretScrubber;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, FromRef, OriginalUri, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -870,25 +870,12 @@ async fn github_hook(State(state): State<ApiState>, req: Request) -> Response {
     if global_secret.is_none() && gh_apps.is_empty() {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "webhook não configurado");
     }
-    let mut verified = global_secret.as_deref().is_some_and(|s| hook::verify_signature(s.as_bytes(), &body, sig));
-    let mut matched_gh_id = None;
-    if !verified {
-        for g in &gh_apps {
-            if !g.webhook_secret.is_empty() && hook::verify_signature(g.webhook_secret.as_bytes(), &body, sig) {
-                verified = true;
-                matched_gh_id = Some((g.id, g.installation_id));
-                break;
-            }
-        }
-    }
+    let verified = global_secret.as_deref().is_some_and(|s| hook::verify_signature(s.as_bytes(), &body, sig))
+        || gh_apps
+            .iter()
+            .any(|g| !g.webhook_secret.is_empty() && hook::verify_signature(g.webhook_secret.as_bytes(), &body, sig));
     if !verified {
         return plain(StatusCode::UNAUTHORIZED, "assinatura inválida");
-    }
-    if let Some((gh_id, None)) = matched_gh_id
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
-        && let Some(inst_id) = val.get("installation").and_then(|v| v.get("id")).and_then(|v| v.as_i64())
-    {
-        let _ = ctx.db.update_github_app_installation(gh_id, inst_id);
     }
 
     let (repo, branch, sha, default_branch) = match hook::parse_event(header("x-github-event"), &body) {
@@ -1131,11 +1118,46 @@ async fn handle_pr_webhook(
     (StatusCode::ACCEPTED, Json(json!({ "previews": queued }))).into_response()
 }
 
+/// Repo que o app passa a puxar pelo GitHub App: confere ANTES de gravar que o App está instalado na
+/// conta dona e que quem importa enxerga o repo no GitHub dela. Sem isso, saber o nome de um repo de
+/// outra pessoa bastaria para publicá-lo (e marcar os commits dela).
+async fn check_github_repo_access(
+    state: &ApiState,
+    principal: Option<&Principal>,
+    gh_id: i64,
+    git_url: &str,
+    api_base: Option<&str>,
+) -> Result<(), ApiError> {
+    let gh = state.ctx.db.github_app(gh_id)?.ok_or_else(|| not_found("GitHub App"))?;
+    let repo = hook::repo_of_git_url(git_url)
+        .ok_or_else(|| bad("com github_app_id, git_url precisa ser https://github.com/dono/repo".into()))?;
+    let Some(inst) =
+        github_app::repo_installation_id(gh.app_id, &gh.pem, &repo, api_base).await.map_err(github_bad_gateway)?
+    else {
+        let msg = format!("o GitHub App não está instalado na conta dona de {repo}");
+        return Err(ApiError(StatusCode::CONFLICT, msg));
+    };
+    // Token de admin de emergência não tem GitHub próprio: basta o App estar instalado no repo.
+    let Some(user_id) = principal.and_then(|p| p.user.as_ref()).map(|u| u.id) else { return Ok(()) };
+    let Some((token, _)) = github_user_access(state, user_id, &gh, api_base).await? else {
+        return Err(ApiError(StatusCode::CONFLICT, "conecte o seu GitHub antes de importar".into()));
+    };
+    let insts = github_app::list_user_installations(&token, api_base).await.map_err(github_bad_gateway)?;
+    let readable = insts.iter().any(|i| i.id == inst)
+        && github_app::user_can_read_repo(&token, &repo, api_base).await.map_err(github_bad_gateway)?;
+    if !readable {
+        return Err(ApiError(StatusCode::FORBIDDEN, format!("{repo} não está entre os seus repositórios no GitHub")));
+    }
+    Ok(())
+}
+
 async fn upsert_app(
-    State(ctx): State<Ctx>,
+    State(state): State<ApiState>,
     principal: Option<Extension<Principal>>,
+    Query(qs): Query<GithubApiBaseQuery>,
     Json(input): Json<AppInput>,
 ) -> Result<Json<AppView>, ApiError> {
+    let ctx = &state.ctx;
     let has_inline_compose = matches!(&input.compose_yaml, PatchField::Value(y) if !y.trim().is_empty())
         || matches!(&input.build_pack, PatchField::Value(bp) if bp == "compose");
     let (kind, source) = match (&input.image, &input.git_url) {
@@ -1144,6 +1166,18 @@ async fn upsert_app(
         (None, None) if has_inline_compose => ("compose", "compose"),
         _ => return Err(bad("informe exatamente um entre image e git_url (ou compose_yaml)".into())),
     };
+    if kind == "git" {
+        let existing = ctx.db.apps()?.into_iter().find(|a| a.name == input.name);
+        let gh = crate::db::resolve_opt(input.github_app_id, existing.as_ref().and_then(|a| a.github_app_id));
+        let unchanged = existing.as_ref().is_some_and(|a| a.github_app_id == gh && a.source == source);
+        if let Some(gh_id) = gh
+            && !unchanged
+        {
+            let api_base = github_api_base_override(qs.api_base.as_deref())?;
+            let p = principal.as_ref().map(|Extension(p)| p);
+            check_github_repo_access(&state, p, gh_id, source, api_base.as_deref()).await?;
+        }
+    }
     let wp_slice = input.watch_paths.as_deref();
     let patch = AppPatch {
         name: Some(&input.name),
@@ -1196,11 +1230,13 @@ async fn upsert_app(
 }
 
 async fn patch_app(
-    State(ctx): State<Ctx>,
+    State(state): State<ApiState>,
     principal: Option<Extension<Principal>>,
     Path(id): Path<i64>,
+    Query(qs): Query<GithubApiBaseQuery>,
     Json(input): Json<AppPatchInput>,
 ) -> Result<Json<AppView>, ApiError> {
+    let ctx = &state.ctx;
     let has_inline_compose = matches!(&input.compose_yaml, PatchField::Value(y) if !y.trim().is_empty());
     let (source_kind, source) = match (&input.image, &input.git_url) {
         (Some(image), None) => (Some("image"), Some(image.as_str())),
@@ -1209,6 +1245,18 @@ async fn patch_app(
         (None, None) => (None, None),
         (Some(_), Some(_)) => return Err(bad("informe no máximo um entre image e git_url".into())),
     };
+    let existing = ctx.db.app(id)?.ok_or_else(|| not_found("app"))?;
+    let gh = crate::db::resolve_opt(input.github_app_id, existing.github_app_id);
+    let (new_kind, new_source) =
+        (source_kind.unwrap_or(existing.source_kind.as_str()), source.unwrap_or(existing.source.as_str()));
+    if new_kind == "git"
+        && let Some(gh_id) = gh
+        && (gh != existing.github_app_id || new_source != existing.source)
+    {
+        let api_base = github_api_base_override(qs.api_base.as_deref())?;
+        let p = principal.as_ref().map(|Extension(p)| p);
+        check_github_repo_access(&state, p, gh_id, new_source, api_base.as_deref()).await?;
+    }
     let wp_slice = input.watch_paths.as_deref();
     let patch = AppPatch {
         name: input.name.as_deref(),
@@ -4762,7 +4810,6 @@ struct GhCallbackQuery {
     code: Option<String>,
     #[serde(default)]
     state: String,
-    installation_id: Option<i64>,
     error: Option<String>,
     #[serde(default)]
     api_base: Option<String>,
@@ -4817,7 +4864,6 @@ async fn github_callback(
         &creds.client_id,
         &creds.client_secret,
         &creds.html_url,
-        q.installation_id,
     ) {
         Ok(row) => row,
         Err(e) => return ApiError::from(e).into_response(),
@@ -5037,7 +5083,6 @@ struct GithubAppView {
     slug: String,
     name: String,
     html_url: String,
-    installation_id: Option<i64>,
     has_client_secret: bool,
     created_at: String,
 }
@@ -5053,7 +5098,6 @@ async fn list_github_apps(State(ctx): State<Ctx>) -> Result<Json<Vec<GithubAppVi
             slug: g.slug,
             name: g.name,
             html_url: g.html_url,
-            installation_id: g.installation_id,
             has_client_secret: !g.client_secret.is_empty(),
             created_at: g.created_at,
         })
@@ -5112,47 +5156,50 @@ fn github_api_base_override(raw: Option<&str>) -> Result<Option<String>, ApiErro
     Err(bad("api_base não é aceito fora de teste".into()))
 }
 
-/// Carrega a App do GitHub e o id da instalação; sem instalação responde 409 com o link de instalação.
-fn github_installation(ctx: &Ctx, id: i64) -> Result<(GithubAppRow, i64), Box<Response>> {
-    let gh = ctx
-        .db
-        .github_app(id)
-        .map_err(|e| Box::new(ApiError::from(e).into_response()))?
-        .ok_or_else(|| Box::new(not_found("GitHub App").into_response()))?;
-    let Some(inst) = gh.installation_id else {
-        let install_url = format!("{}/installations/new", gh.html_url.trim_end_matches('/'));
-        let body = json!({
-            "error": "instale o GitHub App em uma conta antes de importar",
-            "install_url": install_url,
-        });
-        return Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()));
-    };
-    Ok((gh, inst))
-}
-
 fn github_bad_gateway(e: String) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, e)
 }
 
-async fn github_token(gh: &GithubAppRow, inst: i64, api_base: Option<&str>) -> Result<SecretString, ApiError> {
-    let (token, _expires_at) =
-        github_app::create_installation_token(gh.app_id, &gh.pem, inst, api_base).await.map_err(github_bad_gateway)?;
-    Ok(token)
+/// Token GitHub de quem está logado. Sem conexão: 409 `{connect: true}`, para a tela oferecer o botão.
+async fn github_user_token_or_409(
+    state: &ApiState,
+    p: &Principal,
+    id: i64,
+    api_base: Option<&str>,
+) -> Result<Result<String, Response>, ApiError> {
+    let user_id = principal_user_id(p)?;
+    let gh = state.ctx.db.github_app(id)?.ok_or_else(|| not_found("GitHub App"))?;
+    Ok(match github_user_access(state, user_id, &gh, api_base).await? {
+        Some((token, _)) => Ok(token),
+        None => Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "conecte o seu GitHub para continuar", "connect": true })),
+        )
+            .into_response()),
+    })
 }
 
+/// Repos da pessoa: só os das contas/orgs dela onde o App está instalado, o push mais recente primeiro.
 async fn github_repos(
-    State(ctx): State<Ctx>,
+    State(state): State<ApiState>,
+    Extension(p): Extension<Principal>,
     Path(id): Path<i64>,
     Query(qs): Query<GithubReposQuery>,
 ) -> Result<Response, ApiError> {
-    let (gh, inst) = match github_installation(&ctx, id) {
-        Ok(v) => v,
-        Err(resp) => return Ok(*resp),
-    };
     let api_base = github_api_base_override(qs.api_base.as_deref())?;
-    let token = github_token(&gh, inst, api_base.as_deref()).await?;
-    let repos =
-        github_app::list_installation_repos(token.expose(), api_base.as_deref()).await.map_err(github_bad_gateway)?;
+    let token = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
+        Ok(t) => t,
+        Err(resp) => return Ok(resp),
+    };
+    let mut repos = Vec::new();
+    for inst in github_app::list_user_installations(&token, api_base.as_deref()).await.map_err(github_bad_gateway)? {
+        repos.extend(
+            github_app::list_user_installation_repos(&token, inst.id, api_base.as_deref())
+                .await
+                .map_err(github_bad_gateway)?,
+        );
+    }
+    repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
     let needle = qs.q.unwrap_or_default().trim().to_lowercase();
     let list: Vec<github_app::RepoInfo> =
         repos.into_iter().filter(|r| needle.is_empty() || r.full_name.to_lowercase().contains(&needle)).collect();
@@ -5160,7 +5207,8 @@ async fn github_repos(
 }
 
 async fn github_branches(
-    State(ctx): State<Ctx>,
+    State(state): State<ApiState>,
+    Extension(p): Extension<Principal>,
     Path(id): Path<i64>,
     Query(qs): Query<GithubBranchesQuery>,
 ) -> Result<Response, ApiError> {
@@ -5168,19 +5216,18 @@ async fn github_branches(
     if !github_app::is_valid_full_name(&repo) {
         return Err(bad("repo deve estar no formato owner/nome".into()));
     }
-    let (gh, inst) = match github_installation(&ctx, id) {
-        Ok(v) => v,
-        Err(resp) => return Ok(*resp),
-    };
     let api_base = github_api_base_override(qs.api_base.as_deref())?;
-    let token = github_token(&gh, inst, api_base.as_deref()).await?;
-    let branches =
-        github_app::list_branches(token.expose(), &repo, api_base.as_deref()).await.map_err(github_bad_gateway)?;
+    let token = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
+        Ok(t) => t,
+        Err(resp) => return Ok(resp),
+    };
+    let branches = github_app::list_branches(&token, &repo, api_base.as_deref()).await.map_err(github_bad_gateway)?;
     Ok(Json(branches).into_response())
 }
 
 async fn github_detect(
-    State(ctx): State<Ctx>,
+    State(state): State<ApiState>,
+    Extension(p): Extension<Principal>,
     Path(id): Path<i64>,
     Query(qs): Query<GithubApiBaseQuery>,
     Json(input): Json<GithubDetectInput>,
@@ -5190,28 +5237,20 @@ async fn github_detect(
     }
     crate::gitfetch::validate_ref_name(&input.git_ref).map_err(bad)?;
     let root = safe_subpath(input.root_dir.as_deref().unwrap_or("")).map_err(bad)?;
-    let (gh, inst) = match github_installation(&ctx, id) {
-        Ok(v) => v,
-        Err(resp) => return Ok(*resp),
-    };
     let api_base = github_api_base_override(qs.api_base.as_deref())?;
-    let token = github_token(&gh, inst, api_base.as_deref()).await?;
-    let entries = github_app::list_dir(token.expose(), &input.repo, &input.git_ref, &root, api_base.as_deref())
+    let token = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
+        Ok(t) => t,
+        Err(resp) => return Ok(resp),
+    };
+    let entries = github_app::list_dir(&token, &input.repo, &input.git_ref, &root, api_base.as_deref())
         .await
         .map_err(github_bad_gateway)?;
     if entries.iter().any(|e| e.kind == "file" && e.name == "Dockerfile") {
         return Ok(Json(json!({ "kind": "dockerfile", "port": null, "notes": [] })).into_response());
     }
-    let read = github_app::fetch_probe_files(
-        token.expose(),
-        &input.repo,
-        &input.git_ref,
-        &root,
-        &entries,
-        api_base.as_deref(),
-    )
-    .await
-    .map_err(github_bad_gateway)?;
+    let read = github_app::fetch_probe_files(&token, &input.repo, &input.git_ref, &root, &entries, api_base.as_deref())
+        .await
+        .map_err(github_bad_gateway)?;
     let plan = detect_with_opts(&|name: &str| read.get(name).cloned(), "detect", &DetectOpts::default())
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(Json(json!({ "kind": plan.kind, "port": plan.port, "notes": plan.notes })).into_response())
@@ -7552,13 +7591,15 @@ GlvqZdKBzKerbVBRqaVezOeV
                 "secret_namespace": "app/prod",
                 "secret_mode": "zero_exposure",
                 "cf_zone_id": "z1",
-                "github_app_id": gh_db_id,
                 "pr_previews_enabled": true
             })),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{app_v}");
         let app_id = app_v["id"].as_i64().unwrap();
+        // O PEM daqui é falso: liga o App direto no banco (o import, que confere a instalação, tem teste próprio).
+        let liga_gh = crate::db::AppPatch { github_app_id: PatchField::Value(gh_db_id), ..Default::default() };
+        ctx.db.patch_app_checked(app_id, &liga_gh, |_| Ok(())).unwrap();
 
         let (s, sync_v) =
             req_json(addr, "POST", &format!("/api/apps/{app_id}/secrets/sync"), Some(ADMIN_TOKEN), None).await;
@@ -8431,7 +8472,6 @@ GlvqZdKBzKerbVBRqaVezOeV
                 "Iv1.cid",
                 "cs",
                 "https://github.com/apps/cais-t",
-                None,
             )
             .unwrap();
         let u = ctx.db.create_user_invited("dev@cais.local", "Dev", "developer", "active", None).unwrap();
@@ -8896,17 +8936,27 @@ GlvqZdKBzKerbVBRqaVezOeV
         async fn handle(req: Request) -> Response {
             let path = req.uri().path().strip_prefix("/gh").unwrap_or("").to_string();
             let query = req.uri().query().unwrap_or("").to_string();
-            if req.method() == axum::http::Method::POST && path == "/app/installations/7/access_tokens" {
-                let body = json!({ "token": "ghs_mock", "expires_at": "2030-01-01T00:00:00Z" });
-                return (StatusCode::CREATED, Json(body)).into_response();
-            }
             let bearer = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
-            if bearer != "Bearer ghs_mock" {
+            // JWT do App: em que conta o App está instalado (acme = 7, other = 99, resto = não instalado).
+            if let Some(repo) = path.strip_prefix("/repos/").and_then(|r| r.strip_suffix("/installation")) {
+                if !bearer.starts_with("Bearer ey") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "JWT" }))).into_response();
+                }
+                return match repo.split('/').next() {
+                    Some("acme") => Json(json!({ "id": 7 })).into_response(),
+                    Some("other") => Json(json!({ "id": 99 })).into_response(),
+                    _ => (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response(),
+                };
+            }
+            // Token de usuário: o octo só enxerga a instalação 7 (acme), e nela não lê acme/hidden.
+            if bearer != "Bearer ghu_mock" {
                 return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
             }
             let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
             let body = match path.as_str() {
-                "/installation/repositories" => {
+                "/user/installations" => Some(json!({ "total_count": 1,
+                    "installations": [{ "id": 7, "account": { "login": "acme", "type": "Organization" } }] })),
+                "/user/installations/7/repositories" => {
                     let page = query.split('&').find_map(|kv| kv.strip_prefix("page=")).unwrap_or("1");
                     let repos = if page == "1" {
                         (0..100)
@@ -8921,6 +8971,7 @@ GlvqZdKBzKerbVBRqaVezOeV
                     };
                     Some(json!({ "total_count": 103, "repositories": repos }))
                 }
+                "/repos/acme/docker-app" => Some(json!({ "default_branch": "main" })),
                 "/repos/acme/next-app" => Some(json!({ "default_branch": "main" })),
                 "/repos/acme/next-app/branches" => Some(json!([
                     { "name": "feature-x", "protected": false },
@@ -8956,49 +9007,58 @@ GlvqZdKBzKerbVBRqaVezOeV
         addr
     }
 
+    /// GitHub App de teste + um developer logado; `conectado` grava o GitHub dele (token `ghu_mock`).
+    fn gh_app_e_dev(ctx: &Ctx, email: &str, conectado: bool) -> (i64, String) {
+        let gh = match ctx.db.github_apps().unwrap().into_iter().next() {
+            Some(g) => g,
+            None => ctx
+                .db
+                .create_github_app(
+                    1,
+                    "cais-test",
+                    "Cais Test",
+                    TEST_PKCS8_PEM,
+                    "whsec",
+                    "cid",
+                    "csec",
+                    "https://github.com/apps/cais-test",
+                )
+                .unwrap(),
+        };
+        let u = ctx.db.create_user_invited(email, "Dev", "developer", "active", None).unwrap();
+        let dev = format!("cais_sess_test_{}", u.id);
+        ctx.db.create_session(u.id, &token_hash(&dev), now_unix_secs() + 86_400).unwrap();
+        if conectado {
+            let exp = Some(now_unix_secs() + 3600);
+            ctx.db.upsert_github_user_token(u.id, gh.id, "octo", "ghu_mock", exp, "ghr_mock", None).unwrap();
+        }
+        (gh.id, dev)
+    }
+
     #[tokio::test]
     async fn github_import_repos_e_branches() {
         let (addr, ctx, _shutdown) = spawn_api().await;
         let mock = spawn_github_mock().await;
         let api = format!("http://{mock}/gh");
-        let gh = ctx
-            .db
-            .create_github_app(
-                1,
-                "cais-test",
-                "Cais Test",
-                TEST_PKCS8_PEM,
-                "whsec",
-                "cid",
-                "csec",
-                "https://github.com/apps/cais-test",
-                Some(7),
-            )
-            .unwrap();
-        let base = format!("/api/integrations/github/{}", gh.id);
+        let (gh, dev) = gh_app_e_dev(&ctx, "dev@cais.local", true);
+        let base = format!("/api/integrations/github/{gh}");
 
-        // Duas páginas (100 + 3) ordenadas por pushed_at desc; q ignora caixa.
-        let (s, all) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(ADMIN_TOKEN), None).await;
+        // Duas páginas (100 + 3) da instalação da pessoa, push mais recente primeiro; q ignora caixa.
+        let (s, all) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(&dev), None).await;
         assert_eq!(s, StatusCode::OK, "{all}");
         let list = all.as_array().unwrap();
         assert_eq!(list.len(), 103);
         assert_eq!(list[0]["full_name"], "acme/docker-app");
         assert_eq!(list[0]["owner"], "acme");
-        let (s, one) =
-            req_json(addr, "GET", &format!("{base}/repos?q=DOCKER&api_base={api}"), Some(ADMIN_TOKEN), None).await;
+        let (s, one) = req_json(addr, "GET", &format!("{base}/repos?q=DOCKER&api_base={api}"), Some(&dev), None).await;
         assert_eq!(s, StatusCode::OK, "{one}");
         assert_eq!(one.as_array().unwrap().len(), 1);
         assert_eq!(one[0]["full_name"], "acme/docker-app");
 
         // Default primeiro, mesmo quando o GitHub lista outra branch antes.
-        let (s, br) = req_json(
-            addr,
-            "GET",
-            &format!("{base}/branches?repo=acme/next-app&api_base={api}"),
-            Some(ADMIN_TOKEN),
-            None,
-        )
-        .await;
+        let (s, br) =
+            req_json(addr, "GET", &format!("{base}/branches?repo=acme/next-app&api_base={api}"), Some(&dev), None)
+                .await;
         assert_eq!(s, StatusCode::OK, "{br}");
         assert_eq!(br[0]["name"], "main");
         assert_eq!(br[0]["protected"], true);
@@ -9010,104 +9070,100 @@ GlvqZdKBzKerbVBRqaVezOeV
         let (addr, ctx, _shutdown) = spawn_api().await;
         let mock = spawn_github_mock().await;
         let api = format!("http://{mock}/gh");
-        let gh = ctx
-            .db
-            .create_github_app(
-                1,
-                "cais-test",
-                "Cais Test",
-                TEST_PKCS8_PEM,
-                "whsec",
-                "cid",
-                "csec",
-                "https://github.com/apps/cais-test",
-                Some(7),
-            )
-            .unwrap();
-        let path = format!("/api/integrations/github/{}/detect?api_base={api}", gh.id);
+        // Developer: o rbac libera o POST detect (só lê o repo da própria pessoa).
+        let (gh, dev) = gh_app_e_dev(&ctx, "dev@cais.local", true);
+        let path = format!("/api/integrations/github/{gh}/detect?api_base={api}");
         let body = |repo: &str| Some(json!({ "repo": repo, "ref": "main" }));
 
-        let (s, d) = req_json(addr, "POST", &path, Some(ADMIN_TOKEN), body("acme/docker-app")).await;
+        let (s, d) = req_json(addr, "POST", &path, Some(&dev), body("acme/docker-app")).await;
         assert_eq!(s, StatusCode::OK, "{d}");
         assert_eq!(d["kind"], "dockerfile");
         assert!(d["port"].is_null());
 
-        let (s, d) = req_json(addr, "POST", &path, Some(ADMIN_TOKEN), body("acme/next-app")).await;
+        let (s, d) = req_json(addr, "POST", &path, Some(&dev), body("acme/next-app")).await;
         assert_eq!(s, StatusCode::OK, "{d}");
         assert_eq!(d["kind"], "next");
         assert_eq!(d["port"], 3000);
 
         // Sem next, vite nem start: a detecção não tem stack e responde 422.
-        let (s, d) = req_json(addr, "POST", &path, Some(ADMIN_TOKEN), body("acme/express-app")).await;
+        let (s, d) = req_json(addr, "POST", &path, Some(&dev), body("acme/express-app")).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{d}");
         assert!(d["error"].is_string());
     }
 
     #[tokio::test]
-    async fn github_import_409_400_e_502() {
+    async fn github_import_pede_conexao_valida_entrada_e_502() {
         let (addr, ctx, _shutdown) = spawn_api().await;
         let mock = spawn_github_mock().await;
         let api = format!("http://{mock}/gh");
+        let (gh, dev) = gh_app_e_dev(&ctx, "dev@cais.local", true);
+        let (_, sem_gh) = gh_app_e_dev(&ctx, "novo@cais.local", false);
+        let base = format!("/api/integrations/github/{gh}");
 
-        // Sem installation_id: 409 com o link de instalação.
-        let sem = ctx
-            .db
-            .create_github_app(
-                2,
-                "cais-sem",
-                "Cais Sem",
-                TEST_PKCS8_PEM,
-                "whsec",
-                "cid",
-                "csec",
-                "https://github.com/apps/cais-test",
-                None,
-            )
-            .unwrap();
-        let (s, d) =
-            req_json(addr, "GET", &format!("/api/integrations/github/{}/repos", sem.id), Some(ADMIN_TOKEN), None).await;
-        assert_eq!(s, StatusCode::CONFLICT, "{d}");
-        assert_eq!(d["install_url"], "https://github.com/apps/cais-test/installations/new");
-
-        let com = ctx
-            .db
-            .create_github_app(
-                1,
-                "cais-test",
-                "Cais Test",
-                TEST_PKCS8_PEM,
-                "whsec",
-                "cid",
-                "csec",
-                "https://github.com/apps/cais-test",
-                Some(7),
-            )
-            .unwrap();
-        let base = format!("/api/integrations/github/{}", com.id);
+        // Token de admin de emergência não tem GitHub próprio: 400.
+        let (s, d) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(ADMIN_TOKEN), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{d}");
+        // Quem ainda não conectou: 409 com `connect`, para a tela oferecer o botão.
+        let (s, d) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(&sem_gh), None).await;
+        assert_eq!((s, d["connect"].as_bool()), (StatusCode::CONFLICT, Some(true)), "{d}");
 
         // Repo inválido: 400 antes de qualquer chamada ao GitHub.
         let (s, d) =
-            req_json(addr, "GET", &format!("{base}/branches?repo=acme/../x&api_base={api}"), Some(ADMIN_TOKEN), None)
-                .await;
+            req_json(addr, "GET", &format!("{base}/branches?repo=acme/../x&api_base={api}"), Some(&dev), None).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{d}");
 
         // root_dir com ".." também é 400.
         let body = json!({ "repo": "acme/next-app", "ref": "main", "root_dir": "../x" });
-        let (s, d) =
-            req_json(addr, "POST", &format!("{base}/detect?api_base={api}"), Some(ADMIN_TOKEN), Some(body)).await;
+        let (s, d) = req_json(addr, "POST", &format!("{base}/detect?api_base={api}"), Some(&dev), Some(body)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{d}");
 
         // GitHub responde 404: 502 com o status, sem token.
-        let (s, d) = req_json(
-            addr,
-            "GET",
-            &format!("{base}/branches?repo=acme/missing&api_base={api}"),
-            Some(ADMIN_TOKEN),
-            None,
-        )
-        .await;
+        let (s, d) =
+            req_json(addr, "GET", &format!("{base}/branches?repo=acme/missing&api_base={api}"), Some(&dev), None).await;
         assert_eq!(s, StatusCode::BAD_GATEWAY, "{d}");
         assert!(d["error"].as_str().unwrap().contains("GitHub respondeu HTTP 404"));
-        assert!(!d.to_string().contains("ghs_mock"));
+        assert!(!d.to_string().contains("ghu_mock"));
+    }
+
+    #[tokio::test]
+    async fn github_import_so_publica_repo_que_a_pessoa_enxerga() {
+        let (addr, ctx, _shutdown) = spawn_api().await;
+        let mock = spawn_github_mock().await;
+        let api = format!("http://{mock}/gh");
+        let (gh, dev) = gh_app_e_dev(&ctx, "dev@cais.local", true);
+        let (_, sem_gh) = gh_app_e_dev(&ctx, "novo@cais.local", false);
+        let apps = format!("/api/apps?api_base={api}");
+        let app = |name: &str, repo: &str| {
+            Some(json!({ "name": name, "git_url": format!("https://github.com/{repo}"), "port": 3000,
+                "github_app_id": gh }))
+        };
+
+        let (s, v) = req_json(addr, "POST", &apps, Some(&dev), app("meu", "acme/next-app")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+
+        // App instalado na conta de outra pessoa: saber o nome do repo não basta.
+        let (s, v) = req_json(addr, "POST", &apps, Some(&dev), app("alheio", "other/secret")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        // Mesma instalação, mas a pessoa não lê esse repo no GitHub.
+        let (s, v) = req_json(addr, "POST", &apps, Some(&dev), app("oculto", "acme/hidden")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        // App não instalado na conta dona: 409.
+        let (s, v) = req_json(addr, "POST", &apps, Some(&dev), app("solto", "nobody/x")).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        // Sem GitHub conectado: 409.
+        let (s, v) = req_json(addr, "POST", &apps, Some(&sem_gh), app("novo", "acme/next-app")).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(ctx.db.apps().unwrap().iter().all(|a| ["meu"].contains(&a.name.as_str())), "nada além de meu");
+
+        // Trocar o repo pelo PATCH passa pela mesma checagem e não grava nada.
+        let body = Some(json!({ "git_url": "https://github.com/other/secret" }));
+        let (s, v) = req_json(addr, "PATCH", &format!("/api/apps/{id}?api_base={api}"), Some(&dev), body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(ctx.db.app(id).unwrap().unwrap().source, "https://github.com/acme/next-app");
+
+        // Token de admin de emergência: basta o App estar instalado na conta dona.
+        let (s, v) = req_json(addr, "POST", &apps, Some(ADMIN_TOKEN), app("do-admin", "acme/docker-app")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
     }
 }
