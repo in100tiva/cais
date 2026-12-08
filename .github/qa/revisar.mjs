@@ -210,7 +210,9 @@ async function chamarOpenRouter(modelo, mensagens) {
         // cortam a resposta; com 12 mil a revisão sai em ~70 s e ainda acha o grave.
         reasoning: { max_tokens: 12000 },
         response_format: { type: 'json_object' },
-        provider: { data_collection: 'deny', zdr: true },
+        // Medido em 08/12/2026 com o diff do PR #38: Cohere raciocina em loop (> 9 min ou corta em 64 mil
+        // tokens) e Morph devolve JSON inválido; os outros 7 provedores do DeepSeek respondem em 86-243 s.
+        provider: { data_collection: 'deny', zdr: true, ignore: ['cohere', 'morph'] },
       }),
       // 10 min: num diff de ~500 linhas, o DeepSeek no provedor Cohere levou ~6 min (08/12/2026).
       signal: AbortSignal.timeout(TETO_MS),
