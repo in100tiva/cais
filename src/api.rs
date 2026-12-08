@@ -1142,13 +1142,26 @@ async fn check_github_repo_access(
     let Some((token, _)) = github_user_access(state, user_id, &gh, api_base).await? else {
         return Err(ApiError(StatusCode::CONFLICT, "conecte o seu GitHub antes de importar".into()));
     };
-    let insts = github_app::list_user_installations(&token, api_base).await.map_err(github_bad_gateway)?;
+    let user_err = |e| github_user_error(state, user_id, gh_id, e);
+    let insts = github_app::list_user_installations(&token, api_base).await.map_err(user_err)?;
     let readable = insts.iter().any(|i| i.id == inst)
-        && github_app::user_can_read_repo(&token, &repo, api_base).await.map_err(github_bad_gateway)?;
+        && github_app::user_can_read_repo(&token, &repo, api_base).await.map_err(user_err)?;
     if !readable {
         return Err(ApiError(StatusCode::FORBIDDEN, format!("{repo} não está entre os seus repositórios no GitHub")));
     }
     Ok(())
+}
+
+/// Dentro da transação: o par (GitHub App, repo) gravado é o que foi conferido antes dela. Um PATCH
+/// concorrente que trocou um dos dois no meio faz esta escrita falhar, em vez de ligar um repo não conferido.
+fn mesmo_repo_conferido(app: &App, conferido: Option<&(Option<i64>, String)>) -> Result<(), String> {
+    if app.source_kind != "git" || app.github_app_id.is_none() {
+        return Ok(());
+    }
+    match conferido {
+        Some((gh, src)) if *gh == app.github_app_id && *src == app.source => Ok(()),
+        _ => Err("o app mudou enquanto era salvo: confira e tente de novo".into()),
+    }
 }
 
 async fn upsert_app(
@@ -1166,6 +1179,7 @@ async fn upsert_app(
         (None, None) if has_inline_compose => ("compose", "compose"),
         _ => return Err(bad("informe exatamente um entre image e git_url (ou compose_yaml)".into())),
     };
+    let mut conferido = None;
     if kind == "git" {
         let existing = ctx.db.apps()?.into_iter().find(|a| a.name == input.name);
         let gh = crate::db::resolve_opt(input.github_app_id, existing.as_ref().and_then(|a| a.github_app_id));
@@ -1177,6 +1191,7 @@ async fn upsert_app(
             let p = principal.as_ref().map(|Extension(p)| p);
             check_github_repo_access(&state, p, gh_id, source, api_base.as_deref()).await?;
         }
+        conferido = Some((gh, source.to_string()));
     }
     let wp_slice = input.watch_paths.as_deref();
     let patch = AppPatch {
@@ -1222,7 +1237,11 @@ async fn upsert_app(
         pr_previews_enabled: input.pr_previews_enabled,
         node_id: input.node_id,
     };
-    let app = ctx.db.upsert_patch_checked(&input.name, &patch, validate_merged_app).map_err(map_app_write_err)?;
+    let validar = |a: &App| {
+        validate_merged_app(a)?;
+        mesmo_repo_conferido(a, conferido.as_ref())
+    };
+    let app = ctx.db.upsert_patch_checked(&input.name, &patch, validar).map_err(map_app_write_err)?;
     if let Some(Extension(p)) = principal {
         let _ = ctx.db.record_audit(&p.actor, "app.upsert", &app.name, "", None);
     }
@@ -1257,6 +1276,7 @@ async fn patch_app(
         let p = principal.as_ref().map(|Extension(p)| p);
         check_github_repo_access(&state, p, gh_id, new_source, api_base.as_deref()).await?;
     }
+    let conferido = (gh, new_source.to_string());
     let wp_slice = input.watch_paths.as_deref();
     let patch = AppPatch {
         name: input.name.as_deref(),
@@ -1301,7 +1321,11 @@ async fn patch_app(
         pr_previews_enabled: input.pr_previews_enabled,
         node_id: input.node_id,
     };
-    let Some(app) = ctx.db.patch_app_checked(id, &patch, validate_merged_app).map_err(map_app_write_err)? else {
+    let validar = |a: &App| {
+        validate_merged_app(a)?;
+        mesmo_repo_conferido(a, Some(&conferido))
+    };
+    let Some(app) = ctx.db.patch_app_checked(id, &patch, validar).map_err(map_app_write_err)? else {
         return Err(not_found("app"));
     };
     if let Some(Extension(p)) = principal {
@@ -5166,17 +5190,28 @@ async fn github_user_token_or_409(
     p: &Principal,
     id: i64,
     api_base: Option<&str>,
-) -> Result<Result<String, Response>, ApiError> {
+) -> Result<Result<(String, i64), Response>, ApiError> {
     let user_id = principal_user_id(p)?;
     let gh = state.ctx.db.github_app(id)?.ok_or_else(|| not_found("GitHub App"))?;
     Ok(match github_user_access(state, user_id, &gh, api_base).await? {
-        Some((token, _)) => Ok(token),
+        Some((token, _)) => Ok((token, user_id)),
         None => Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": "conecte o seu GitHub para continuar", "connect": true })),
         )
             .into_response()),
     })
+}
+
+/// Erro do GitHub com o token da pessoa. 401 = acesso revogado: apaga a conexão e responde 409, como o `/me`.
+fn github_user_error(state: &ApiState, user_id: i64, gh_id: i64, e: String) -> ApiError {
+    if !e.contains("HTTP 401") {
+        return github_bad_gateway(e);
+    }
+    if let Err(db_err) = state.ctx.db.delete_github_user_token(user_id, gh_id) {
+        return db_err.into();
+    }
+    ApiError(StatusCode::CONFLICT, "o acesso ao seu GitHub foi revogado: conecte de novo".into())
 }
 
 /// Repos da pessoa: só os das contas/orgs dela onde o App está instalado, o push mais recente primeiro.
@@ -5187,16 +5222,19 @@ async fn github_repos(
     Query(qs): Query<GithubReposQuery>,
 ) -> Result<Response, ApiError> {
     let api_base = github_api_base_override(qs.api_base.as_deref())?;
-    let token = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
-        Ok(t) => t,
+    let (token, user_id) = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
+        Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
     let mut repos = Vec::new();
-    for inst in github_app::list_user_installations(&token, api_base.as_deref()).await.map_err(github_bad_gateway)? {
+    for inst in github_app::list_user_installations(&token, api_base.as_deref())
+        .await
+        .map_err(|e| github_user_error(&state, user_id, id, e))?
+    {
         repos.extend(
             github_app::list_user_installation_repos(&token, inst.id, api_base.as_deref())
                 .await
-                .map_err(github_bad_gateway)?,
+                .map_err(|e| github_user_error(&state, user_id, id, e))?,
         );
     }
     repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
@@ -5217,11 +5255,13 @@ async fn github_branches(
         return Err(bad("repo deve estar no formato owner/nome".into()));
     }
     let api_base = github_api_base_override(qs.api_base.as_deref())?;
-    let token = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
-        Ok(t) => t,
+    let (token, user_id) = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
+        Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
-    let branches = github_app::list_branches(&token, &repo, api_base.as_deref()).await.map_err(github_bad_gateway)?;
+    let branches = github_app::list_branches(&token, &repo, api_base.as_deref())
+        .await
+        .map_err(|e| github_user_error(&state, user_id, id, e))?;
     Ok(Json(branches).into_response())
 }
 
@@ -5238,19 +5278,19 @@ async fn github_detect(
     crate::gitfetch::validate_ref_name(&input.git_ref).map_err(bad)?;
     let root = safe_subpath(input.root_dir.as_deref().unwrap_or("")).map_err(bad)?;
     let api_base = github_api_base_override(qs.api_base.as_deref())?;
-    let token = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
-        Ok(t) => t,
+    let (token, user_id) = match github_user_token_or_409(&state, &p, id, api_base.as_deref()).await? {
+        Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
     let entries = github_app::list_dir(&token, &input.repo, &input.git_ref, &root, api_base.as_deref())
         .await
-        .map_err(github_bad_gateway)?;
+        .map_err(|e| github_user_error(&state, user_id, id, e))?;
     if entries.iter().any(|e| e.kind == "file" && e.name == "Dockerfile") {
         return Ok(Json(json!({ "kind": "dockerfile", "port": null, "notes": [] })).into_response());
     }
     let read = github_app::fetch_probe_files(&token, &input.repo, &input.git_ref, &root, &entries, api_base.as_deref())
         .await
-        .map_err(github_bad_gateway)?;
+        .map_err(|e| github_user_error(&state, user_id, id, e))?;
     let plan = detect_with_opts(&|name: &str| read.get(name).cloned(), "detect", &DetectOpts::default())
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(Json(json!({ "kind": plan.kind, "port": plan.port, "notes": plan.notes })).into_response())
@@ -9107,6 +9147,16 @@ GlvqZdKBzKerbVBRqaVezOeV
         let (s, d) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(&sem_gh), None).await;
         assert_eq!((s, d["connect"].as_bool()), (StatusCode::CONFLICT, Some(true)), "{d}");
 
+        // Token revogado no GitHub (401): a conexão sai do banco e a resposta pede para conectar de novo.
+        let u = ctx.db.create_user_invited("revogado@cais.local", "Rev", "developer", "active", None).unwrap();
+        let rev = format!("cais_sess_test_{}", u.id);
+        ctx.db.create_session(u.id, &token_hash(&rev), now_unix_secs() + 86_400).unwrap();
+        let exp = Some(now_unix_secs() + 3600);
+        ctx.db.upsert_github_user_token(u.id, gh, "rev", "ghu_revogado", exp, "ghr", None).unwrap();
+        let (s, d) = req_json(addr, "GET", &format!("{base}/repos?api_base={api}"), Some(&rev), None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{d}");
+        assert!(ctx.db.github_user_token(u.id, gh).unwrap().is_none(), "conexão revogada sai do banco");
+
         // Repo inválido: 400 antes de qualquer chamada ao GitHub.
         let (s, d) =
             req_json(addr, "GET", &format!("{base}/branches?repo=acme/../x&api_base={api}"), Some(&dev), None).await;
@@ -9123,6 +9173,23 @@ GlvqZdKBzKerbVBRqaVezOeV
         assert_eq!(s, StatusCode::BAD_GATEWAY, "{d}");
         assert!(d["error"].as_str().unwrap().contains("GitHub respondeu HTTP 404"));
         assert!(!d.to_string().contains("ghu_mock"));
+    }
+
+    #[test]
+    fn par_repo_conferido_barra_troca_concorrente() {
+        let db = Db::open(":memory:").unwrap();
+        let spec =
+            crate::db::AppSpec { source_kind: "git", source: "https://github.com/acme/a", ..crate::db::test_spec("a") };
+        let mut a = db.upsert_app(&spec).unwrap();
+        assert!(mesmo_repo_conferido(&a, None).is_ok(), "sem GitHub App não há o que conferir");
+        a.github_app_id = Some(1);
+        let conferido = (Some(1), "https://github.com/acme/a".to_string());
+        assert!(mesmo_repo_conferido(&a, Some(&conferido)).is_ok());
+        // Outro PATCH trocou o repo depois da checagem: a escrita falha.
+        a.source = "https://github.com/other/secret".into();
+        assert!(mesmo_repo_conferido(&a, Some(&conferido)).is_err());
+        // Outro PATCH ligou o App num app que foi conferido sem ele.
+        assert!(mesmo_repo_conferido(&a, Some(&(None, a.source.clone()))).is_err());
     }
 
     #[tokio::test]
