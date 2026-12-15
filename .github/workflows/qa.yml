@@ -50,8 +50,10 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY_QA }}
           REPO: ${{ github.repository }}
           PR: ${{ inputs.pr || github.event.pull_request.number }}
-          QA_MODELO_A: google/gemini-4-hydrogen
-          QA_MODELO_B: deepseek/deepseek-v4.1-flash-1017
+          # 15/12/2026: o Google recusa a conta (403) em todo Gemini pela rota zdr;
+          # o GLM 5.4 (outra família) fica no A e o DeepSeek 1214 no B.
+          QA_MODELO_A: z-ai/glm-5.4
+          QA_MODELO_B: deepseek/deepseek-v4.1-flash-1214
           # sombra: status + comentário; valendo: também aprova / pede mudanças no review.
           QA_MODO: sombra
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
